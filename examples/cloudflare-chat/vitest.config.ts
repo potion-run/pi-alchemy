@@ -1,0 +1,22 @@
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+
+const packageRoot = new URL("../../src/", import.meta.url).pathname;
+
+export default defineConfig({
+  // Workerd cannot read Vitest 5's host-filesystem module cache.
+  test: { fsModuleCache: false },
+  resolve: {
+    // Test the workspace package from source, without requiring `lib/`.
+    alias: [
+      { find: "@potion.run/pi-alchemy", replacement: packageRoot },
+      { find: /^@potion\.run\/pi-alchemy\/(.*)$/, replacement: `${packageRoot}$1` },
+    ],
+  },
+  plugins: [
+    cloudflareTest({
+      wrangler: { configPath: "./wrangler.test.jsonc" },
+      miniflare: { bindings: { OPENAI_API_KEY: "test-openai-key" } },
+    }),
+  ],
+});

@@ -459,6 +459,19 @@ describe("CloudflareHost", () => {
     }).pipe(Effect.provide(CloudflareHost(fake.state)));
   });
 
+  it.effect("clears the recovery heartbeat when an alarm finds no work", () => {
+    const fake = makeState();
+    const config = { models, registry: makeRegistry() };
+
+    return Effect.gen(function* () {
+      yield* PiDurable(config);
+      yield* CloudflareAlarm(fake.state, config);
+
+      const alarm = yield* Effect.promise(() => fake.state.storage.getAlarm());
+      expect(alarm).toBeNull();
+    }).pipe(Effect.provide(CloudflareHost(fake.state)));
+  });
+
   it.effect("aborts and records a typed failure when an onWake alarm write rejects", () => {
     const fake = makeState();
     const config = { models, registry: makeRegistry() };

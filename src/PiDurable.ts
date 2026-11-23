@@ -21,6 +21,10 @@ export interface PiDurableOptions {
   readonly registry?: HarnessOptions["registry"];
   readonly settings?: HarnessOptions["settings"];
   readonly env?: HarnessOptions["env"];
+  /** Runs in every commit that creates or forks a conversation. */
+  readonly conversationCreated?: HarnessOptions["conversationCreated"];
+  /** Receives failures that do not fail the calling operation. */
+  readonly onReport?: HarnessOptions["onReport"];
 }
 
 /** A durable agent, wired to the conversation its host opened. */
@@ -31,6 +35,14 @@ export interface AgentHandle {
   readonly harness: Harness;
   /** Durably admit user input, a passive entry write, or a continue. */
   submit(draft: SubmissionDraft): Effect.Effect<Submission, AgentRequestError>;
+  /**
+   * Submit to another conversation in the same Harness, arming the host first
+   * exactly as `submit` does for the host's root conversation.
+   */
+  submitTo(
+    conversationId: ConversationId,
+    draft: SubmissionDraft,
+  ): Effect.Effect<Submission, AgentRequestError>;
   /** Wait until the submission is answered (`done`) or failed (`unanswered`). */
   wait(submission: Submission): Effect.Effect<SettledSubmissionRecord, AgentRequestError>;
   /** The newest committed entries of the active transcript, newest first. */
@@ -69,7 +81,16 @@ const toAgentConfig = (options: PiDurableOptions): AgentConfig => {
   const withSettings =
     options.settings === undefined ? base : { ...base, settings: options.settings };
 
-  return options.env === undefined ? withSettings : { ...withSettings, env: options.env };
+  const withEnv = options.env === undefined ? withSettings : { ...withSettings, env: options.env };
+
+  const withCreated =
+    options.conversationCreated === undefined
+      ? withEnv
+      : { ...withEnv, conversationCreated: options.conversationCreated };
+
+  return options.onReport === undefined
+    ? withCreated
+    : { ...withCreated, onReport: options.onReport };
 };
 
 /**
@@ -98,19 +119,32 @@ export const PiDurable = (
     const host = yield* AgentHost;
     const { harness, conversation } = yield* host.acquire(toAgentConfig(options));
 
+    const submitTo = (
+      conversationId: ConversationId,
+      draft: SubmissionDraft,
+    ): Effect.Effect<Submission, AgentRequestError> =>
+      Effect.gen(function* () {
+        yield* host.arm;
+
+        return yield* request(
+          "could not accept the submission",
+          "check that the conversation exists, is idle (`waitForIdle`), and belongs to this Harness; a missing, busy, or read-only conversation rejects new input",
+          () =>
+            harness.conversation(conversationId, BACKGROUND_CONTEXT).then((target) => {
+              if (target === undefined) {
+                throw new Error(`Conversation ${conversationId} does not exist`);
+              }
+
+              return target.submit(draft, BACKGROUND_CONTEXT);
+            }),
+        );
+      });
+
     return {
       conversationId: conversation.id,
       harness,
-      submit: (draft) =>
-        Effect.gen(function* () {
-          yield* host.arm;
-
-          return yield* request(
-            "could not accept the submission",
-            "check that the conversation is idle (`waitForIdle`) or open a writable Harness; a busy or read-only conversation rejects new input",
-            () => conversation.submit(draft, BACKGROUND_CONTEXT),
-          );
-        }),
+      submit: (draft) => submitTo(conversation.id, draft),
+      submitTo,
       wait: (submission) =>
         request(
           "could not wait for the submission",

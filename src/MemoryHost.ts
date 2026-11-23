@@ -16,7 +16,16 @@ const toHarnessOptions = (config: AgentConfig) => {
   const withSettings =
     config.settings === undefined ? base : { ...base, settings: config.settings };
 
-  return config.env === undefined ? withSettings : { ...withSettings, env: config.env };
+  const withEnv = config.env === undefined ? withSettings : { ...withSettings, env: config.env };
+
+  const withCreated =
+    config.conversationCreated === undefined
+      ? withEnv
+      : { ...withEnv, conversationCreated: config.conversationCreated };
+
+  return config.onReport === undefined
+    ? withCreated
+    : { ...withCreated, onReport: config.onReport };
 };
 
 const startError = (what: string, cause: unknown) =>

@@ -294,7 +294,12 @@ const lockModels = (
     const catalog = yield* catalogFingerprint();
     const lock = modelLockAction(registry, settings);
 
-    return yield* lock(`${name}ModelLock`, { fingerprint, catalog });
+    const action = yield* lock(`${name}ModelLock`, { fingerprint, catalog });
+
+    // A whole-resource Output cannot be bound to a Worker's env: alchemy
+    // rejects it because it resolves to the Action's raw attributes. Mapping
+    // it keeps the Action as the dependency while binding its value.
+    return Output.map(action, (value) => value);
   });
 
 /**

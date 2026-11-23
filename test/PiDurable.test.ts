@@ -1,3 +1,4 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -29,6 +30,37 @@ describe("PiDurable", () => {
         const entries = yield* reader.entries();
         expect(entries[0]?.kind).toBe("app.note");
         expect(entries[0]?.data).toStrictEqual({ text: "hello" });
+      }),
+    );
+
+    it.effect("submits to a conversation other than the host's root", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+
+        const conversation = yield* Effect.promise(() =>
+          agent.harness.commit(
+            (tx) => tx.createConversation({ ownership: { kind: "ownerless" } }),
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        yield* agent.submitTo(conversation.id, {
+          type: "write",
+          entry: { kind: "app.note", data: { text: "elsewhere" } },
+        });
+
+        const target = yield* Effect.promise(() =>
+          agent.harness.conversation(conversation.id, BACKGROUND_CONTEXT),
+        );
+
+        if (target === undefined) throw new Error("the created conversation is missing");
+
+        const page = yield* Effect.promise(() =>
+          target.entries({}, 10, undefined, BACKGROUND_CONTEXT),
+        );
+
+        expect(page.items[0]?.kind).toBe("app.note");
+        expect(page.items[0]?.data).toStrictEqual({ text: "elsewhere" });
       }),
     );
 

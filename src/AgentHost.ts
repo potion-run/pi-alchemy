@@ -17,6 +17,10 @@ export interface AgentConfig {
   readonly settings?: HarnessOptions["settings"];
   /** Builds the conversation's environment (files, processes) at each use. */
   readonly env?: HarnessOptions["env"];
+  /** Runs in every commit that creates or forks a conversation. */
+  readonly conversationCreated?: HarnessOptions["conversationCreated"];
+  /** Receives failures that do not fail the calling operation. */
+  readonly onReport?: HarnessOptions["onReport"];
 }
 
 /** One open Harness and the conversation it drives. */

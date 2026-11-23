@@ -190,7 +190,16 @@ const toHarnessOptions = (config: AgentConfig, wake: (value: Wake) => void): Har
   const withSettings =
     config.settings === undefined ? base : { ...base, settings: config.settings };
 
-  return config.env === undefined ? withSettings : { ...withSettings, env: config.env };
+  const withEnv = config.env === undefined ? withSettings : { ...withSettings, env: config.env };
+
+  const withCreated =
+    config.conversationCreated === undefined
+      ? withEnv
+      : { ...withEnv, conversationCreated: config.conversationCreated };
+
+  return config.onReport === undefined
+    ? withCreated
+    : { ...withCreated, onReport: config.onReport };
 };
 
 /**
@@ -395,5 +404,13 @@ export const CloudflareAlarm = (
             "The Cloudflare agent could not resume its Harness. The Harness is closed or failed. Fix: let the object reset and reopen it with `CloudflareHost`; do not call `resume()` after the host's scope closed.",
           cause,
         }),
+    });
+
+    // `resume()` can leave the pre-resume heartbeat armed with nothing to do:
+    // `onWake` reports only a changed wake, and an idle resume changes nothing.
+    // Settle the alarm to the wake after the call, deleting it when work is done.
+    yield* Effect.tryPromise({
+      try: () => enqueueAlarm(memo, () => writeAlarm(state, started.harness.wake(), wallClock())),
+      catch: (cause) => alarmError(cause),
     });
   });

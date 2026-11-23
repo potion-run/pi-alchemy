@@ -62,6 +62,9 @@ has not run: `pnpm install`.
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
   runtime-only consumers never need that peer.
+- `examples/cloudflare-chat/` — a runnable port of the pi-durable Cloudflare
+  chat app built on this package and alchemy. It has its own install, typecheck,
+  and Workerd test suite; the root gate only formats it.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API.
 - `quint/` — the `AgentHostSeam` formal model of the Cloudflare host, its
   `quint test` suite, and the honest record in `quint/README.md`. Outside the

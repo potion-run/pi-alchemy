@@ -165,7 +165,11 @@ describe("AgentWorker", () => {
       expect(lock.Type).toBe("AgentWorker.ModelLock");
       expect(lock.Input.fingerprint).toMatch(/^[0-9a-f]{64}$/);
       expect(lock.Input.catalog).toBe(catalog);
-      expect(Output.isOutput(props.env[AGENT_WORKER_MODEL_LOCK_BINDING])).toBe(true);
+      const lockBinding = props.env[AGENT_WORKER_MODEL_LOCK_BINDING];
+
+      expect(Output.isOutput(lockBinding)).toBe(true);
+      // A whole-resource Output cannot bind to env; the mapped Output can.
+      expect(Output.isResourceExpr(lockBinding)).toBe(false);
       expect(Arr.sort(Records.keys(props), Order.String)).toStrictEqual([
         "compatibility",
         "env",

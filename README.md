@@ -5,8 +5,8 @@ pi-durable + alchemy: durable agents that survive the deploy that runs them.
 Two halves, the same seam alchemy uses for its own integrations:
 
 - **`PiDurable(options)`** — options in, typed handle out. Opens the conversation's
-  Harness and returns `submit`, `wait`, `entries`, `wake`, `resume`, `close`.
-  Owns no process, no storage, no transport.
+  Harness and returns `submit`, `submitTo`, `wait`, `entries`, `wake`,
+  `resume`, `close`. Owns no process, no storage, no transport.
 - **`AgentHost`** — the platform seam. `MemoryHost()` opens a Harness over
   `MemoryStorage`; `CloudflareHost(state)` opens it on the Durable Object that
   owns the conversation, over that object's SQLite storage, and
@@ -86,6 +86,20 @@ The submission's answer is a value, not yet an entry; commit it in the same
 place your app records state. `MemoryHost` keeps nothing across a restart —
 swap it for `CloudflareHost` on a Durable Object, and the agent code above
 stays the same.
+
+## Example
+
+[`examples/cloudflare-chat`](./examples/cloudflare-chat) is the
+[`pi-durable-cloudflare`](https://github.com/earendil-works/pi-durable-cloudflare)
+chat app ported to this package and alchemy: `AgentWorker` declares the
+SQLite-backed Durable Object, `CloudflareHost` / `PiDurable` /
+`CloudflareAlarm` host the agent, `effect/http-api` serves the session API,
+and an `AtomHttpApi` mutation creates a session from the React client.
+
+```sh
+pnpm install
+pnpm --dir examples/cloudflare-chat dev
+```
 
 ## Why the barrel has no alchemy
 
