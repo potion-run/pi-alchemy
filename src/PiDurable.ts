@@ -36,15 +36,25 @@ export interface AgentHandle {
   /** The newest committed entries of the active transcript, newest first. */
   entries(limit?: number): Effect.Effect<ReadonlyArray<EntryRecord>, AgentRequestError>;
   /** Whether this agent needs a running process now, and the earliest sleep when it does not. */
-  readonly wake: Effect.Effect<Wake, never>;
+  readonly wake: Effect.Effect<Wake, AgentRequestError>;
   /** Enable task scheduling: continue work a previous process left unfinished. */
-  readonly resume: Effect.Effect<void, never>;
+  readonly resume: Effect.Effect<void, AgentRequestError>;
   /** Close the Harness. The platform also closes it when its scope ends. */
   readonly close: Effect.Effect<void, AgentRequestError>;
 }
 
 const request = <A>(what: string, fix: string, call: () => Promise<A>) =>
   Effect.tryPromise({
+    try: call,
+    catch: (cause) =>
+      AgentRequestError.make({
+        message: `The agent ${what}. Fix: ${fix}`,
+        cause,
+      }),
+  });
+
+const attempt = <A>(what: string, fix: string, call: () => A) =>
+  Effect.try({
     try: call,
     catch: (cause) =>
       AgentRequestError.make({
@@ -92,11 +102,15 @@ export const PiDurable = (
       conversationId: conversation.id,
       harness,
       submit: (draft) =>
-        request(
-          "could not accept the submission",
-          "check that the conversation is idle (`waitForIdle`) or open a writable Harness; a busy or read-only conversation rejects new input",
-          () => conversation.submit(draft, BACKGROUND_CONTEXT),
-        ),
+        Effect.gen(function* () {
+          yield* host.arm;
+
+          return yield* request(
+            "could not accept the submission",
+            "check that the conversation is idle (`waitForIdle`) or open a writable Harness; a busy or read-only conversation rejects new input",
+            () => conversation.submit(draft, BACKGROUND_CONTEXT),
+          );
+        }),
       wait: (submission) =>
         request(
           "could not wait for the submission",
@@ -112,8 +126,20 @@ export const PiDurable = (
               .entries({}, limit, undefined, BACKGROUND_CONTEXT)
               .then((page) => page.items),
         ),
-      wake: Effect.sync(() => harness.wake()),
-      resume: Effect.sync(() => harness.resume()),
+      wake: attempt(
+        "could not read its wake state",
+        "reopen the agent with a host whose scope is still open; `harness.wake()` throws after the Harness closes",
+        () => harness.wake(),
+      ),
+      resume: Effect.gen(function* () {
+        yield* host.arm;
+
+        return yield* attempt(
+          "could not resume its Harness",
+          "reopen the agent with a host whose scope is still open; `harness.resume()` throws after the Harness closes",
+          () => harness.resume(),
+        );
+      }),
       close: request(
         "could not close its Harness",
         "close the platform layer's scope instead, so its finalizer owns the close",

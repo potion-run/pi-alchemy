@@ -11,14 +11,16 @@
  * 1. `tsrs -p tsconfig.build.json` emits `lib/*.js` and `lib/*.d.ts`, with
  *    `rewriteRelativeImportExtensions` turning `./Foo.ts` into `./Foo.js`.
  * 2. Copy `NOTICE` next to the output.
- * 3. Verify `exports` names only files the build produced, so a missing
- *    entry point fails here instead of in a consumer's install.
+ * 3. Verify `exports` names only files the build produced — every literal
+ *    target, and every `src/*.ts` module behind the `./*` wildcard — so a
+ *    missing entry point fails here instead of in a consumer's install.
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as Arr from "effect/Array";
+import * as Order from "effect/Order";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as String from "effect/String";
@@ -59,10 +61,30 @@ const targets = Arr.flatMap(Record.values(publishedExports), (target) =>
   Schema.is(Schema.String)(target) ? [target] : Record.values(target),
 );
 
-const builtEntries = Arr.filter(
+const literalEntries = Arr.filter(
   targets,
   (target) => String.startsWith("./lib/")(target) && !String.includes("*")(target),
 );
+
+// Every `src/*.ts` module is addressable through the `./*` export, whose
+// conditions point at `lib/*.js` and `lib/*.d.ts`. Expanding the wildcard from
+// the source modules catches a public subpath the compiler did not emit; the
+// wildcard target itself names no concrete file to check.
+const sourceModules = Arr.map(
+  Arr.filter(
+    Arr.sort(readdirSync(join(repositoryRoot, "src")), Order.String),
+    (file) =>
+      String.endsWith(".ts")(file) && !String.endsWith(".d.ts")(file) && file !== "index.ts",
+  ),
+  (file) => basename(file, ".ts"),
+);
+
+const wildcardEntries = Arr.flatMap(sourceModules, (module) => [
+  `./lib/${module}.js`,
+  `./lib/${module}.d.ts`,
+]);
+
+const builtEntries = Arr.dedupe([...literalEntries, ...wildcardEntries]);
 
 const compiler = join(
   repositoryRoot,
@@ -93,4 +115,6 @@ if (!existsSync(entryPoint)) {
   );
 }
 
-process.stdout.write(`verified ${builtEntries.length} built export targets and lib/index.d.ts\n`);
+process.stdout.write(
+  `verified ${builtEntries.length} built export targets (including ${wildcardEntries.length} wildcard subpath files) and lib/index.d.ts\n`,
+);

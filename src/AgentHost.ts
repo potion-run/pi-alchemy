@@ -1,7 +1,7 @@
 import type { Conversation, Harness, HarnessOptions } from "@earendil-works/pi-durable";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
-import type { AgentStartError } from "./Errors.ts";
+import type { AgentRequestError, AgentStartError } from "./Errors.ts";
 
 /**
  * What a platform needs to open one agent's Harness.
@@ -41,6 +41,11 @@ export interface AgentHostService {
   readonly kind: AgentHostKind;
   /** Open the conversation's Harness, or return the one this host already opened. */
   readonly acquire: (config: AgentConfig) => Effect.Effect<RunningAgent, AgentStartError>;
+  /**
+   * Hand the current wake to the platform before a call that can start work.
+   * A host with no running agent does nothing: arming never opens one.
+   */
+  readonly arm: Effect.Effect<void, AgentRequestError>;
 }
 
 /** The agent platform `PiDurable` requires. */

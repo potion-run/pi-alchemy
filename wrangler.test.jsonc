@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pi-alchemy-cloudflare-host-test",
+  "main": "test/fixtures/AgentObject.ts",
+  "compatibility_date": "2026-11-09",
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AgentObject"],
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AGENT_OBJECT",
+        "class_name": "AgentObject",
+      },
+    ],
+  },
+}

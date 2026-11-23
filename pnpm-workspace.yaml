@@ -1,13 +1,8 @@
-packages: []
-
-# workerd ships its platform binary through a postinstall; a Cloudflare example
-# needs it built. The other two are declined: genai's postinstall fetches a
-# model list and protobufjs's installs a CLI, and neither is needed at runtime.
 allowBuilds:
+  esbuild: true
   workerd: true
-  "@google/genai": false
   protobufjs: false
-
+  "@google/genai": false
 minimumReleaseAgeExclude:
   - "@effect/tsgo-darwin-arm64@0.73.2"
   - "@effect/tsgo-darwin-x64@0.73.2"
@@ -18,3 +13,4 @@ minimumReleaseAgeExclude:
   - "@effect/tsgo-win32-x64@0.73.2"
   - "@effect/tsgo@0.73.2"
   - "@effect/vitest@4.1.5"
+  - "@informalsystems/quint@0.34.0"

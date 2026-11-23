@@ -15,16 +15,17 @@ Two halves, and every change lands in one of them:
 - **`PiDurable(options)`** (`src/PiDurable.ts`) — reads the ambient `AgentHost`,
   acquires the conversation's Harness, returns a typed handle. Owns no process,
   no storage, no transport.
-- **Hosts** (`src/MemoryHost.ts`, then `Cloudflare.ts` and `Rivet.ts`) — provide
+- **Hosts** (`src/MemoryHost.ts`, `src/Cloudflare.ts`, then `Rivet.ts`) — provide
   `AgentHost` (`src/AgentHost.ts`). A host opens storage, wires `onWake`, and
   closes the Harness when its scope closes. This is the only place a process is
   owned.
 
 Hosts are peers: a capability in one and not another is a bug unless the
 platform cannot express it. `AgentHost` is a platform seam, not a service with
-one canonical `make`, so `MemoryHost` carries this repository's single
-`require-service-make-layer` disable. Anywhere else, give the service a `make`
-and a static layer.
+one canonical `make`, so each host module (`MemoryHost`, `Cloudflare`) carries
+its own `require-service-make-layer` disable, naming the process state its
+layer closes over. Anywhere else, give the service a `make` and a static
+layer.
 
 ## The gate
 
@@ -58,10 +59,13 @@ has not run: `pnpm install`.
 - `src/<PascalCase>.ts` — one concern per module, named for the thing it
   exports (`PiDurable.ts`, `AgentHost.ts`).
 - `src/index.ts` — the barrel; every public name appears there. Modules that
-  carry an optional peer (the Cloudflare and Rivet hosts, Domain tools) stay out
-  of the barrel and ship from subpaths, so runtime-only consumers never need
-  that peer.
+  carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
+  and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
+  runtime-only consumers never need that peer.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API.
+- `quint/` — the `AgentHostSeam` formal model of the Cloudflare host, its
+  `quint test` suite, and the honest record in `quint/README.md`. Outside the
+  TypeScript build and `pnpm check`; `pnpm verify:seam` runs it.
 - `scripts/build.ts` — the only build entry; `scripts/vendor-agent-sources.sh`
   refreshes the source mirrors.
 - `scripts/release/` — the changelog generator copied from alchemy. Run it via
@@ -145,5 +149,6 @@ owner sign-off.
   `UPSTREAM.md` current.
 - Ask first: adding or changing a dependency or pin, changing the publish map or
   `files`, disabling a lint rule repo-wide, and adding a host that owns a new
-  kind of process (Cloudflare, Rivet).
+  kind of process (Rivet, or any platform beyond the landed Memory and
+  Cloudflare hosts).
 - Never: commit `.agent_sources/github.com/`, secrets, or generated `lib/`.

@@ -1,0 +1,304 @@
+import { createModels } from "@earendil-works/pi-ai/models";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { describe, expect, it } from "@effect/vitest";
+import { type ActionLike, Stack } from "alchemy";
+import * as Output from "alchemy/Output";
+import * as Arr from "effect/Array";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as Order from "effect/Order";
+import * as Records from "effect/Record";
+import * as Redacted from "effect/Redacted";
+import {
+  AGENT_WORKER_COMPATIBILITY_DATE,
+  AGENT_WORKER_MODEL_LOCK_BINDING,
+  AgentWorker,
+  agentWorkerProps,
+  type AgentWorkerDeployProps,
+} from "../src/AgentWorker.ts";
+import {
+  AgentModelError,
+  AgentRequestError,
+  AgentStartError,
+  AgentToolkitError,
+  AgentWorkerError,
+  SandboxEnvError,
+  type AgentError,
+} from "../src/index.ts";
+
+const unknownModelId = "openai/definitely-not-a-model";
+
+const modelsWithOpenAI = () => {
+  const models = createModels();
+
+  models.setProvider(openaiProvider());
+
+  return models;
+};
+
+const knownOpenAIModelId = () => {
+  const models = modelsWithOpenAI();
+  const first = models.getModels("openai")[0];
+
+  if (first === undefined) {
+    throw new Error("the openai provider ships no chat models; the model lock test needs one");
+  }
+
+  return first.id;
+};
+
+/** A stack service with nowhere to write: the preset only needs to register its Action on it. */
+const fakeStack = () => {
+  const actions: Record<string, ActionLike> = {};
+
+  return {
+    stack: { name: "test", stage: "dev", resources: {}, bindings: {}, actions },
+    actions,
+  };
+};
+
+const declared = (props: AgentWorkerDeployProps) => Effect.succeed(props);
+
+/** What the preset registers on the stack, typed for the deploy's run. */
+interface RegisteredModelLock {
+  readonly Type: string;
+  readonly Input: { readonly fingerprint: string };
+  readonly Run: (input: {
+    readonly fingerprint: string;
+  }) => Effect.Effect<{ readonly locked: true }, AgentModelError>;
+}
+
+const modelLockOf = (actions: Record<string, ActionLike>): RegisteredModelLock => {
+  const registered = actions.AgentModelLock;
+
+  if (registered === undefined) {
+    throw new Error("AgentWorker should register the deploy-time model lock");
+  }
+
+  // SAFETY: `AgentWorker` registers exactly one Action under "AgentModelLock", and its runner rejects with `AgentModelError`; the test reads the same `Input` and `Run` the deploy resolves.
+  const run = registered.Run as RegisteredModelLock["Run"];
+
+  return { Type: registered.Type, Input: registered.Input, Run: run };
+};
+
+describe("agentWorkerProps", () => {
+  it("builds the namespace binding and the compatibility date", () => {
+    const props = agentWorkerProps({
+      main: "./src/worker.ts",
+      className: "AgentObject",
+      binding: "AGENT",
+      compatibilityDate: "2026-11-01",
+      compatibilityFlags: ["enable_request_signal"],
+    });
+
+    expect(props.main).toBe("./src/worker.ts");
+    expect(props.env.AGENT).toStrictEqual({
+      kind: "Cloudflare.DurableObject",
+      name: "AGENT",
+      className: "AgentObject",
+      storage: "sqlite",
+    });
+    expect(props.compatibility).toStrictEqual({
+      date: "2026-11-01",
+      flags: ["enable_request_signal"],
+    });
+    expect(Arr.sort(Records.keys(props), Order.String)).toStrictEqual([
+      "compatibility",
+      "env",
+      "main",
+    ]);
+  });
+
+  it("defaults the binding to AGENT and the compatibility date to alchemy's default", () => {
+    const props = agentWorkerProps({ main: "./src/worker.ts", className: "AgentObject" });
+
+    expect(props.env.AGENT).toBeDefined();
+    expect(props.compatibility).toStrictEqual({ date: AGENT_WORKER_COMPATIBILITY_DATE });
+  });
+
+  it("binds a plain ModelSecret as a redacted Worker secret, never as json or plain text", () => {
+    const props = agentWorkerProps({
+      main: "./src/worker.ts",
+      className: "AgentObject",
+      secrets: { OPENAI_API_KEY: { value: "sk-test" } },
+    });
+
+    const secret = props.env.OPENAI_API_KEY;
+
+    if (secret === undefined || !Redacted.isRedacted(secret)) {
+      throw new Error("a literal ModelSecret must be bound as a Redacted value");
+    }
+
+    expect(Redacted.value(secret)).toBe("sk-test");
+  });
+
+  it("keeps a deploy-time Config secret wrapped so alchemy resolves it at deploy", () => {
+    const props = agentWorkerProps({
+      main: "./src/worker.ts",
+      className: "AgentObject",
+      secrets: { OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY") },
+    });
+
+    expect(Config.isConfig(props.env.OPENAI_API_KEY)).toBe(true);
+  });
+});
+
+describe("AgentWorker", () => {
+  it.effect("registers the model-lock Action and makes the Worker depend on its result", () => {
+    const { stack, actions } = fakeStack();
+    const known = knownOpenAIModelId();
+
+    return Effect.gen(function* () {
+      const props = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "AgentObject",
+        models: modelsWithOpenAI(),
+        settings: { compaction: { modelOverrides: { [`openai/${known}`]: {} } } },
+        declare: declared,
+      });
+
+      const lock = modelLockOf(actions);
+
+      expect(lock.Type).toBe("AgentWorker.ModelLock");
+      expect(lock.Input.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(Output.isOutput(props.env[AGENT_WORKER_MODEL_LOCK_BINDING])).toBe(true);
+      expect(Arr.sort(Records.keys(props), Order.String)).toStrictEqual([
+        "compatibility",
+        "env",
+        "main",
+      ]);
+      yield* lock.Run(lock.Input);
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect(
+    "fails the deploy's model lock when a settings reference names a model pi-ai does not ship",
+    () => {
+      const { stack, actions } = fakeStack();
+
+      return Effect.gen(function* () {
+        yield* AgentWorker("Agent", {
+          main: "./src/worker.ts",
+          className: "AgentObject",
+          models: modelsWithOpenAI(),
+          settings: { compaction: { modelOverrides: { [unknownModelId]: {} } } },
+          declare: declared,
+        });
+
+        const lock = modelLockOf(actions);
+        const failure = yield* lock.Run(lock.Input).pipe(Effect.flip);
+
+        expect(failure._tag).toBe("AgentModelError");
+        expect(failure.message).toContain(unknownModelId);
+        expect(failure.message).toContain("Fix:");
+      }).pipe(Effect.provideService(Stack, stack));
+    },
+  );
+
+  it.effect("skips the Action entirely when validateModels is false", () => {
+    const { stack, actions } = fakeStack();
+
+    return Effect.gen(function* () {
+      const props = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "AgentObject",
+        validateModels: false,
+        declare: declared,
+      });
+
+      expect(Records.keys(actions)).toStrictEqual([]);
+      expect(props.env[AGENT_WORKER_MODEL_LOCK_BINDING]).toBeUndefined();
+      expect(props.env.AGENT).toBeDefined();
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses a class name a Worker cannot export", () => {
+    const { stack, actions } = fakeStack();
+
+    return Effect.gen(function* () {
+      const failure = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "not a class name",
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentWorkerError");
+      expect(failure.message).toContain("not a class name");
+      expect(Records.keys(actions)).toStrictEqual([]);
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses the model lock when no models were given", () => {
+    const { stack } = fakeStack();
+
+    return Effect.gen(function* () {
+      const failure = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "AgentObject",
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentWorkerError");
+      expect(failure.message).toContain("validateModels: false");
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses a secret that would silently replace the namespace binding", () => {
+    const { stack } = fakeStack();
+
+    return Effect.gen(function* () {
+      const failure = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "AgentObject",
+        secrets: { AGENT: { value: "not-a-namespace" } },
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentWorkerError");
+      expect(failure.message).toContain("AGENT");
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses a binding that would replace the model lock binding", () => {
+    const { stack, actions } = fakeStack();
+
+    return Effect.gen(function* () {
+      const failure = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "AgentObject",
+        binding: AGENT_WORKER_MODEL_LOCK_BINDING,
+        models: modelsWithOpenAI(),
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentWorkerError");
+      expect(failure.message).toContain(AGENT_WORKER_MODEL_LOCK_BINDING);
+      expect(failure.message).toContain("Fix:");
+      expect(Records.keys(actions)).toStrictEqual([]);
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+});
+
+describe("root barrel", () => {
+  it("exports every AgentError member", () => {
+    const errors: ReadonlyArray<AgentError> = [
+      AgentStartError.make({ message: "start", cause: "start" }),
+      AgentRequestError.make({ message: "request", cause: "request" }),
+      SandboxEnvError.make({ message: "sandbox", cause: "sandbox" }),
+      AgentModelError.make({ message: "model" }),
+      AgentToolkitError.make({ message: "toolkit", cause: "toolkit" }),
+      AgentWorkerError.make({ message: "worker" }),
+    ];
+
+    expect(Arr.map(errors, (error) => error._tag)).toStrictEqual([
+      "AgentStartError",
+      "AgentRequestError",
+      "SandboxEnvError",
+      "AgentModelError",
+      "AgentToolkitError",
+      "AgentWorkerError",
+    ]);
+  });
+});

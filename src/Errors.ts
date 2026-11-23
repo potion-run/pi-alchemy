@@ -24,5 +24,74 @@ export class AgentRequestError extends Schema.TaggedError<
   cause: Schema.Defect(),
 }) {}
 
+/**
+ * The conversation's sandbox could not be found, booted, or was misconfigured.
+ *
+ * The environment is built on a sandbox the platform provides, so this failure
+ * means the conversation has no working `ExecutionEnv` until the platform
+ * answers; every file and shell call fails with it.
+ */
+export class SandboxEnvError extends Schema.TaggedError<
+  SandboxEnvError,
+  { readonly brand: unique symbol }
+>()("SandboxEnvError", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
+/**
+ * pi-ai has no provider with this name, or its provider cannot consume an API
+ * key.
+ *
+ * The models are never built partially: a misconfigured provider set is a
+ * failure, not a quiet drop of the secret the caller supplied.
+ */
+export class AgentModelError extends Schema.TaggedError<
+  AgentModelError,
+  { readonly brand: unique symbol }
+>()("AgentModelError", {
+  message: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {}
+
+/**
+ * An Effect AI toolkit cannot become pi-durable tools as given: a tool name
+ * repeats, collides with the registry, or a tool ran before the bridge's layer
+ * built its handlers.
+ *
+ * The bridge refuses a definition error instead of shadowing a tool, and
+ * refuses a call whose handlers were never provided instead of answering with
+ * an empty result.
+ */
+export class AgentToolkitError extends Schema.TaggedError<
+  AgentToolkitError,
+  { readonly brand: unique symbol }
+>()("AgentToolkitError", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
+/**
+ * A deploy could not be assembled: the Durable Object class or binding name is
+ * unusable, the entry module is missing, or the model lock has nothing to
+ * check. Nothing was applied.
+ *
+ * A model reference the lock rejects is `AgentModelError`, the failure
+ * `Models.validate` already returns; this tag is for the preset's own inputs.
+ */
+export class AgentWorkerError extends Schema.TaggedError<
+  AgentWorkerError,
+  { readonly brand: unique symbol }
+>()("AgentWorkerError", {
+  message: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {}
+
 /** Every failure this package can produce. */
-export type AgentError = AgentStartError | AgentRequestError;
+export type AgentError =
+  | AgentStartError
+  | AgentRequestError
+  | SandboxEnvError
+  | AgentModelError
+  | AgentToolkitError
+  | AgentWorkerError;

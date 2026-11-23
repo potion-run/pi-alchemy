@@ -67,6 +67,7 @@ const make = Effect.gen(function* () {
   return AgentHost.of({
     kind: "memory",
     acquire: (config) => gate.withPermits(1)(acquire(config)),
+    arm: Effect.void,
   });
 });
 

@@ -1,0 +1,643 @@
+import type { CreateSandboxOptions } from "@alchemy.run/e2b";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import type { ExecutionEnv, FileChange } from "@earendil-works/pi-durable/env";
+import { createEnvConformance, createExpectAssertions } from "@earendil-works/pi-durable/testing";
+import { describe, expect, it } from "@effect/vitest";
+import { type BaseRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
+import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
+import * as Record from "effect/Record";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as S from "effect/String";
+import {
+  CONVERSATION_METADATA_KEY,
+  envOf,
+  type SandboxEnvError,
+  type SandboxClient,
+  type SandboxEntry,
+  type SandboxEnvOptions,
+  type SandboxFailure,
+  type SandboxFiles,
+  type SandboxHandle,
+  type SandboxWatchEvent,
+} from "../src/E2B.ts";
+
+type FakeNode =
+  | { readonly kind: "file"; readonly bytes: Uint8Array }
+  | { readonly kind: "directory" };
+
+interface FakeSandbox {
+  readonly id: string;
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the fake stores the peer's `SandboxMetadata` verbatim, whose absent values are `undefined`; `Option` would stop it matching the create options the client receives.
+  readonly metadata: Readonly<Record<string, string | undefined>>;
+  readonly files: Map<string, FakeNode>;
+}
+
+interface FakeE2B {
+  readonly client: SandboxClient;
+  readonly sandboxes: Map<string, FakeSandbox>;
+  readonly creates: Array<CreateSandboxOptions>;
+  readonly connects: string[];
+  readonly commands: Array<{ readonly command: string | readonly string[]; readonly cwd: string }>;
+  readonly watches: Array<{
+    readonly path: string;
+    readonly recursive: boolean;
+    readonly emit: (event: SandboxWatchEvent) => void;
+    readonly fail: (failure: SandboxFailure) => void;
+  }>;
+}
+
+class NotFound extends Schema.TaggedError<NotFound, { readonly brand: unique symbol }>()(
+  "NotFound",
+  {
+    message: Schema.String,
+  },
+) {}
+
+class SandboxRefused extends Schema.TaggedError<
+  SandboxRefused,
+  { readonly brand: unique symbol }
+>()("SandboxRefused", { message: Schema.String }) {}
+
+const sandboxFailure = (path: string): SandboxFailure =>
+  NotFound.make({ message: `no such entry: ${path}` });
+
+const nameOf = (path: string): string =>
+  Option.match(S.lastIndexOf("/")(path), {
+    onNone: () => path,
+    onSome: (index) => S.slice(index + 1)(path),
+  });
+
+const entryOf = (path: string, node: FakeNode): SandboxEntry => ({
+  path,
+  name: nameOf(path),
+  type: node.kind === "directory" ? "FILE_TYPE_DIRECTORY" : "FILE_TYPE_FILE",
+  size: node.kind === "directory" ? "0" : String(node.bytes.length),
+  isSymlink: false,
+});
+
+const parentOf = (path: string): string =>
+  Option.match(S.lastIndexOf("/")(path), {
+    onNone: () => "/",
+    onSome: (index) => (index <= 0 ? "/" : S.slice(0, index)(path)),
+  });
+
+const withParents = (files: Map<string, FakeNode>, path: string): Map<string, FakeNode> => {
+  const parent = parentOf(path);
+
+  if (parent === "/" || files.has(parent)) return files;
+
+  files.set(parent, { kind: "directory" });
+
+  return withParents(files, parent);
+};
+
+const childrenOf = (sandbox: FakeSandbox, path: string): ReadonlyArray<SandboxEntry> => {
+  const prefix = path === "/" ? "/" : `${path}/`;
+
+  return Arr.flatMap([...sandbox.files.entries()], ([candidate, node]) => {
+    if (candidate === path || !S.startsWith(prefix)(candidate)) return [];
+
+    const relative = S.slice(prefix.length)(candidate);
+
+    return S.includes("/")(relative) ? [] : [entryOf(candidate, node)];
+  });
+};
+
+const filesOf = (sandbox: FakeSandbox, watches: FakeE2B["watches"]): SandboxFiles => ({
+  read: (path) => {
+    const node = sandbox.files.get(path);
+
+    if (node === undefined) return Effect.fail(sandboxFailure(path));
+
+    if (node.kind === "directory") {
+      return Effect.fail(SandboxRefused.make({ message: `${path} is a directory` }));
+    }
+
+    return Effect.succeed(node.bytes);
+  },
+  readText: (path) => {
+    const node = sandbox.files.get(path);
+
+    if (node === undefined) return Effect.fail(sandboxFailure(path));
+
+    if (node.kind === "directory") {
+      return Effect.fail(SandboxRefused.make({ message: `${path} is a directory` }));
+    }
+
+    return Effect.succeed(new TextDecoder().decode(node.bytes));
+  },
+  write: (path, data) => {
+    const bytes = Predicate.isString(data) ? new TextEncoder().encode(data) : data;
+
+    withParents(sandbox.files, path).set(path, { kind: "file", bytes });
+
+    return Effect.void;
+  },
+  list: (path) => {
+    if (!sandbox.files.has(path)) return Effect.fail(sandboxFailure(path));
+
+    return Effect.succeed(childrenOf(sandbox, path));
+  },
+  stat: (path) => {
+    const node = sandbox.files.get(path);
+
+    return node === undefined
+      ? Effect.fail(sandboxFailure(path))
+      : Effect.succeed(entryOf(path, node));
+  },
+  remove: (path) => {
+    if (!sandbox.files.has(path)) return Effect.fail(sandboxFailure(path));
+
+    for (const candidate of sandbox.files.keys()) {
+      if (candidate === path || S.startsWith(`${path}/`)(candidate))
+        sandbox.files.delete(candidate);
+    }
+
+    return Effect.void;
+  },
+  makeDir: (path) => {
+    withParents(sandbox.files, path).set(path, { kind: "directory" });
+
+    return Effect.void;
+  },
+  move: (source, destination) => {
+    const node = sandbox.files.get(source);
+
+    if (node === undefined) return Effect.fail(sandboxFailure(source));
+
+    // Snapshot the keys: the renames below insert entries, and a live cursor would visit them again.
+    for (const candidate of Arr.fromIterable(sandbox.files.keys())) {
+      if (candidate !== source && !S.startsWith(`${source}/`)(candidate)) continue;
+
+      const moved = sandbox.files.get(candidate);
+
+      if (moved === undefined) continue;
+
+      sandbox.files.delete(candidate);
+      sandbox.files.set(`${destination}${S.slice(source.length)(candidate)}`, moved);
+    }
+
+    return Effect.succeed(entryOf(destination, node));
+  },
+  watch: (path, options) => {
+    const queue = Effect.runSync(Queue.unbounded<SandboxWatchEvent, SandboxFailure>());
+
+    watches.push({
+      path,
+      recursive: options?.recursive === true,
+      emit: (event) => {
+        Queue.offerUnsafe(queue, event);
+      },
+      fail: (failure) => {
+        Queue.failCauseUnsafe(queue, Cause.fail(failure));
+      },
+    });
+
+    return Stream.fromQueue(queue);
+  },
+});
+
+const handleOf = (
+  sandbox: FakeSandbox,
+  commands: FakeE2B["commands"],
+  watches: FakeE2B["watches"],
+): SandboxHandle => ({
+  sandboxId: sandbox.id,
+  files: filesOf(sandbox, watches),
+  exec: (command, options) => {
+    commands.push({ command, cwd: options?.cwd ?? "" });
+
+    const line = Predicate.isString(command) ? command : Arr.join(" ")(command);
+
+    return Effect.succeed({ exitCode: 0, stdout: `ran: ${line}\n`, stderr: "" });
+  },
+});
+
+const makeFakeE2B = (): FakeE2B => {
+  const sandboxes = new Map<string, FakeSandbox>();
+  const creates: FakeE2B["creates"] = [];
+  const connects: string[] = [];
+  const commands: FakeE2B["commands"] = [];
+  const watches: FakeE2B["watches"] = [];
+  let next = 0;
+
+  const client: SandboxClient = {
+    create: (options) => {
+      next += 1;
+
+      const sandbox: FakeSandbox = {
+        id: `sandbox-${next}`,
+        metadata: options?.metadata ?? {},
+        files: new Map([["/", { kind: "directory" }]]),
+      };
+
+      sandboxes.set(sandbox.id, sandbox);
+      creates.push(options ?? {});
+
+      return Effect.succeed(handleOf(sandbox, commands, watches));
+    },
+    connect: (sandboxId) => {
+      connects.push(sandboxId);
+
+      const sandbox = sandboxes.get(sandboxId);
+
+      return sandbox === undefined
+        ? Effect.fail(sandboxFailure(sandboxId))
+        : Effect.succeed(handleOf(sandbox, commands, watches));
+    },
+    list: (options) =>
+      Effect.succeed(
+        Arr.flatMap([...sandboxes.values()], (sandbox) => {
+          const wanted = options?.metadata;
+
+          const matches =
+            wanted === undefined ||
+            Arr.every(Record.toEntries(wanted), ([key, value]) => sandbox.metadata[key] === value);
+
+          return matches ? [{ sandboxID: sandbox.id }] : [];
+        }),
+      ),
+  };
+
+  return { client, sandboxes, creates, connects, commands, watches };
+};
+
+const testRuntimeContext: BaseRuntimeContext = {
+  Type: "test",
+  id: "test",
+  env: {},
+  get: () => Effect.undefined,
+  set: (id) => Effect.succeed(id),
+};
+
+const TestRuntime = Layer.succeed(RuntimeContext, testRuntimeContext);
+
+// SAFETY: ConversationId is a number branded at compile time only; the test needs two distinct identities.
+const alice = 1 as ConversationId;
+
+// SAFETY: ConversationId is a number branded at compile time only; the test needs two distinct identities.
+const bob = 2 as ConversationId;
+
+const builtFor = (
+  client: SandboxClient,
+  conversationId: ConversationId,
+  options?: SandboxEnvOptions,
+): Effect.Effect<ExecutionEnv, SandboxEnvError, RuntimeContext> =>
+  envOf(client, options).pipe(
+    Effect.flatMap((env) => Effect.promise(() => env({ conversationId }, BACKGROUND_CONTEXT))),
+  );
+
+describe("E2B envOf", () => {
+  it.effect("runs the conversation's shell inside its sandbox", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+      const output: string[] = [];
+
+      const result = yield* Effect.promise(() =>
+        env.exec("echo hi", { onOutput: (text) => output.push(text) }, BACKGROUND_CONTEXT),
+      );
+
+      expect(result).toStrictEqual({ ok: true, value: { exitCode: 0 } });
+      expect(output).toStrictEqual(["ran: echo hi\n"]);
+      expect(fake.commands).toStrictEqual([{ command: "echo hi", cwd: "/home/user" }]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reads back what it writes, and reports a missing file as not_found", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const written = yield* Effect.promise(() =>
+        env.writeFile("/home/user/note.txt", "hello", BACKGROUND_CONTEXT),
+      );
+
+      const read = yield* Effect.promise(() => env.readTextFile("note.txt", BACKGROUND_CONTEXT));
+      const info = yield* Effect.promise(() => env.fileInfo("note.txt", BACKGROUND_CONTEXT));
+
+      const missing = yield* Effect.promise(() =>
+        env.readTextFile("/home/user/absent.txt", BACKGROUND_CONTEXT),
+      );
+
+      expect(written.ok).toBe(true);
+      expect(read).toStrictEqual({ ok: true, value: "hello" });
+      expect(info.ok && info.value.kind).toBe("file");
+      expect(info.ok && info.value.size).toBe(5);
+      expect(missing.ok).toBe(false);
+
+      if (missing.ok) throw new Error("expected the missing file to fail");
+
+      expect(missing.error.code).toBe("not_found");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("appends to and truncates a file through one sandbox", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      yield* Effect.promise(() => env.writeFile("/home/user/log.txt", "ab", BACKGROUND_CONTEXT));
+      yield* Effect.promise(() => env.appendFile("/home/user/log.txt", "cd", BACKGROUND_CONTEXT));
+      yield* Effect.promise(() => env.truncateFile("/home/user/log.txt", 3, BACKGROUND_CONTEXT));
+
+      const read = yield* Effect.promise(() =>
+        env.readTextFile("/home/user/log.txt", BACKGROUND_CONTEXT),
+      );
+
+      expect(read).toStrictEqual({ ok: true, value: "abc" });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("boots one sandbox per conversation and reuses it within the process", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+      const first = yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+      const second = yield* Effect.promise(() => env({ conversationId: bob }, BACKGROUND_CONTEXT));
+      const again = yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+
+      expect(first.id).not.toBe(second.id);
+      expect(again.id).toBe(first.id);
+      expect(fake.creates).toHaveLength(2);
+      expect(fake.connects).toStrictEqual([]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("finds a conversation's sandbox by its tag after a restart", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const first = yield* builtFor(fake.client, alice);
+      const restarted = yield* builtFor(fake.client, alice);
+      const other = yield* builtFor(fake.client, bob);
+
+      expect(restarted.id).toBe(first.id);
+      expect(other.id).not.toBe(first.id);
+      expect(fake.creates).toHaveLength(2);
+      expect(fake.connects).toStrictEqual(["sandbox-1"]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("passes create options through and stamps the conversation tag", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+
+      yield* builtFor(fake.client, alice, {
+        create: { timeout: 1800, autoPause: true, metadata: { app: "review" } },
+      });
+
+      expect(fake.creates).toStrictEqual([
+        {
+          timeout: 1800,
+          autoPause: true,
+          metadata: { app: "review", [CONVERSATION_METADATA_KEY]: "1" },
+        },
+      ]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("rejects a metadata key the adapter owns", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+
+      const failure = yield* Effect.flip(
+        envOf(fake.client, {
+          create: { metadata: { [CONVERSATION_METADATA_KEY]: "someone-else" } },
+        }),
+      );
+
+      expect(failure._tag).toBe("SandboxEnvError");
+      expect(failure.message).toContain(CONVERSATION_METADATA_KEY);
+      expect(failure.message).toContain("Fix:");
+      expect(fake.creates).toStrictEqual([]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("spills output past the thresholds to a sandbox file", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const result = yield* Effect.promise(() =>
+        env.exec("echo hi", { spill: { afterBytes: 1, afterLines: 100 } }, BACKGROUND_CONTEXT),
+      );
+
+      if (!result.ok) throw new Error("expected the command to run");
+
+      const spillPath = result.value.spillPath;
+
+      if (spillPath === undefined) throw new Error("expected a spill file");
+
+      const spilled = yield* Effect.promise(() => env.readTextFile(spillPath, BACKGROUND_CONTEXT));
+
+      expect(spilled).toStrictEqual({ ok: true, value: "ran: echo hi\n" });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("watches files with E2B's native watch and stops delivering after stop", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+      const changes: FileChange[] = [];
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      const watched = yield* Effect.promise(() =>
+        env.watch(
+          [
+            {
+              path: "notes",
+              recursive: true,
+              exclude: { hidden: true, names: ["node_modules"] },
+            },
+          ],
+          (change) => changes.push(change),
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      if (!watched.ok) throw new Error("expected the watch to start");
+
+      expect(watched.value.mode).toBe("native");
+
+      const watch = fake.watches[0];
+
+      if (watch === undefined) throw new Error("expected a files.watch call");
+
+      expect(watch.path).toBe("/home/user/notes");
+      expect(watch.recursive).toBe(true);
+
+      // oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literals; importing the peer's event classes would pull the platform package into the fake.
+      watch.emit({ _tag: "Start" });
+      watch.emit({ _tag: "Filesystem", name: "a.txt", type: "EVENT_TYPE_CREATE" });
+      watch.emit({ _tag: "Filesystem", name: ".draft", type: "EVENT_TYPE_WRITE" });
+      watch.emit({ _tag: "Filesystem", name: "node_modules/dep.js", type: "EVENT_TYPE_CREATE" });
+      watch.emit({ _tag: "KeepAlive" });
+      // oxlint-enable anti-slop-effect/no-manual-tagged-construction
+
+      yield* Effect.sleep("10 millis");
+
+      expect(changes).toStrictEqual([{ kind: "paths", paths: ["/home/user/notes/a.txt"] }]);
+
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal after the watcher stops.
+      watch.emit({ _tag: "Filesystem", name: "b.txt", type: "EVENT_TYPE_CREATE" });
+
+      yield* Effect.sleep("10 millis");
+
+      expect(changes).toStrictEqual([{ kind: "paths", paths: ["/home/user/notes/a.txt"] }]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("stops the whole watch group on the first stream failure", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+      const changes: FileChange[] = [];
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+      yield* Effect.promise(() => env.createDir("other", undefined, BACKGROUND_CONTEXT));
+
+      const watched = yield* Effect.promise(() =>
+        env.watch(
+          [
+            { path: "notes", recursive: true },
+            { path: "other", recursive: true },
+          ],
+          (change) => changes.push(change),
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      if (!watched.ok) throw new Error("expected the watch to start");
+
+      const [first, second] = fake.watches;
+
+      if (first === undefined || second === undefined) {
+        throw new Error("expected two files.watch calls");
+      }
+
+      first.fail(sandboxFailure("/home/user/notes"));
+
+      yield* Effect.sleep("20 millis");
+
+      expect(changes).toHaveLength(1);
+
+      const failed = changes[0];
+
+      if (failed === undefined || failed.kind !== "failed") {
+        throw new Error("expected one failed change");
+      }
+
+      expect(failed.error.code).toBe("not_found");
+
+      // oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literals after the group has failed.
+      second.emit({ _tag: "Filesystem", name: "late.txt", type: "EVENT_TYPE_CREATE" });
+      // oxlint-enable anti-slop-effect/no-manual-tagged-construction
+      second.fail(sandboxFailure("/home/user/other"));
+
+      yield* Effect.sleep("20 millis");
+
+      expect(changes).toHaveLength(1);
+
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal after stop.
+      second.emit({ _tag: "Filesystem", name: "after-stop.txt", type: "EVENT_TYPE_CREATE" });
+
+      yield* Effect.sleep("10 millis");
+
+      expect(changes).toHaveLength(1);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reports a canonical path as unsupported", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const canonical = yield* Effect.promise(() =>
+        env.canonicalPath("note.txt", BACKGROUND_CONTEXT),
+      );
+
+      expect(canonical.ok).toBe(false);
+
+      if (canonical.ok) throw new Error("expected canonicalPath to be unsupported");
+
+      expect(canonical.error.code).toBe("not_supported");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("resolves relative paths against the conversation's cwd", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client, { cwd: "/workspace", home: "/home/user" });
+
+      const built = yield* Effect.promise(() =>
+        env({ conversationId: alice, cwd: "/workspace/app" }, BACKGROUND_CONTEXT),
+      );
+
+      expect(built.cwd).toBe("/workspace/app");
+
+      yield* Effect.promise(() => built.writeFile("note.txt", "hi", BACKGROUND_CONTEXT));
+
+      const sandbox = [...fake.sandboxes.values()][0];
+
+      expect(sandbox?.files.has("/workspace/app/note.txt")).toBe(true);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("resolves a relative options.cwd against the sandbox home", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client, { cwd: "workspace", home: "/home/user" });
+
+      const built = yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+
+      expect(built.cwd).toBe("/home/user/workspace");
+
+      yield* Effect.promise(() => built.writeFile("note.txt", "hi", BACKGROUND_CONTEXT));
+
+      const sandbox = [...fake.sandboxes.values()][0];
+
+      expect(sandbox?.files.has("/home/user/workspace/note.txt")).toBe(true);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  // Exec and watch are covered by the adapter-specific tests: the fake has no real command output or watch event source.
+  const conformanceCases = Arr.filter(
+    createEnvConformance({
+      assertions: createExpectAssertions(expect),
+      symlinks: false,
+      withEnv: (use) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const fake = makeFakeE2B();
+
+            const env = yield* builtFor(fake.client, alice, {
+              cwd: "/work",
+              home: "/home/user",
+            });
+
+            yield* Effect.promise(() => use(env));
+          }).pipe(Effect.provide(TestRuntime)),
+        ),
+    }),
+    (testCase) => !S.startsWith("watch")(testCase.name) && !S.includes("exec")(testCase.name),
+  );
+
+  for (const testCase of conformanceCases) {
+    it.live(testCase.name, () => Effect.promise(() => testCase.run()));
+  }
+});

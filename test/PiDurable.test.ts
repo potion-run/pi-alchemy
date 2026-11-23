@@ -42,5 +42,20 @@ describe("PiDurable", () => {
         expect(failure._tag).toBe("AgentRequestError");
       }),
     );
+
+    it.effect("maps wake and resume after close to AgentRequestError", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+        yield* agent.close;
+
+        const wake = yield* agent.wake.pipe(Effect.flip);
+        expect(wake._tag).toBe("AgentRequestError");
+        expect(wake.message).toContain("Fix:");
+
+        const resume = yield* agent.resume.pipe(Effect.flip);
+        expect(resume._tag).toBe("AgentRequestError");
+        expect(resume.message).toContain("Fix:");
+      }),
+    );
   });
 });
