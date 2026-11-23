@@ -42,6 +42,28 @@ Rivet actors are the remaining host follow-up. The Cloudflare host also has a
 real-Workerd runtime test (`pnpm test:cloudflare`) and a Quint model of its
 seam (`pnpm verify:seam`).
 
+## Testing
+
+`pnpm test` is the credential-free gate: the sandbox adapters run the
+pi-durable `ExecutionEnv` conformance suite against fakes, so it never touches
+E2B or Daytona.
+
+`pnpm test:e2e` is the live suite. It deploys a real sandbox, runs the same
+conformance contract (exec, watch, listFiles, symlinks) plus the
+one-sandbox-per-conversation guarantee through `envOf`, and deletes what it
+created. There is no emulator: each provider needs its key, and the file is
+skipped when it is absent.
+
+```sh
+E2B_API_KEY=... pnpm test:e2e
+DAYTONA_API_KEY=... pnpm test:e2e
+```
+
+Optional knobs: `E2B_TEMPLATE` (template alias, default `base`) and
+`DAYTONA_E2E_NAME` (sandbox name prefix, default `pi-e2e`). Both sandboxes are
+deleted in `afterAll`; the E2B one also gets a 10-minute auto-pausing timeout as
+a leak backstop.
+
 ## Install
 
 ```sh
