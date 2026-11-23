@@ -62,7 +62,9 @@ const SubmissionDraftBody = Schema.Union([
 
 const EntriesQuery = Schema.Struct({
   limit: Schema.optionalKey(
-    Schema.NumberFromString.pipe(Schema.check(Schema.isInt(), Schema.isGreaterThan(0))),
+    Schema.NumberFromString.pipe(
+      Schema.check(Schema.isInt(), Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1000)),
+    ),
   ),
 });
 

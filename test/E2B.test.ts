@@ -1,5 +1,5 @@
 import type { CreateSandboxOptions } from "@alchemy.run/e2b";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { ExecutionEnv, FileChange } from "@earendil-works/pi-durable/env";
 import { createEnvConformance, createExpectAssertions } from "@earendil-works/pi-durable/testing";
@@ -7,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { type BaseRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -23,9 +24,12 @@ import {
   type SandboxClient,
   type SandboxEntry,
   type SandboxEnvOptions,
+  type SandboxChild,
+  type SandboxExecResult,
   type SandboxFailure,
   type SandboxFiles,
   type SandboxHandle,
+  type SandboxOutput,
   type SandboxWatchEvent,
 } from "../src/E2B.ts";
 
@@ -40,17 +44,30 @@ interface FakeSandbox {
   readonly files: Map<string, FakeNode>;
 }
 
+interface FakeStart {
+  readonly command: string | readonly string[];
+  readonly cwd: string;
+  readonly emit: (chunk: SandboxOutput) => void;
+  readonly end: (result: SandboxExecResult) => void;
+  readonly fail: (failure: SandboxFailure) => void;
+}
+
 interface FakeE2B {
   readonly client: SandboxClient;
   readonly sandboxes: Map<string, FakeSandbox>;
   readonly creates: Array<CreateSandboxOptions>;
   readonly connects: string[];
   readonly commands: Array<{ readonly command: string | readonly string[]; readonly cwd: string }>;
+  readonly starts: FakeStart[];
+  readonly manual: { value: boolean };
+  readonly manualWatch: { value: boolean };
+  readonly defect: { value: boolean };
   readonly watches: Array<{
     readonly path: string;
     readonly recursive: boolean;
     readonly emit: (event: SandboxWatchEvent) => void;
     readonly fail: (failure: SandboxFailure) => void;
+    readonly end: () => void;
   }>;
 }
 
@@ -111,8 +128,15 @@ const childrenOf = (sandbox: FakeSandbox, path: string): ReadonlyArray<SandboxEn
   });
 };
 
-const filesOf = (sandbox: FakeSandbox, watches: FakeE2B["watches"]): SandboxFiles => ({
+const filesOf = (
+  sandbox: FakeSandbox,
+  watches: FakeE2B["watches"],
+  manualWatch: FakeE2B["manualWatch"],
+  defect: FakeE2B["defect"],
+): SandboxFiles => ({
   read: (path) => {
+    if (defect.value) return Effect.die(`the fake could not read ${path}`);
+
     const node = sandbox.files.get(path);
 
     if (node === undefined) return Effect.fail(sandboxFailure(path));
@@ -122,17 +146,6 @@ const filesOf = (sandbox: FakeSandbox, watches: FakeE2B["watches"]): SandboxFile
     }
 
     return Effect.succeed(node.bytes);
-  },
-  readText: (path) => {
-    const node = sandbox.files.get(path);
-
-    if (node === undefined) return Effect.fail(sandboxFailure(path));
-
-    if (node.kind === "directory") {
-      return Effect.fail(SandboxRefused.make({ message: `${path} is a directory` }));
-    }
-
-    return Effect.succeed(new TextDecoder().decode(node.bytes));
   },
   write: (path, data) => {
     const bytes = Predicate.isString(data) ? new TextEncoder().encode(data) : data;
@@ -199,7 +212,15 @@ const filesOf = (sandbox: FakeSandbox, watches: FakeE2B["watches"]): SandboxFile
       fail: (failure) => {
         Queue.failCauseUnsafe(queue, Cause.fail(failure));
       },
+      end: () => {
+        Queue.endUnsafe(queue);
+      },
     });
+
+    if (!manualWatch.value) {
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
+      Queue.offerUnsafe(queue, { _tag: "Start" });
+    }
 
     return Stream.fromQueue(queue);
   },
@@ -208,17 +229,59 @@ const filesOf = (sandbox: FakeSandbox, watches: FakeE2B["watches"]): SandboxFile
 const handleOf = (
   sandbox: FakeSandbox,
   commands: FakeE2B["commands"],
+  starts: FakeE2B["starts"],
+  manual: FakeE2B["manual"],
+  manualWatch: FakeE2B["manualWatch"],
+  defect: FakeE2B["defect"],
   watches: FakeE2B["watches"],
 ): SandboxHandle => ({
   sandboxId: sandbox.id,
-  files: filesOf(sandbox, watches),
-  exec: (command, options) => {
-    commands.push({ command, cwd: options?.cwd ?? "" });
+  files: filesOf(sandbox, watches, manualWatch, defect),
+  start: (command, options) =>
+    Effect.sync((): SandboxChild => {
+      const cwd = options?.cwd ?? "";
+      const queue = Effect.runSync(Queue.unbounded<SandboxOutput, SandboxFailure>());
+      const exited = Deferred.makeUnsafe<SandboxExecResult, SandboxFailure>();
+      const encoder = new TextEncoder();
+      const line = Predicate.isString(command) ? command : Arr.join(" ")(command);
+      const text = `ran: ${line}\n`;
 
-    const line = Predicate.isString(command) ? command : Arr.join(" ")(command);
+      commands.push({ command, cwd });
 
-    return Effect.succeed({ exitCode: 0, stdout: `ran: ${line}\n`, stderr: "" });
-  },
+      const settle = (result: SandboxExecResult) => {
+        Queue.endUnsafe(queue);
+        Deferred.doneUnsafe(exited, Effect.succeed(result));
+      };
+
+      const start: FakeStart = {
+        command,
+        cwd,
+        emit: (chunk) => {
+          Queue.offerUnsafe(queue, chunk);
+        },
+        end: settle,
+        fail: (failure) => {
+          Queue.failCauseUnsafe(queue, Cause.fail(failure));
+          Deferred.doneUnsafe(exited, Effect.fail(failure));
+        },
+      };
+
+      starts.push(start);
+
+      if (!manual.value) {
+        Queue.offerUnsafe(queue, { fd: "stdout", data: encoder.encode(text) });
+        settle({ exitCode: 0, stdout: text, stderr: "" });
+      }
+
+      return {
+        output: Stream.fromQueue(queue),
+        kill: () =>
+          Effect.sync(() => {
+            settle({ exitCode: 137, stdout: "", stderr: "" });
+          }),
+        wait: Deferred.await(exited),
+      };
+    }),
 });
 
 const makeFakeE2B = (): FakeE2B => {
@@ -226,6 +289,10 @@ const makeFakeE2B = (): FakeE2B => {
   const creates: FakeE2B["creates"] = [];
   const connects: string[] = [];
   const commands: FakeE2B["commands"] = [];
+  const starts: FakeE2B["starts"] = [];
+  const manual = { value: false };
+  const manualWatch = { value: false };
+  const defect = { value: false };
   const watches: FakeE2B["watches"] = [];
   let next = 0;
 
@@ -242,7 +309,9 @@ const makeFakeE2B = (): FakeE2B => {
       sandboxes.set(sandbox.id, sandbox);
       creates.push(options ?? {});
 
-      return Effect.succeed(handleOf(sandbox, commands, watches));
+      return Effect.succeed(
+        handleOf(sandbox, commands, starts, manual, manualWatch, defect, watches),
+      );
     },
     connect: (sandboxId) => {
       connects.push(sandboxId);
@@ -251,7 +320,7 @@ const makeFakeE2B = (): FakeE2B => {
 
       return sandbox === undefined
         ? Effect.fail(sandboxFailure(sandboxId))
-        : Effect.succeed(handleOf(sandbox, commands, watches));
+        : Effect.succeed(handleOf(sandbox, commands, starts, manual, manualWatch, defect, watches));
     },
     list: (options) =>
       Effect.succeed(
@@ -267,7 +336,18 @@ const makeFakeE2B = (): FakeE2B => {
       ),
   };
 
-  return { client, sandboxes, creates, connects, commands, watches };
+  return {
+    client,
+    sandboxes,
+    creates,
+    connects,
+    commands,
+    starts,
+    manual,
+    manualWatch,
+    defect,
+    watches,
+  };
 };
 
 const testRuntimeContext: BaseRuntimeContext = {
@@ -294,6 +374,15 @@ const builtFor = (
   envOf(client, options).pipe(
     Effect.flatMap((env) => Effect.promise(() => env({ conversationId }, BACKGROUND_CONTEXT))),
   );
+
+const aborting = () => {
+  const controller = new AbortController();
+
+  return {
+    context: withAbortSignal(controller.signal, BACKGROUND_CONTEXT),
+    abort: () => controller.abort(),
+  };
+};
 
 describe("E2B envOf", () => {
   it.effect("runs the conversation's shell inside its sandbox", () =>
@@ -562,6 +651,197 @@ describe("E2B envOf", () => {
     }).pipe(Effect.provide(TestRuntime)),
   );
 
+  it.live("does not report a watcher before its stream has started", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manualWatch.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      let settled = false;
+
+      const watching = env
+        .watch([{ path: "notes", recursive: true }], () => undefined, BACKGROUND_CONTEXT)
+        .then((result) => {
+          settled = true;
+
+          return result;
+        });
+
+      yield* Effect.sleep("20 millis");
+
+      expect(settled).toBe(false);
+
+      const watch = fake.watches[0];
+
+      if (watch === undefined) throw new Error("expected a files.watch call");
+
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
+      watch.emit({ _tag: "Start" });
+
+      const watched = yield* Effect.promise(() => watching);
+
+      expect(watched.ok).toBe(true);
+
+      if (!watched.ok) return;
+
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("returns the failure instead of a watcher when the stream fails before it starts", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manualWatch.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      const watching = env.watch(
+        [{ path: "notes", recursive: true }],
+        () => undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      yield* Effect.sleep("20 millis");
+
+      const watch = fake.watches[0];
+
+      if (watch === undefined) throw new Error("expected a files.watch call");
+
+      watch.fail(sandboxFailure("/home/user/notes"));
+
+      const watched = yield* Effect.promise(() => watching);
+
+      if (watched.ok) throw new Error("expected the watch to fail to start");
+
+      expect(watched.error.code).toBe("not_found");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("returns the startup failure when the stream fails right after its first event", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manualWatch.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      const watching = env.watch(
+        [{ path: "notes", recursive: true }],
+        () => undefined,
+        BACKGROUND_CONTEXT,
+      );
+
+      yield* Effect.sleep("20 millis");
+
+      const watch = fake.watches[0];
+
+      if (watch === undefined) throw new Error("expected a files.watch call");
+
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
+      watch.emit({ _tag: "Start" });
+      watch.fail(sandboxFailure("/home/user/notes"));
+
+      const watched = yield* Effect.promise(() => watching);
+
+      if (watched.ok) throw new Error("expected the watch to fail to start");
+
+      expect(watched.error.code).toBe("not_found");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("reports a failed change when the watch stream ends", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+      const changes: FileChange[] = [];
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      const watched = yield* Effect.promise(() =>
+        env.watch(
+          [{ path: "notes", recursive: true }],
+          (change) => changes.push(change),
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      if (!watched.ok) throw new Error("expected the watch to start");
+
+      const watch = fake.watches[0];
+
+      if (watch === undefined) throw new Error("expected a files.watch call");
+
+      watch.end();
+
+      yield* Effect.sleep("20 millis");
+
+      expect(changes).toHaveLength(1);
+
+      const failed = changes[0];
+
+      if (failed === undefined || failed.kind !== "failed") {
+        throw new Error("expected a failed change");
+      }
+
+      expect(failed.error.code).toBe("unknown");
+      expect(failed.error.message).toContain("ended");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("reports a throwing onChange as a failed change and stops", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+      const changes: FileChange[] = [];
+      let threw = false;
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      const watched = yield* Effect.promise(() =>
+        env.watch(
+          [{ path: "notes", recursive: true }],
+          (change) => {
+            if (change.kind === "paths" && !threw) {
+              threw = true;
+
+              throw new Error("boom");
+            }
+
+            changes.push(change);
+          },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      if (!watched.ok) throw new Error("expected the watch to start");
+
+      const watch = fake.watches[0];
+
+      if (watch === undefined) throw new Error("expected a files.watch call");
+
+      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
+      watch.emit({ _tag: "Filesystem", name: "a.txt", type: "EVENT_TYPE_CREATE" });
+
+      yield* Effect.sleep("20 millis");
+
+      expect(threw).toBe(true);
+      expect(changes).toHaveLength(1);
+
+      const failed = changes[0];
+
+      if (failed === undefined || failed.kind !== "failed") {
+        throw new Error("expected a failed change");
+      }
+
+      expect(failed.error.message).toBe("boom");
+
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
   it.effect("reports a canonical path as unsupported", () =>
     Effect.gen(function* () {
       const fake = makeFakeE2B();
@@ -612,6 +892,265 @@ describe("E2B envOf", () => {
       const sandbox = [...fake.sandboxes.values()][0];
 
       expect(sandbox?.files.has("/home/user/workspace/note.txt")).toBe(true);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("delivers output as it arrives, before the command exits", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manual.value = true;
+      const env = yield* builtFor(fake.client, alice);
+      const output: string[] = [];
+      let settled = false;
+
+      const running = env
+        .exec("slow", { onOutput: (text) => output.push(text) }, BACKGROUND_CONTEXT)
+        .then((result) => {
+          settled = true;
+
+          return result;
+        });
+
+      yield* Effect.sleep("20 millis");
+
+      const start = fake.starts[0];
+
+      if (start === undefined) throw new Error("expected the command to start");
+
+      start.emit({ fd: "stdout", data: new TextEncoder().encode("first\n") });
+
+      yield* Effect.sleep("20 millis");
+
+      expect(output).toStrictEqual(["first\n"]);
+      expect(settled).toBe(false);
+
+      start.end({ exitCode: 0, stdout: "first\n", stderr: "" });
+
+      const result = yield* Effect.promise(() => running);
+
+      expect(result).toStrictEqual({ ok: true, value: { exitCode: 0 } });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("preserves the output of a command that times out", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manual.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      const running = env.exec(
+        "slow",
+        { timeout: 0.05, spill: { afterBytes: 1, afterLines: 100 } },
+        BACKGROUND_CONTEXT,
+      );
+
+      yield* Effect.sleep("10 millis");
+
+      const start = fake.starts[0];
+
+      if (start === undefined) throw new Error("expected the command to start");
+
+      start.emit({ fd: "stdout", data: new TextEncoder().encode("partial\n") });
+
+      const result = yield* Effect.promise(() => running);
+
+      if (result.ok) throw new Error("expected the command to time out");
+
+      expect(result.error.code).toBe("timeout");
+
+      const spillPath = result.error.spillPath;
+
+      if (spillPath === undefined) throw new Error("expected the output to be preserved");
+
+      const spilled = yield* Effect.promise(() => env.readTextFile(spillPath, BACKGROUND_CONTEXT));
+
+      expect(spilled).toStrictEqual({ ok: true, value: "partial\n" });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("preserves the output of an aborted command", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manual.value = true;
+      const env = yield* builtFor(fake.client, alice);
+      const cancellation = aborting();
+
+      const running = env.exec(
+        "slow",
+        { spill: { afterBytes: 1, afterLines: 100 } },
+        cancellation.context,
+      );
+
+      yield* Effect.sleep("10 millis");
+
+      const start = fake.starts[0];
+
+      if (start === undefined) throw new Error("expected the command to start");
+
+      start.emit({ fd: "stdout", data: new TextEncoder().encode("partial\n") });
+
+      yield* Effect.sleep("10 millis");
+
+      cancellation.abort();
+
+      const result = yield* Effect.promise(() => running);
+
+      if (result.ok) throw new Error("expected the command to abort");
+
+      expect(result.error.code).toBe("aborted");
+
+      const spillPath = result.error.spillPath;
+
+      if (spillPath === undefined) throw new Error("expected the output to be preserved");
+
+      const spilled = yield* Effect.promise(() => env.readTextFile(spillPath, BACKGROUND_CONTEXT));
+
+      expect(spilled).toStrictEqual({ ok: true, value: "partial\n" });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reports a throwing onOutput as a callback error", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const result = yield* Effect.promise(() =>
+        env.exec(
+          "echo hi",
+          {
+            onOutput: () => {
+              throw new Error("boom");
+            },
+          },
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      if (result.ok) throw new Error("expected the callback to fail");
+
+      expect(result.error.code).toBe("callback_error");
+      expect(result.error.message).toBe("boom");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.live("does not spill an empty output", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manual.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      const running = env.exec(
+        "noop",
+        { spill: { afterBytes: 1, afterLines: 0 } },
+        BACKGROUND_CONTEXT,
+      );
+
+      yield* Effect.sleep("10 millis");
+
+      const start = fake.starts[0];
+
+      if (start === undefined) throw new Error("expected the command to start");
+
+      start.end({ exitCode: 0, stdout: "", stderr: "" });
+
+      const result = yield* Effect.promise(() => running);
+
+      expect(result).toStrictEqual({ ok: true, value: { exitCode: 0 } });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("joins relative paths without dropping leading parent segments", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const parent = yield* Effect.promise(() => env.joinPath(["..", "a"], BACKGROUND_CONTEXT));
+      const empty = yield* Effect.promise(() => env.joinPath([], BACKGROUND_CONTEXT));
+
+      expect(parent).toStrictEqual({ ok: true, value: "../a" });
+      expect(empty).toStrictEqual({ ok: true, value: "." });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("refuses a non-recursive create over an existing path", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
+
+      const existing = yield* Effect.promise(() =>
+        env.createDir("notes", { recursive: false }, BACKGROUND_CONTEXT),
+      );
+
+      const missingParent = yield* Effect.promise(() =>
+        env.createDir("missing/child", { recursive: false }, BACKGROUND_CONTEXT),
+      );
+
+      const nested = yield* Effect.promise(() =>
+        env.createDir("missing/child", { recursive: true }, BACKGROUND_CONTEXT),
+      );
+
+      if (existing.ok) throw new Error("expected an existing directory to be refused");
+
+      expect(existing.error.code).toBe("invalid");
+
+      if (missingParent.ok) throw new Error("expected a missing parent to be refused");
+
+      expect(missingParent.error.code).toBe("not_found");
+      expect(nested.ok).toBe(true);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("refuses a temp name with a path separator", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const directory = yield* Effect.promise(() => env.createTempDir("a/b", BACKGROUND_CONTEXT));
+
+      const prefix = yield* Effect.promise(() =>
+        env.createTempFile({ prefix: "a/b" }, BACKGROUND_CONTEXT),
+      );
+
+      const suffix = yield* Effect.promise(() =>
+        env.createTempFile({ suffix: "/x" }, BACKGROUND_CONTEXT),
+      );
+
+      for (const result of [directory, prefix, suffix]) {
+        if (result.ok) throw new Error("expected the temp name to be refused");
+
+        expect(result.error.code).toBe("invalid");
+      }
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("keeps a byte-order mark when reading text", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      yield* Effect.promise(() =>
+        env.writeFile("bom.txt", Uint8Array.from([0xef, 0xbb, 0xbf, 0x61]), BACKGROUND_CONTEXT),
+      );
+
+      const text = yield* Effect.promise(() => env.readTextFile("bom.txt", BACKGROUND_CONTEXT));
+
+      expect(text).toStrictEqual({ ok: true, value: "\uFEFFa" });
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reports an untyped interruption that was not aborted as unknown", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.defect.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      const read = yield* Effect.promise(() => env.readTextFile("note.txt", BACKGROUND_CONTEXT));
+
+      if (read.ok) throw new Error("expected the read to fail");
+
+      expect(read.error.code).toBe("unknown");
     }).pipe(Effect.provide(TestRuntime)),
   );
 

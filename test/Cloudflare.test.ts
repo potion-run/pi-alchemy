@@ -5,6 +5,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -15,6 +16,7 @@ import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import { AgentHost } from "../src/AgentHost.ts";
 import { CloudflareAlarm, CloudflareHost, type AgentObjectState } from "../src/Cloudflare.ts";
+import type { AgentStartError } from "../src/Errors.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
 const models = createModels();
@@ -370,6 +372,55 @@ describe("CloudflareHost", () => {
 
       const failure = yield* agent.entries().pipe(Effect.flip);
       expect(failure._tag).toBe("AgentRequestError");
+    }),
+  );
+
+  it.effect(
+    "fails an acquire that outlives the host scope instead of returning a closed Harness",
+    () =>
+      Effect.gen(function* () {
+        const fake = makeState();
+        const scope = yield* Scope.make();
+        const context = yield* Layer.buildWithScope(CloudflareHost(fake.state), scope);
+
+        fake.deferNextAlarmWrite();
+
+        const fiber = yield* Effect.forkChild(
+          PiDurable({ models }).pipe(Effect.provideContext(context)),
+        );
+
+        yield* fake.waitForPending(1);
+        yield* Scope.close(scope, Exit.void);
+        fake.resolvePending(0);
+
+        const exit = yield* Fiber.await(fiber);
+
+        expect(Exit.isFailure(exit)).toBe(true);
+
+        if (!Exit.isFailure(exit)) throw new Error("expected the acquire to fail");
+
+        const failure = Cause.findErrorOption<AgentStartError>(exit.cause);
+
+        if (Option.isNone(failure)) throw new Error("expected a typed failure");
+
+        expect(failure.value._tag).toBe("AgentStartError");
+        expect(failure.value.message).toContain("closed");
+      }),
+  );
+
+  it.effect("refuses to arm after the host scope closes", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+      const scope = yield* Scope.make();
+      const context = yield* Layer.buildWithScope(CloudflareHost(fake.state), scope);
+      const host = yield* AgentHost.pipe(Effect.provideContext(context));
+
+      yield* Scope.close(scope, Exit.void);
+
+      const failure = yield* host.arm.pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentRequestError");
+      expect(failure.message).toContain("closed");
     }),
   );
 

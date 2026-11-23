@@ -1,17 +1,19 @@
 // oxlint-disable effecttsgo/async-function -- `ExecutionEnv` is pi-durable's Promise contract for files and processes, so this module exists to enter and leave Effect at that boundary; every `async` here is that boundary, not un-Effect control flow.
 // oxlint-disable enfect/prefer-option-over-null -- these types are structural views of E2B's and pi-durable's own interfaces, which model absence with `undefined`; `Option` here would break assignability with the peer and change no behaviour.
-import type { CreateSandboxOptions } from "@alchemy.run/e2b";
-import type { Context as PiContext } from "@earendil-works/chord/context";
+import type { CreateSandboxOptions, ListSandboxesOptions } from "@alchemy.run/e2b";
+import { withoutAbortSignal, type Context as PiContext } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import {
   err,
   ExecutionError,
   FileError,
   ok,
+  StreamDecoder,
   toError,
   type BinaryReader,
   type DirReader,
   type ExecutionEnv,
+  type FileChange,
   type FileErrorCode,
   type FileInfo,
   type FileKind,
@@ -27,12 +29,14 @@ import {
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as S from "effect/String";
 import { SandboxEnvError } from "./Errors.ts";
@@ -86,7 +90,6 @@ export interface SandboxWatchEvent {
 /** The sandbox file calls this adapter uses; E2B's `files` handle satisfies it. */
 export interface SandboxFiles {
   read(path: string): Effect.Effect<Uint8Array, SandboxFailure, RuntimeContext>;
-  readText(path: string): Effect.Effect<string, SandboxFailure, RuntimeContext>;
   write(
     path: string,
     data: string | Uint8Array,
@@ -108,11 +111,10 @@ export interface SandboxFiles {
   ): Stream.Stream<SandboxWatchEvent, SandboxFailure, RuntimeContext>;
 }
 
-/** The options this adapter sends to E2B's `exec`; E2B's own `ExecOptions` satisfies it. */
-export interface SandboxExecOptions {
+/** The options this adapter sends to E2B's `start`; E2B's own `StartOptions` satisfies it. */
+export interface SandboxStartOptions {
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string>>;
-  readonly timeout?: Duration.Duration;
 }
 
 /** What a finished sandbox command printed; E2B's `ExecResult` satisfies it. */
@@ -124,14 +126,29 @@ export interface SandboxExecResult {
   readonly error?: string | undefined;
 }
 
+/** One piece of a running command's output. */
+export interface SandboxOutput {
+  readonly fd: "stdout" | "stderr";
+  readonly data: Uint8Array;
+}
+
+/** A started command; closing what started it detaches, it keeps running. */
+export interface SandboxChild {
+  readonly output: Stream.Stream<SandboxOutput, SandboxFailure, RuntimeContext>;
+  readonly kill: (
+    signal?: "SIGTERM" | "SIGKILL",
+  ) => Effect.Effect<void, SandboxFailure, RuntimeContext>;
+  readonly wait: Effect.Effect<SandboxExecResult, SandboxFailure, RuntimeContext>;
+}
+
 /** The sandbox calls one conversation's environment uses; E2B's `E2BSandbox` satisfies it. */
 export interface SandboxHandle {
   readonly sandboxId: string;
   readonly files: SandboxFiles;
-  exec(
+  start(
     command: string | readonly [string, ...string[]],
-    options?: SandboxExecOptions,
-  ): Effect.Effect<SandboxExecResult, SandboxFailure, RuntimeContext>;
+    options?: SandboxStartOptions,
+  ): Effect.Effect<SandboxChild, SandboxFailure, RuntimeContext | Scope.Scope>;
 }
 
 /** The `E2B.CreateSandbox` client calls this adapter uses; its `SandboxesClient` satisfies it. */
@@ -143,10 +160,9 @@ export interface SandboxClient {
     sandboxId: string,
     options?: { readonly timeout?: number; readonly memory?: boolean },
   ): Effect.Effect<SandboxHandle, SandboxFailure, RuntimeContext>;
-  list(options?: {
-    readonly metadata?: Readonly<Record<string, string>>;
-    readonly state?: ReadonlyArray<string>;
-  }): Effect.Effect<ReadonlyArray<{ readonly sandboxID: string }>, SandboxFailure, RuntimeContext>;
+  list(
+    options?: ListSandboxesOptions,
+  ): Effect.Effect<ReadonlyArray<{ readonly sandboxID: string }>, SandboxFailure, RuntimeContext>;
 }
 
 /**
@@ -194,6 +210,10 @@ const DEFAULT_HOME = "/home/user";
 
 const TEMP_ROOT = "/tmp";
 
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+const decodeText = (bytes: Uint8Array): string => textDecoder.decode(bytes);
+
 const fileKindOf = (type: string): FileKind | undefined => {
   if (type === "FILE_TYPE_FILE") return "file";
 
@@ -222,15 +242,17 @@ const fileCodeOf = (failure: SandboxFailure): FileErrorCode => {
   return "unknown";
 };
 
-const fileErrorOf = (cause: Cause.Cause<SandboxFailure>, path: string): FileError => {
+const fileErrorOf = (
+  cause: Cause.Cause<SandboxFailure>,
+  path: string,
+  aborted: boolean,
+): FileError => {
   const failure = failureOf(cause);
 
   if (failure === undefined) {
-    return new FileError(
-      "aborted",
-      "The E2B sandbox call was interrupted before it answered",
-      path,
-    );
+    return aborted
+      ? new FileError("aborted", "aborted", path)
+      : new FileError("unknown", "The E2B sandbox call was interrupted before it answered", path);
   }
 
   const message = messageOf(failure);
@@ -279,9 +301,7 @@ const expandHome = (home: string, path: string): string => {
 const joinPath = (parts: readonly string[]): string => {
   const joined = Arr.join("/")(parts);
 
-  return S.startsWith("/")(joined)
-    ? normalizePath(joined, "rooted")
-    : S.slice(1)(normalizePath(`/${joined}`, "rooted"));
+  return normalizePath(joined, S.startsWith("/")(joined) ? "rooted" : "relative");
 };
 
 const resolvePath = (home: string, cwd: string, path: string): string => {
@@ -609,61 +629,110 @@ const readLines = async (
   }
 };
 
-const execOptionsOf = (
-  cwd: string,
-  options: ShellExecOptions | undefined,
-  timeout: Duration.Duration | undefined,
-): SandboxExecOptions => {
-  const base: SandboxExecOptions = { cwd };
-  const withEnv = options?.env === undefined ? base : { ...base, env: options.env };
+const startOptionsOf = (cwd: string, options: ShellExecOptions | undefined): SandboxStartOptions =>
+  options?.env === undefined ? { cwd } : { cwd, env: options.env };
 
-  return timeout === undefined ? withEnv : { ...withEnv, timeout };
+const NEWLINE = 0x0a;
+
+const countNewlines = (chunk: Uint8Array): number => {
+  let count = 0;
+
+  for (let index = chunk.indexOf(NEWLINE); index !== -1; index = chunk.indexOf(NEWLINE, index + 1))
+    count++;
+
+  return count;
 };
 
-const deliverOutput = (
-  onOutput: ShellExecOptions["onOutput"],
-  result: SandboxExecResult,
-  context: PiContext,
-): Result<void, ExecutionError> => {
-  if (onOutput === undefined) return ok(undefined);
+interface CallbackState {
+  failed: boolean;
+  error?: ExecutionError;
+}
 
-  try {
-    if (result.stdout !== "") onOutput(result.stdout, context, { stream: "stdout" });
+interface OutputTap {
+  readonly push: (chunk: SandboxOutput) => void;
+  readonly finish: () => {
+    readonly callback: CallbackState;
+    readonly raw: Uint8Array;
+    readonly bytes: number;
+    readonly lines: number;
+    readonly spilled: boolean;
+  };
+}
 
-    if (result.stderr !== "") onOutput(result.stderr, context, { stream: "stderr" });
+/** Decode a running command's output for its caller and keep the raw bytes for `spill`. */
+const makeOutputTap = (context: PiContext, options?: ShellExecOptions): OutputTap => {
+  const stdout = new StreamDecoder();
+  const stderr = new StreamDecoder();
+  const raw: Uint8Array[] = [];
+  const counts = { bytes: 0, newlines: 0, lastByte: NEWLINE, spilled: false };
+  const callback: CallbackState = { failed: false };
+  const spill = options?.spill;
 
-    return ok(undefined);
-  } catch (error) {
-    const cause = toError(error);
+  const emit = (text: string, stream: "stdout" | "stderr") => {
+    if (text === "" || options?.onOutput === undefined || callback.failed) return;
 
-    return err(new ExecutionError("callback_error", cause.message, cause));
-  }
+    try {
+      options.onOutput(text, context, { stream });
+    } catch (error) {
+      const cause = toError(error);
+
+      callback.failed = true;
+      callback.error = new ExecutionError("callback_error", cause.message, cause);
+    }
+  };
+
+  const linesOf = (): number =>
+    counts.newlines + (counts.bytes > 0 && counts.lastByte !== NEWLINE ? 1 : 0);
+
+  return {
+    push: (chunk) => {
+      if (callback.failed) return;
+
+      raw.push(chunk.data);
+      counts.bytes += chunk.data.length;
+      counts.newlines += countNewlines(chunk.data);
+
+      if (chunk.data.length > 0) counts.lastByte = chunk.data[chunk.data.length - 1] ?? NEWLINE;
+
+      if (spill !== undefined && !counts.spilled) {
+        counts.spilled = exceedsSpill(counts.bytes, linesOf(), spill);
+      }
+
+      emit((chunk.fd === "stdout" ? stdout : stderr).decode(chunk.data), chunk.fd);
+    },
+    finish: () => {
+      emit(stdout.decode(), "stdout");
+      emit(stderr.decode(), "stderr");
+
+      return {
+        callback,
+        raw: concatBytes(raw),
+        bytes: counts.bytes,
+        lines: linesOf(),
+        spilled: counts.spilled,
+      };
+    },
+  };
 };
 
 interface SpillFiles {
   readonly create: (context: PiContext) => Promise<Result<string, FileError>>;
   readonly write: (
     path: string,
-    content: string,
+    content: string | Uint8Array,
     context: PiContext,
   ) => Promise<Result<void, FileError>>;
 }
 
-/**
- * The spill this adapter writes holds `stdout` then `stderr`: E2B's `exec`
- * returns the streams separately, so the arrival order across them is already
- * gone by the time a complete output exists to preserve.
- */
 const spillOf = async (
   files: SpillFiles,
-  output: string,
+  output: Uint8Array,
+  bytes: number,
+  lines: number,
   spill: ShellExecOptions["spill"],
   context: PiContext,
 ): Promise<Result<Option.Option<string>, ExecutionError>> => {
   if (spill === undefined) return ok(Option.none());
-
-  const bytes = new TextEncoder().encode(output).length;
-  const lines = Arr.length(S.split("\n")(output)) - 1 + (S.endsWith("\n")(output) ? 0 : 1);
 
   if (!exceedsSpill(bytes, lines, spill)) return ok(Option.none());
 
@@ -714,7 +783,9 @@ const makeEnv = (
 
     const exit = await run(effect, { signal: context.abortSignal });
 
-    return Exit.isSuccess(exit) ? ok(exit.value) : err(fileErrorOf(exit.cause, path));
+    return Exit.isSuccess(exit)
+      ? ok(exit.value)
+      : err(fileErrorOf(exit.cause, path, context.abortSignal?.aborted === true));
   };
 
   const statEntry = (path: string, context: PiContext) =>
@@ -722,15 +793,16 @@ const makeEnv = (
 
   const resolve = (path: string): string => resolvePath(home, env.cwd, path);
 
-  const readText = (path: string, context: PiContext): Promise<Result<string, FileError>> => {
+  const readText = async (path: string, context: PiContext): Promise<Result<string, FileError>> => {
     const resolved = resolve(path);
+    const bytes = await file(sandbox.files.read(resolved), resolved, context);
 
-    return file(sandbox.files.readText(resolved), resolved, context);
+    return bytes.ok ? ok(decodeText(bytes.value)) : bytes;
   };
 
-  const writeText = (
+  const writeContent = (
     path: string,
-    content: string,
+    content: string | Uint8Array,
     context: PiContext,
   ): Promise<Result<void, FileError>> => {
     const resolved = resolve(path);
@@ -742,6 +814,16 @@ const makeEnv = (
     prefix: string | undefined,
     context: PiContext,
   ): Promise<Result<string, FileError>> => {
+    if (prefix !== undefined && S.includes("/")(prefix)) {
+      return err(
+        new FileError(
+          "invalid",
+          "A sandbox temp name cannot contain a path separator; files live under /tmp",
+          TEMP_ROOT,
+        ),
+      );
+    }
+
     const path = joinPath([TEMP_ROOT, `${prefix ?? "tmp-"}${uniqueName()}`]);
     const created = await file(sandbox.files.makeDir(path), path, context);
 
@@ -768,35 +850,64 @@ const makeEnv = (
     return read.ok ? ok(textLineReaderOf(read.value, resolve(path))) : err(read.error);
   };
 
-  const completed = async (
-    result: SandboxExecResult,
+  type FinishedOutput = ReturnType<OutputTap["finish"]>;
+
+  const spillOutput = (
+    output: FinishedOutput,
     options: ShellExecOptions | undefined,
     context: PiContext,
-  ): Promise<Result<ShellExecResult, ExecutionError>> => {
-    if (result.error !== undefined && result.error !== "") {
-      return err(new ExecutionError("spawn_error", result.error));
-    }
-
-    const delivered = deliverOutput(options?.onOutput, result, context);
-
-    if (!delivered.ok) return delivered;
-
-    const spillPath = await spillOf(
-      { create: createOutputFile, write: writeText },
-      `${result.stdout}${result.stderr}`,
+  ): Promise<Result<Option.Option<string>, ExecutionError>> =>
+    spillOf(
+      { create: createOutputFile, write: writeContent },
+      output.raw,
+      output.bytes,
+      output.lines,
       options?.spill,
       context,
     );
 
-    if (!spillPath.ok) return spillPath;
+  const completed = async (
+    result: SandboxExecResult,
+    output: FinishedOutput,
+    options: ShellExecOptions | undefined,
+    context: PiContext,
+  ): Promise<Result<ShellExecResult, ExecutionError>> => {
+    if (output.callback.failed) {
+      return err(output.callback.error ?? new ExecutionError("callback_error", "onOutput failed"));
+    }
 
-    const spilled = spillPath.value;
+    if (result.error !== undefined && result.error !== "") {
+      return err(new ExecutionError("spawn_error", result.error));
+    }
+
+    if (options?.spill === undefined || !output.spilled) {
+      return ok({ exitCode: result.exitCode });
+    }
+
+    const spilled = await spillOutput(output, options, context);
+
+    if (!spilled.ok) return spilled;
 
     return ok(
-      Option.isNone(spilled)
+      Option.isNone(spilled.value)
         ? { exitCode: result.exitCode }
-        : { exitCode: result.exitCode, spillPath: spilled.value },
+        : { exitCode: result.exitCode, spillPath: spilled.value.value },
     );
+  };
+
+  const preserve = async (
+    failure: ExecutionError,
+    output: FinishedOutput,
+    options: ShellExecOptions | undefined,
+    context: PiContext,
+  ): Promise<Result<never, ExecutionError>> => {
+    if (options?.spill === undefined || !output.spilled) return err(failure);
+
+    const spilled = await spillOutput(output, options, withoutAbortSignal(context));
+
+    if (spilled.ok && Option.isSome(spilled.value)) failure.spillPath = spilled.value.value;
+
+    return err(failure);
   };
 
   const env: ExecutionEnv = {
@@ -857,7 +968,7 @@ const makeEnv = (
       return bytes.ok ? ok(binaryReaderOf(bytes.value, info.value)) : bytes;
     },
 
-    writeFile: writeText,
+    writeFile: writeContent,
 
     appendFile: async (path, content, context) => {
       const resolved = resolve(path);
@@ -984,7 +1095,11 @@ const makeEnv = (
         plans.push(plan.value);
       }
 
+      const base = plans[0]?.base ?? "/";
+      const started = Arr.map(plans, () => Deferred.makeUnsafe<void, FileError>());
       let active = true;
+      let ready = false;
+      let stopped: FileError | undefined;
       let fibers: ReadonlyArray<Fiber.Fiber<void, never>> = [];
 
       const halt = async () => {
@@ -993,42 +1108,107 @@ const makeEnv = (
         await run(Fiber.interruptAll(fibers));
       };
 
-      const fail = (failure: SandboxFailure, plan: WatchPlan) => {
+      const reach = (index: number, outcome: Effect.Effect<void, FileError>) => {
+        const deferred = started[index];
+
+        if (deferred !== undefined) Deferred.doneUnsafe(deferred, outcome);
+      };
+
+      const stop = (error: FileError) => {
         if (!active) return;
 
         active = false;
+        stopped = error;
 
-        onChange({
-          kind: "failed",
-          error: new FileError(fileCodeOf(failure), messageOf(failure), plan.base),
-        });
+        if (ready) {
+          try {
+            onChange({ kind: "failed", error });
+          } catch {
+            // A callback that threw on a path cannot be handed the failure that stopped it.
+          }
+        }
 
         void halt();
       };
 
-      fibers = Arr.map(plans, (plan) =>
+      const notify = (change: FileChange, plan: WatchPlan) => {
+        if (!active) return;
+
+        try {
+          onChange(change);
+        } catch (error) {
+          stop(new FileError("unknown", toError(error).message, plan.base));
+        }
+      };
+
+      fibers = Arr.map(plans, (plan, index) =>
         fork(
           sandbox.files.watch(plan.root, { recursive: plan.recursive }).pipe(
             Stream.runForEach((event) =>
               Effect.sync(() => {
+                reach(index, Effect.void);
+
                 if (!active || !Predicate.isTagged(event, "Filesystem")) return;
 
                 const changed = watchPathOf(plan, event);
 
                 if (changed === undefined) return;
 
-                onChange({ kind: "paths", paths: [changed] });
+                notify({ kind: "paths", paths: [changed] }, plan);
               }),
             ),
             Effect.match({
-              onFailure: (failure) => fail(failure, plan),
-              onSuccess: () => undefined,
+              onFailure: (failure) => {
+                const error = new FileError(fileCodeOf(failure), messageOf(failure), plan.base);
+
+                reach(index, Effect.fail(error));
+                stop(error);
+              },
+              onSuccess: () => {
+                const error = new FileError(
+                  "unknown",
+                  "The E2B watch stream ended; the sandbox no longer reports file changes",
+                  plan.base,
+                );
+
+                reach(index, Effect.fail(error));
+                stop(error);
+              },
             }),
           ),
         ),
       );
 
       if (!active) void halt();
+
+      const startup = await run(
+        Effect.forEach(started, (deferred) => Deferred.await(deferred), {
+          concurrency: Math.max(plans.length, 1),
+        }),
+        { signal: context.abortSignal },
+      );
+
+      if (Exit.isFailure(startup)) {
+        void halt();
+
+        const failure = failureOf<FileError>(startup.cause);
+
+        if (failure !== undefined) return err(failure);
+
+        return err(
+          context.abortSignal?.aborted === true
+            ? new FileError("aborted", "aborted", base)
+            : new FileError("unknown", "The watch stream failed before it started", base),
+        );
+      }
+
+      if (!active) {
+        return err(
+          stopped ?? new FileError("unknown", "The watch stream failed before it started", base),
+        );
+      }
+
+      ready = true;
 
       return ok({ mode: "native", stop: halt });
     },
@@ -1060,6 +1240,14 @@ const makeEnv = (
       const resolved = resolve(path);
 
       if (options?.recursive === false) {
+        const existing = await file(sandbox.files.stat(resolved), resolved, context);
+
+        if (existing.ok) {
+          return err(new FileError("invalid", "EEXIST: file already exists", resolved));
+        }
+
+        if (existing.error.code !== "not_found") return existing;
+
         const parent = dirnameOf(resolved);
         const stat = await file(sandbox.files.stat(parent), parent, context);
 
@@ -1069,6 +1257,14 @@ const makeEnv = (
                 new FileError("not_found", `Parent directory does not exist: ${parent}`, resolved),
               )
             : err(stat.error);
+        }
+
+        const parentInfo = fileInfoOf(stat.value, parent);
+
+        if (!parentInfo.ok) return parentInfo;
+
+        if (parentInfo.value.kind !== "directory") {
+          return err(new FileError("not_directory", "ENOTDIR: not a directory", parent));
         }
       }
 
@@ -1101,6 +1297,18 @@ const makeEnv = (
     createTempDir,
 
     createTempFile: async (options, context) => {
+      const suffix = options?.suffix;
+
+      if (suffix !== undefined && S.includes("/")(suffix)) {
+        return err(
+          new FileError(
+            "invalid",
+            "A sandbox temp suffix cannot contain a path separator",
+            TEMP_ROOT,
+          ),
+        );
+      }
+
       const dir = await createTempDir(options?.prefix ?? "tmp-", context);
 
       if (!dir.ok) return dir;
@@ -1146,14 +1354,53 @@ const makeEnv = (
       if (!runnable.ok) return runnable;
 
       const cwd = options?.cwd === undefined ? env.cwd : resolve(options.cwd);
+      const tap = makeOutputTap(context, options);
 
-      const exit = await run(sandbox.exec(runnable.value, execOptionsOf(cwd, options, duration)), {
-        signal: context.abortSignal,
-      });
+      const exit = await run(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* sandbox.start(runnable.value, startOptionsOf(cwd, options));
+            let exited = false;
 
-      return Exit.isSuccess(exit)
-        ? completed(exit.value, options, context)
-        : err(executionErrorOf(exit.cause, context));
+            yield* Effect.addFinalizer(() =>
+              exited ? Effect.void : child.kill("SIGKILL").pipe(Effect.ignore),
+            );
+
+            const body = Effect.gen(function* () {
+              yield* child.output.pipe(
+                Stream.runForEach((chunk) => Effect.sync(() => tap.push(chunk))),
+              );
+
+              const settled = yield* child.wait;
+              exited = true;
+
+              return settled;
+            });
+
+            return yield* duration === undefined
+              ? Effect.asSome(body)
+              : body.pipe(Effect.timeoutOption(duration));
+          }),
+        ),
+        { signal: context.abortSignal },
+      );
+
+      const output = tap.finish();
+
+      if (Exit.isFailure(exit)) {
+        return await preserve(executionErrorOf(exit.cause, context), output, options, context);
+      }
+
+      if (Option.isNone(exit.value)) {
+        return await preserve(
+          new ExecutionError("timeout", `timeout:${String(options?.timeout)}`),
+          output,
+          options,
+          context,
+        );
+      }
+
+      return completed(exit.value.value, output, options, context);
     },
   };
 

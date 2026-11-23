@@ -13,7 +13,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { AgentWorkerError } from "./Errors.ts";
-import { Models, type ModelSecret } from "./Models.ts";
+import { builtinCatalog, Models, type ModelSecret } from "./Models.ts";
 
 export { AgentWorkerError };
 
@@ -123,6 +123,7 @@ export type AgentWorkerDeployProps = AgentWorkerProps;
 
 interface AgentModelLockInput {
   readonly fingerprint: string;
+  readonly catalog: string;
 }
 
 const classNamePattern = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -182,6 +183,11 @@ const modelLockFingerprint = (
     ),
     settings: Option.getOrUndefined(settings),
   });
+
+/** The builtin pi-ai catalog, hashed so a dependency bump re-runs the deploy-time lock. */
+export const catalogFingerprint = (
+  catalog: ReadonlyArray<string> = builtinCatalog(),
+): Effect.Effect<string> => sha256Object({ catalog });
 
 const validateNames = (options: AgentWorkerPropsOptions): Effect.Effect<void, AgentWorkerError> =>
   Effect.gen(function* () {
@@ -285,9 +291,10 @@ const lockModels = (
   Effect.gen(function* () {
     const registry = resolveModels(models);
     const fingerprint = yield* modelLockFingerprint(registry, resolveSettings(settings));
+    const catalog = yield* catalogFingerprint();
     const lock = modelLockAction(registry, settings);
 
-    return yield* lock(`${name}ModelLock`, { fingerprint });
+    return yield* lock(`${name}ModelLock`, { fingerprint, catalog });
   });
 
 /**

@@ -138,6 +138,20 @@ describe("agentHttp", () => {
       }).pipe(Effect.scoped),
     );
 
+    it.effect("rejects a transcript limit above the cap", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+        const { handler } = yield* openHttp(agent);
+
+        const response = yield* get(handler, "/entries?limit=1001");
+        expect(response.status).toBe(400);
+
+        const body = yield* read(response, Failure);
+        expect(body.error).toBe("InvalidRequest");
+        expect(body.message).toContain("limit");
+      }).pipe(Effect.scoped),
+    );
+
     it.effect("reports a schema failure as a 400 with the issue", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });

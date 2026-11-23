@@ -271,6 +271,23 @@ const uniqueReferences = (
 const providerModels = (provider: Provider): ReadonlyArray<{ readonly id: string }> =>
   provider.getAllModels === undefined ? provider.getModels() : provider.getAllModels();
 
+/** The builtin pi-ai catalog as `provider:model` strings, sorted. */
+export const builtinCatalog = (): ReadonlyArray<string> =>
+  Arr.sort(
+    Arr.map(
+      builtinProviders(),
+      (provider) =>
+        `${provider.id}:${Arr.join(
+          Arr.sort(
+            Arr.map(providerModels(provider), (model) => model.id),
+            Order.String,
+          ),
+          ",",
+        )}`,
+    ),
+    Order.String,
+  );
+
 const knownIds = (
   provider: string,
   models: PiModels,

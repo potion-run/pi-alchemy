@@ -1,7 +1,7 @@
 import type { Command, CreateSandboxClient, CreateSandboxInput } from "@alchemy.run/daytona";
 // oxlint-disable effecttsgo/async-function -- pi-durable's `ExecutionEnv` is promise-based: every method must return a Promise, and this adapter enters the Effect runtime once per call through `runPromiseExitWith`.
 // oxlint-disable effecttsgo/prefer-effect-string -- path arithmetic and shell quoting are plain string work; Effect's data-last `String` helpers (with `Option`-returning `indexOf`/`lastIndexOf`) add indirection, not safety, here.
-import type { Context } from "@earendil-works/chord/context";
+import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { EnvTarget } from "@earendil-works/pi-durable";
 import {
   err,
@@ -87,6 +87,8 @@ export interface SandboxChild {
 export interface SandboxRecord {
   // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors Daytona's own `state?: SandboxState | undefined`; a narrower optional would make the peer's records unassignable.
   readonly state?: string | undefined;
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors Daytona's own `recoverable?: boolean | undefined`; a narrower optional would make the peer's records unassignable.
+  readonly recoverable?: boolean | undefined;
 }
 
 /** One entry as Daytona's file API reports it. */
@@ -162,17 +164,15 @@ export interface SandboxHandle {
       SandboxRuntime
     >;
   };
-  /** Reads the sandbox's record; only `state` drives resume. */
+  /** Reads the sandbox's record; `state` and `recoverable` drive resume. */
   readonly getSandbox: () => Effect.Effect<SandboxRecord, SandboxFault, SandboxRuntime>;
   /** Resumes a stopped or archived sandbox. */
   readonly startSandbox: () => Effect.Effect<SandboxRecord, SandboxFault, SandboxRuntime>;
+  /** Recovers a sandbox Daytona reports as failed and recoverable. */
+  readonly recoverSandbox: () => Effect.Effect<SandboxRecord, SandboxFault, SandboxRuntime>;
 }
 
-/**
- * The `CreateSandbox` operations an environment uses. Deliberately narrower
- * than the peer's client: an environment can create and find the
- * conversation's sandbox, never delete it.
- */
+/** The `CreateSandbox` operations an environment uses. */
 export interface SandboxClient {
   readonly create: (
     input?: CreateSandboxInput,
@@ -181,6 +181,8 @@ export interface SandboxClient {
     idOrName: string,
     // oxlint-disable-next-line enfect/prefer-option-over-null -- Daytona's client signals "no sandbox with this name" as `undefined`, and the adapter propagates the peer's shape.
   ) => Effect.Effect<SandboxHandle | undefined, SandboxFault, SandboxRuntime>;
+  /** Deletes a sandbox, so a failed or destroyed one can be replaced by name. */
+  readonly delete: (idOrName: string) => Effect.Effect<void, SandboxFault, SandboxRuntime>;
 }
 
 /** What `envOf` accepts. */
@@ -545,7 +547,8 @@ const makeOutputTap = (context: Context, options?: ShellExecOptions): OutputTap 
       counts.newlines += countNewlines(chunk.data);
 
       if (spill !== undefined && !counts.spill) {
-        const lines = counts.newlines + (chunk.data[chunk.data.length - 1] === NEWLINE ? 0 : 1);
+        const lastByte = chunk.data[chunk.data.length - 1] ?? NEWLINE;
+        const lines = counts.newlines + (counts.bytes > 0 && lastByte !== NEWLINE ? 1 : 0);
         counts.spill = exceedsSpill(counts.bytes, lines, spill);
       }
 
@@ -601,23 +604,23 @@ const waitUntilStarted = Effect.fn("Daytona.waitUntilStarted")(function* (sandbo
   return sandbox;
 });
 
-const resumeSandbox = Effect.fn("Daytona.resumeSandbox")(function* (sandbox: SandboxHandle) {
-  const record = yield* sandbox.getSandbox();
+// oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors Daytona's optional `state`, which is absent while the daemon has not reported one.
+const isGone = (state: string | undefined): boolean =>
+  state === "destroyed" || state === "destroying";
 
-  if (isStarted(record)) return sandbox;
+// oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors Daytona's optional `state`, which is absent while the daemon has not reported one.
+const isFailed = (state: string | undefined): boolean =>
+  state === "build_failed" || state === "error";
 
-  // A sandbox mid-transition (starting, stopping, archiving) rejects a start;
-  // let it settle, then start it from there.
-  const settled =
-    record.state !== undefined && SETTLED_STATES.has(record.state)
-      ? record
-      : yield* waitFor(sandbox, true);
+const inputOf = (name: string, create?: CreateSandboxInput): CreateSandboxInput =>
+  create === undefined ? { name } : { ...create, name };
 
-  if (!isStarted(settled)) yield* sandbox.startSandbox();
-  yield* waitUntilStarted(sandbox);
+const replaceSandbox = (sandboxes: SandboxClient, name: string, create?: CreateSandboxInput) =>
+  Effect.gen(function* () {
+    yield* sandboxes.delete(name);
 
-  return sandbox;
-});
+    return yield* sandboxes.create(inputOf(name, create));
+  });
 
 const ensureSandbox = Effect.fn("Daytona.ensureSandbox")(function* (
   sandboxes: SandboxClient,
@@ -626,10 +629,34 @@ const ensureSandbox = Effect.fn("Daytona.ensureSandbox")(function* (
 ) {
   const existing = yield* sandboxes.get(name);
 
-  if (existing !== undefined) return yield* resumeSandbox(existing);
-  const input = create === undefined ? { name } : { ...create, name };
+  if (existing === undefined) return yield* sandboxes.create(inputOf(name, create));
 
-  return yield* sandboxes.create(input);
+  const observed = yield* existing.getSandbox();
+
+  // A sandbox mid-transition (starting, stopping, archiving) rejects a start;
+  // let it settle, then resume it from there.
+  const settled =
+    observed.state !== undefined && SETTLED_STATES.has(observed.state)
+      ? observed
+      : yield* waitFor(existing, true);
+
+  if (isGone(settled.state)) return yield* replaceSandbox(sandboxes, name, create);
+
+  if (isFailed(settled.state)) {
+    if (settled.recoverable === true) {
+      yield* existing.recoverSandbox();
+      yield* waitUntilStarted(existing);
+
+      return existing;
+    }
+
+    return yield* replaceSandbox(sandboxes, name, create);
+  }
+
+  if (!isStarted(settled)) yield* existing.startSandbox();
+  yield* waitUntilStarted(existing);
+
+  return existing;
 });
 
 /**
@@ -679,50 +706,57 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
     );
   };
 
-  const environments = new Map<string, Promise<ExecutionEnv>>();
+  const opened = new Map<string, Promise<OpenedSandbox>>();
 
-  const env: SandboxEnv = (target, callContext) => {
-    const key = String(target.conversationId);
-    const existing = environments.get(key);
+  const openFor = (conversationId: string, callContext: Context): Promise<OpenedSandbox> => {
+    const existing = opened.get(conversationId);
 
     if (existing !== undefined) return existing;
 
-    const targetInfo =
-      target.cwd === undefined ? { conversationId: key } : { conversationId: key, cwd: target.cwd };
-
-    const opened = run(
-      openEnvironment(run, sandboxes, options, prefix, targetInfo),
-      callContext,
-    ).then(
-      (environment) => environment,
+    const opening = run(openSandbox(sandboxes, options, prefix, conversationId), callContext).then(
+      (value) => value,
       (cause: unknown) => {
-        // A failed open must not poison the conversation: the next use retries.
-        environments.delete(key);
+        opened.delete(conversationId);
         throw cause;
       },
     );
 
-    environments.set(key, opened);
+    opened.set(conversationId, opening);
 
-    return opened;
+    return opening;
   };
+
+  const env: SandboxEnv = (target, callContext) =>
+    openFor(String(target.conversationId), callContext).then(({ sandbox, workdir, home }) =>
+      makeEnvironment({
+        sandbox,
+        cwd: resolvePath(workdir, home, options.cwd ?? target.cwd ?? "."),
+        home,
+        run,
+      }),
+    );
 
   return env;
 });
 
-const openEnvironment = Effect.fn("Daytona.openEnvironment")(function* (
-  run: Run,
+interface OpenedSandbox {
+  readonly sandbox: SandboxHandle;
+  readonly workdir: string;
+  readonly home: string;
+}
+
+const openSandbox = Effect.fn("Daytona.openSandbox")(function* (
   sandboxes: SandboxClient,
   options: SandboxEnvOptions,
   prefix: string,
-  target: { readonly conversationId: string; readonly cwd?: string },
+  conversationId: string,
 ) {
-  const name = sandboxName(prefix, target.conversationId);
+  const name = sandboxName(prefix, conversationId);
 
   const sandbox = yield* ensureSandbox(sandboxes, name, options.create).pipe(
     Effect.mapError((cause: SandboxFault) =>
       environmentFailure(
-        `could not open sandbox \`${name}\` for conversation \`${target.conversationId}\``,
+        `could not open sandbox \`${name}\` for conversation \`${conversationId}\``,
         cause,
       ),
     ),
@@ -744,12 +778,7 @@ const openEnvironment = Effect.fn("Daytona.openEnvironment")(function* (
     }),
   );
 
-  return makeEnvironment({
-    sandbox,
-    cwd: resolvePath(workdir, home, options.cwd ?? target.cwd ?? "."),
-    home,
-    run,
-  });
+  return { sandbox, workdir, home } satisfies OpenedSandbox;
 });
 
 interface EnvironmentTools {
@@ -955,7 +984,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
   ): Promise<Result<void, FileError>> => {
     const absolute = resolve(path);
 
-    if (recursive !== true) {
+    if (recursive === false) {
       const existing = await statFile(absolute, context);
 
       if (existing.ok)
@@ -1603,10 +1632,11 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       const preserve = async (
         failure: ExecutionError,
       ): Promise<Result<ShellExecResult, ExecutionError>> => {
-        const path = await tempPath("pi-output-", ".log", context);
+        const cleanupContext = withoutAbortSignal(context);
+        const path = await tempPath("pi-output-", ".log", cleanupContext);
 
         if (!path.ok) return err(failure);
-        const written = await writeBytes(path.value, concatBytes(output.raw), context);
+        const written = await writeBytes(path.value, concatBytes(output.raw), cleanupContext);
 
         if (!written.ok) return err(failure);
         failure.spillPath = path.value;

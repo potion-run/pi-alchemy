@@ -14,6 +14,7 @@ import {
   AGENT_WORKER_MODEL_LOCK_BINDING,
   AgentWorker,
   agentWorkerProps,
+  catalogFingerprint,
   type AgentWorkerDeployProps,
 } from "../src/AgentWorker.ts";
 import {
@@ -62,9 +63,10 @@ const declared = (props: AgentWorkerDeployProps) => Effect.succeed(props);
 /** What the preset registers on the stack, typed for the deploy's run. */
 interface RegisteredModelLock {
   readonly Type: string;
-  readonly Input: { readonly fingerprint: string };
+  readonly Input: { readonly fingerprint: string; readonly catalog: string };
   readonly Run: (input: {
     readonly fingerprint: string;
+    readonly catalog: string;
   }) => Effect.Effect<{ readonly locked: true }, AgentModelError>;
 }
 
@@ -158,9 +160,11 @@ describe("AgentWorker", () => {
       });
 
       const lock = modelLockOf(actions);
+      const catalog = yield* catalogFingerprint();
 
       expect(lock.Type).toBe("AgentWorker.ModelLock");
       expect(lock.Input.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(lock.Input.catalog).toBe(catalog);
       expect(Output.isOutput(props.env[AGENT_WORKER_MODEL_LOCK_BINDING])).toBe(true);
       expect(Arr.sort(Records.keys(props), Order.String)).toStrictEqual([
         "compatibility",
@@ -193,6 +197,17 @@ describe("AgentWorker", () => {
         expect(failure.message).toContain("Fix:");
       }).pipe(Effect.provideService(Stack, stack));
     },
+  );
+
+  it.effect("changes the builtin catalog digest when the catalog changes", () =>
+    Effect.gen(function* () {
+      const one = yield* catalogFingerprint(["openai:one"]);
+      const two = yield* catalogFingerprint(["openai:two"]);
+      const builtin = yield* catalogFingerprint();
+
+      expect(one).not.toBe(two);
+      expect(builtin).toMatch(/^[0-9a-f]{64}$/);
+    }),
   );
 
   it.effect("skips the Action entirely when validateModels is false", () => {

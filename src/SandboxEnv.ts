@@ -63,8 +63,8 @@ export const normalizePath = (path: string, mode: PathMode): string => {
 
 export const dirnameOf = (path: string): string =>
   Option.match(S.lastIndexOf("/")(path), {
-    onNone: () => "/",
-    onSome: (index) => (index <= 0 ? "/" : S.slice(0, index)(path)),
+    onNone: () => ".",
+    onSome: (index) => (index === 0 ? "/" : S.slice(0, index)(path)),
   });
 
 export const bytesOf = (content: string | Uint8Array): Uint8Array =>

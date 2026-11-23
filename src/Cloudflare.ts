@@ -76,8 +76,15 @@ const startError = (what: string, cause: unknown) =>
 const missingHostError = () =>
   AgentStartError.make({
     message:
-      "The Cloudflare alarm found no open host for this Durable Object. `CloudflareAlarm` reuses the memoized `CloudflareHost` and never opens one, so an alarm that fires before the layer is built or after its scope closed cannot start work. Fix: build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime.",
-    cause: new Error("No open CloudflareHost memo for this Durable Object state"),
+      "The Cloudflare alarm found no host for this Durable Object. `CloudflareHost(ctx)` was never built or its scope closed, so the alarm has no Harness to resume. Fix: build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime.",
+    cause: new Error("No CloudflareHost memo for this Durable Object state"),
+  });
+
+const closedRequestError = () =>
+  AgentRequestError.make({
+    message:
+      "The Cloudflare host is closed for this Durable Object. Its scope owns the Harness, so arming a wake after the scope closes would write an alarm for work that cannot run. Fix: build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime.",
+    cause: new Error("The CloudflareHost memo is closed for this Durable Object state"),
   });
 
 const closedHostError = () =>
@@ -242,6 +249,10 @@ const acquire = (state: AgentObjectState, memo: HostMemo, config: AgentConfig) =
           Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
       ).pipe(Scope.provide(memo.lifetime));
 
+      // The scope may have closed while the Harness was opening: `Scope.provide`
+      // then ran the release immediately, so this Harness is already closed.
+      if (memo.closed) return yield* closedHostError();
+
       yield* Ref.set(memo.running, Option.some(started));
 
       return started;
@@ -253,6 +264,8 @@ const armRunning = (
   memo: HostMemo,
 ): Effect.Effect<void, AgentRequestError> =>
   Effect.gen(function* () {
+    if (memo.closed) return yield* closedRequestError();
+
     const running = yield* Ref.get(memo.running);
 
     if (Option.isNone(running)) return;

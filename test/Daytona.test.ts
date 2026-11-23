@@ -13,9 +13,11 @@ import { createEnvConformance, createExpectAssertions } from "@earendil-works/pi
 import { describe, expect, it } from "@effect/vitest";
 import { RuntimeContext } from "alchemy";
 import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as S from "effect/String";
@@ -96,22 +98,23 @@ const startChild = (
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  const chunks: SandboxOutput[] = [];
+  const queue = Effect.runSync(Queue.unbounded<SandboxOutput, SandboxFault | Cause.Done>());
+
   child.stdout?.on("data", (data: Uint8Array) =>
-    chunks.push({ fd: "stdout", data: new Uint8Array(data) }),
+    Queue.offerUnsafe(queue, { fd: "stdout", data: new Uint8Array(data) }),
   );
   child.stderr?.on("data", (data: Uint8Array) =>
-    chunks.push({ fd: "stderr", data: new Uint8Array(data) }),
+    Queue.offerUnsafe(queue, { fd: "stderr", data: new Uint8Array(data) }),
   );
 
   const exited = once(child, "close").then(([code]) => ({
     exitCode: Predicate.isNumber(code) ? code : 0,
   }));
 
+  void exited.then(() => Queue.endUnsafe(queue));
+
   return {
-    output: Stream.fromEffect(Effect.promise(() => exited)).pipe(
-      Stream.flatMap(() => Stream.fromArray(chunks)),
-    ),
+    output: Stream.fromQueue(queue),
     kill: () => Effect.sync(() => void child.kill("SIGKILL")),
     wait: Effect.promise(() => exited),
   };
@@ -121,7 +124,9 @@ interface FakeSandbox {
   readonly name: string;
   readonly root: string;
   readonly state: { value: string };
+  readonly recoverable: { value: boolean };
   readonly resumes: { count: number };
+  readonly recoveries: { count: number };
 }
 
 interface CreatedSandbox {
@@ -133,6 +138,7 @@ interface Fake {
   readonly client: SandboxClient;
   readonly sandboxes: Map<string, FakeSandbox>;
   readonly creates: ReadonlyArray<CreatedSandbox>;
+  readonly deletes: ReadonlyArray<string>;
   readonly dispose: () => Promise<void>;
 }
 
@@ -150,13 +156,24 @@ const makeHandle = (sandbox: FakeSandbox): SandboxHandle => {
       getWorkDir: () => Effect.succeed({ dir: sandbox.root }),
       getUserHomeDir: () => Effect.succeed({ dir: sandbox.root }),
     },
-    getSandbox: () => Effect.succeed({ state: sandbox.state.value }),
+    getSandbox: () =>
+      Effect.succeed({
+        state: sandbox.state.value,
+        recoverable: sandbox.recoverable.value,
+      }),
     startSandbox: () =>
       Effect.sync(() => {
         sandbox.state.value = "started";
         sandbox.resumes.count += 1;
 
-        return { state: sandbox.state.value };
+        return { state: sandbox.state.value, recoverable: sandbox.recoverable.value };
+      }),
+    recoverSandbox: () =>
+      Effect.sync(() => {
+        sandbox.state.value = "started";
+        sandbox.recoveries.count += 1;
+
+        return { state: sandbox.state.value, recoverable: true };
       }),
     fs: {
       downloadFile: (input) => attempt(() => readFile(resolve(input.path))),
@@ -195,6 +212,7 @@ const makeFake = (): Promise<Fake> =>
   mkdtemp(join(tmpdir(), "pi-daytona-")).then((root) => {
     const sandboxes = new Map<string, FakeSandbox>();
     const created: Array<CreatedSandbox> = [];
+    const deleted: Array<string> = [];
 
     const client: SandboxClient = {
       get: (name) =>
@@ -202,6 +220,11 @@ const makeFake = (): Promise<Fake> =>
           const sandbox = sandboxes.get(name);
 
           return sandbox === undefined ? undefined : makeHandle(sandbox);
+        }),
+      delete: (name) =>
+        Effect.sync(() => {
+          sandboxes.delete(name);
+          deleted.push(name);
         }),
       create: (input) =>
         Effect.gen(function* () {
@@ -211,7 +234,9 @@ const makeFake = (): Promise<Fake> =>
             name,
             root: join(root, name),
             state: { value: "started" },
+            recoverable: { value: true },
             resumes: { count: 0 },
+            recoveries: { count: 0 },
           } satisfies FakeSandbox;
 
           yield* Effect.promise(() => mkdir(sandbox.root, { recursive: true }));
@@ -231,6 +256,7 @@ const makeFake = (): Promise<Fake> =>
       client,
       sandboxes,
       creates: created,
+      deletes: deleted,
       dispose: () => rm(root, { recursive: true, force: true }),
     };
   });
@@ -313,7 +339,7 @@ describe("Daytona envOf", () => {
           Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
         );
 
-        expect(first).toBe(second);
+        expect(second?.id).toBe(first?.id);
         expect(fake.creates.length).toBe(1);
         expect(fake.creates[0]?.name).toBe(`agent-${String(ROOT_CONVERSATION_ID)}`);
 
@@ -571,6 +597,278 @@ describe("Daytona envOf", () => {
         const aborted = yield* Fiber.join(running);
         expect(aborted.ok).toBe(false);
         expect(aborted.ok ? undefined : aborted.error.code).toBe("aborted");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("rebuilds the environment for the conversation's new cwd", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+
+        const firstOpened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID, "work/one"), BACKGROUND_CONTEXT)),
+        );
+
+        const first = present(firstOpened);
+        const sandbox = present(fake.sandboxes.get(name));
+
+        const secondOpened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID, "work/two"), BACKGROUND_CONTEXT)),
+        );
+
+        const second = present(secondOpened);
+
+        expect(first.cwd).toBe(join(sandbox.root, "work/one"));
+        expect(second.cwd).toBe(join(sandbox.root, "work/two"));
+        expect(fake.creates.length).toBe(1);
+
+        const written = yield* Effect.promise(() =>
+          second.writeFile("note.txt", "hello", BACKGROUND_CONTEXT),
+        );
+
+        const readBack = yield* Effect.promise(() =>
+          readFile(join(sandbox.root, "work/two/note.txt"), "utf8"),
+        );
+
+        expect(written.ok).toBe(true);
+        expect(readBack).toBe("hello");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("replaces a destroyed sandbox instead of failing forever", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = present(fake.sandboxes.get(name));
+
+        sandbox.state.value = "destroyed";
+
+        const reopened = yield* envOf(fake.client, { name: "agent" }).pipe(
+          Effect.provide(RuntimeContext.phantom),
+        );
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(reopened(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        expect(opened).toBeDefined();
+        expect(fake.deletes).toStrictEqual([name]);
+        expect(fake.creates.length).toBe(2);
+        expect(fake.sandboxes.get(name)?.state.value).toBe("started");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("recovers a failed sandbox Daytona reports as recoverable", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = present(fake.sandboxes.get(name));
+
+        sandbox.state.value = "error";
+        sandbox.recoverable.value = true;
+
+        const reopened = yield* envOf(fake.client, { name: "agent" }).pipe(
+          Effect.provide(RuntimeContext.phantom),
+        );
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(reopened(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        expect(opened).toBeDefined();
+        expect(sandbox.state.value).toBe("started");
+        expect(sandbox.recoveries.count).toBe(1);
+        expect(sandbox.resumes.count).toBe(0);
+        expect(fake.deletes).toStrictEqual([]);
+        expect(fake.creates.length).toBe(1);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("replaces a failed sandbox Daytona reports as not recoverable", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = present(fake.sandboxes.get(name));
+
+        sandbox.state.value = "error";
+        sandbox.recoverable.value = false;
+
+        const reopened = yield* envOf(fake.client, { name: "agent" }).pipe(
+          Effect.provide(RuntimeContext.phantom),
+        );
+
+        yield* Effect.promise(() =>
+          Promise.resolve(reopened(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        expect(sandbox.recoveries.count).toBe(0);
+        expect(fake.deletes).toStrictEqual([name]);
+        expect(fake.creates.length).toBe(2);
+        expect(fake.sandboxes.get(name)?.state.value).toBe("started");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("refuses a non-recursive create over an existing path", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        yield* Effect.promise(() => environment.createDir("folder", undefined, BACKGROUND_CONTEXT));
+
+        const existing = yield* Effect.promise(() =>
+          environment.createDir("folder", { recursive: false }, BACKGROUND_CONTEXT),
+        );
+
+        const missingParent = yield* Effect.promise(() =>
+          environment.createDir("missing/child", { recursive: false }, BACKGROUND_CONTEXT),
+        );
+
+        const nested = yield* Effect.promise(() =>
+          environment.createDir("missing/child", { recursive: true }, BACKGROUND_CONTEXT),
+        );
+
+        if (existing.ok) throw new Error("expected an existing directory to be refused");
+
+        expect(existing.error.code).toBe("invalid");
+
+        if (missingParent.ok) throw new Error("expected a missing parent to be refused");
+
+        expect(missingParent.error.code).toBe("not_found");
+        expect(nested.ok).toBe(true);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("does not spill an empty output", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        const result = yield* Effect.promise(() =>
+          environment.exec("true", { spill: { afterBytes: 1, afterLines: 0 } }, BACKGROUND_CONTEXT),
+        );
+
+        expect(result).toStrictEqual({ ok: true, value: { exitCode: 0 } });
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.live("preserves the output of an aborted command", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+        const cancellation = aborting();
+
+        const running = environment.exec(
+          ["sh", "-c", "printf partial; sleep 2"],
+          { spill: { afterBytes: 1, afterLines: 100 } },
+          cancellation.context,
+        );
+
+        yield* Effect.sleep("50 millis");
+        cancellation.abort();
+
+        const result = yield* Effect.promise(() => running);
+
+        if (result.ok) throw new Error("expected the command to abort");
+
+        expect(result.error.code).toBe("aborted");
+
+        const spillPath = result.error.spillPath;
+
+        if (spillPath === undefined) throw new Error("expected the output to be preserved");
+
+        const spilled = yield* Effect.promise(() =>
+          environment.readTextFile(spillPath, BACKGROUND_CONTEXT),
+        );
+
+        expect(spilled).toStrictEqual({ ok: true, value: "partial" });
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.live("preserves the output of a command that times out", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        const result = yield* Effect.promise(() =>
+          environment.exec(
+            ["sh", "-c", "printf partial; sleep 2"],
+            { timeout: 0.05, spill: { afterBytes: 1, afterLines: 100 } },
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        if (result.ok) throw new Error("expected the command to time out");
+
+        expect(result.error.code).toBe("timeout");
+
+        const spillPath = result.error.spillPath;
+
+        if (spillPath === undefined) throw new Error("expected the output to be preserved");
+
+        const spilled = yield* Effect.promise(() =>
+          environment.readTextFile(spillPath, BACKGROUND_CONTEXT),
+        );
+
+        expect(spilled).toStrictEqual({ ok: true, value: "partial" });
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );
