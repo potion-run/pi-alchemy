@@ -1,0 +1,149 @@
+# Repository law
+
+`@potion.run/pi-alchemy` is one published package: **pi-durable**'s durable agent
+Harness behind alchemy-shaped Effect layers, so an agent deploys through the
+same `alchemy dev` / `alchemy deploy` loop as the rest of the stack.
+
+Read `README.md` for the public contract, and `.agent_sources/README.md` before
+non-trivial Effect, pi-durable, or alchemy work (`pnpm vendor:agent-sources`
+populates the mirrors).
+
+## The seam
+
+Two halves, and every change lands in one of them:
+
+- **`PiDurable(options)`** (`src/PiDurable.ts`) — reads the ambient `AgentHost`,
+  acquires the conversation's Harness, returns a typed handle. Owns no process,
+  no storage, no transport.
+- **Hosts** (`src/MemoryHost.ts`, then `Cloudflare.ts` and `Rivet.ts`) — provide
+  `AgentHost` (`src/AgentHost.ts`). A host opens storage, wires `onWake`, and
+  closes the Harness when its scope closes. This is the only place a process is
+  owned.
+
+Hosts are peers: a capability in one and not another is a bug unless the
+platform cannot express it. `AgentHost` is a platform seam, not a service with
+one canonical `make`, so `MemoryHost` carries this repository's single
+`require-service-make-layer` disable. Anywhere else, give the service a `make`
+and a static layer.
+
+## The gate
+
+Run `pnpm check` before claiming a change is ready. It is:
+
+```bash
+pnpm lint          # oxlint: anti-slop + effecttsgo rules + smells
+pnpm format:check  # oxfmt
+pnpm typecheck     # tsrs (The Effect-patched TypeScript 7)
+pnpm lint:types    # effect-tsgo diagnostics, warnings are errors
+pnpm test          # vitest against a real Harness
+```
+
+`pnpm fix` applies the safe lint and format fixes; `pnpm build` then `pnpm pack`
+proves the published tarball. A change is done when `pnpm check`, `pnpm test`,
+and `pnpm build` are green.
+
+## Pins
+
+Every version is exact. The checker trio moves together: `@effect/tsgo` ↔
+`tsrs` ↔ `typescript`. `@effect/tsgo` refuses a `tsrs` build it does not ship
+replacements for, so bump all three in one commit and re-run `pnpm install`.
+
+`prepare` runs `effect-tsgo patch --oxlint --tsrs --no-typescript`. That patch
+is what teaches Oxlint the `effecttsgo` plugin and gives `tsrs` the Effect
+language service. If lint fails with `Unknown plugin: 'effecttsgo'`, the patch
+has not run: `pnpm install`.
+
+## Layout
+
+- `src/<PascalCase>.ts` — one concern per module, named for the thing it
+  exports (`PiDurable.ts`, `AgentHost.ts`).
+- `src/index.ts` — the barrel; every public name appears there. Modules that
+  carry an optional peer (the Cloudflare and Rivet hosts, Domain tools) stay out
+  of the barrel and ship from subpaths, so runtime-only consumers never need
+  that peer.
+- `test/<Name>.test.ts` — beside `src/`, driving the public API.
+- `scripts/build.ts` — the only build entry; `scripts/vendor-agent-sources.sh`
+  refreshes the source mirrors.
+- `scripts/release/` — the changelog generator copied from alchemy. Run it via
+  `pnpm release:notes <tag>`; it owns no state and only edits `CHANGELOG.md`.
+- `package.json` — conditional `exports`: `types`/`default` resolve to `lib/`,
+  `bun`/`worker` to `src/`.
+
+## API invariants
+
+- **One host, one conversation.** A host is scoped to the conversation it owns,
+  and the platform id is the conversation id, so the host opens `root`. Two
+  conversations need two hosts.
+- **The layer owns the Harness.** `PiDurable` may be called per request;
+  `acquire` returns the Harness the host already opened. Construction per
+  request breaks the contract.
+- **Two callers, one Harness.** `acquire` is memoized for the host's lifetime;
+  a host that opens a fresh Harness per call loses the conversation. The
+  `shares one conversation` test pins it.
+- **One alarm owner.** A host that runs on a Durable Object or a Rivet actor
+  arms the platform's single alarm from `onWake`. An object that also schedules
+  through alchemy's `makeCallback` or `scheduleEvent` belongs to one of them,
+  never both.
+- **Model configuration is the caller's.** Hosts never choose models, read API
+  keys, or hold vendor clients; `PiDurable({ models })` does.
+- **No silent drops.** A host rejects a setting it cannot apply instead of
+  ignoring it.
+- **Errors are the interface.** Each failure is a `Schema.TaggedError` with a
+  `message` shaped `<what happened>. <why>. Fix: <a command, file, or
+  replacement in a code span>`. Add a tag rather than reusing a near-miss one.
+- **The harness is the escape hatch.** `AgentHandle.harness` exposes unwrapped
+  calls (forks, tasks, signals); wrapping one earns its place only when the
+  wrapper adds a typed failure or a durable guarantee.
+
+## The lint fence
+
+`tools/oxlint/anti-slop/` is vendored (see its `UPSTREAM.md`) and our copy is
+ours to change. Anti-slop rules stay at `error`; a rule that fires on new code
+is a finding, not noise.
+
+Suppress narrowly: `// oxlint-disable-next-line <plugin>/<rule> -- <reason>`,
+with the reason stating the invariant the rule cannot see. Unused directives
+fail lint.
+
+Comments explain _why_, never _what_. Anything a name, type, or test can say
+belongs there instead.
+
+## Tests
+
+Tests drive the public API against a real Harness — no mocks of pi-durable, no
+assertions on our own internals.
+
+- `it.layer(MemoryHost(), { buildPerTest: true })` gives each test a fresh
+  Harness; the default shares one layer and leaks entries between tests.
+- Assert on what the Harness returns (a committed entry's `kind` and `data`, a
+  shared `conversationId`) and on the seam's behaviour (typed failures, a
+  closed Harness). A test that only proves a function was called is not a test.
+- A fix earns a test only when it closes a real behavioural gap.
+
+## Publishing
+
+`pnpm check && pnpm build && pnpm pack` is the release rehearsal. The tarball
+must contain `lib/`, `src/`, `NOTICE`, `NOTICE` again under `lib/`, `LICENSE`,
+and `README.md`. `scripts/build.ts` fails when `exports` names a file the build
+did not produce.
+
+Bump `version` in `package.json`, then generate the entry before tagging:
+
+```bash
+pnpm release:notes v<version>
+```
+
+Commit the changelog with the version bump. `.github/workflows/publish.yml`
+publishes on a `v<version>` tag that matches the manifest, using npm trusted
+publishing (OIDC, no token in the repo). Publishing and version numbers need
+owner sign-off.
+
+## Boundaries
+
+- Direct: source, tests, docs, this file, `.agent_sources/README.md`, the vendor
+  script, `scripts/release/`, and `tools/oxlint/anti-slop/` while keeping its
+  `UPSTREAM.md` current.
+- Ask first: adding or changing a dependency or pin, changing the publish map or
+  `files`, disabling a lint rule repo-wide, and adding a host that owns a new
+  kind of process (Cloudflare, Rivet).
+- Never: commit `.agent_sources/github.com/`, secrets, or generated `lib/`.

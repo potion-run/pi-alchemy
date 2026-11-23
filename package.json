@@ -1,0 +1,117 @@
+{
+  "name": "@potion.run/pi-alchemy",
+  "version": "0.0.1",
+  "description": "pi-durable for the alchemy stack: durable agents as Effect-native platform layers, deployed and tested with alchemy.",
+  "keywords": [
+    "agents",
+    "alchemy",
+    "durable-execution",
+    "effect",
+    "infrastructure-as-code",
+    "pi-durable"
+  ],
+  "homepage": "https://github.com/potion-run/pi-alchemy#readme",
+  "bugs": {
+    "url": "https://github.com/potion-run/pi-alchemy/issues"
+  },
+  "license": "MIT",
+  "author": "Nafees Nazik",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/potion-run/pi-alchemy.git"
+  },
+  "files": [
+    "lib",
+    "src",
+    "NOTICE",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "bun": "./src/index.ts",
+      "worker": "./src/index.ts",
+      "default": "./lib/index.js"
+    },
+    "./*": {
+      "types": "./lib/*.d.ts",
+      "bun": "./src/*.ts",
+      "worker": "./src/*.ts",
+      "default": "./lib/*.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "build:package": "node scripts/build.ts",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types",
+    "fix": "oxlint -c oxlint.config.ts --fix && oxfmt",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "lint": "oxlint -c oxlint.config.ts",
+    "lint:types": "effect-tsgo diagnostics --project tsconfig.json --strict --format text",
+    "prepublishOnly": "pnpm check && pnpm build",
+    "release:notes": "node scripts/release/release-notes.ts",
+    "test": "vitest run",
+    "typecheck": "tsrs -p tsconfig.json",
+    "vendor:agent-sources": "./scripts/vendor-agent-sources.sh",
+    "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.6.0",
+    "@earendil-works/pi-durable": "1.6.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.6.0",
+    "@effect/platform-node": "4.1.4",
+    "@effect/tsgo": "0.73.2",
+    "@effect/vitest": "4.1.5",
+    "@enfect/oxlint": "0.10.0",
+    "@interfere/landmines": "0.1.1",
+    "@oxlint/plugins": "1.94.0",
+    "@types/node": "26.6.6",
+    "@typescript-eslint/parser": "8.73.0",
+    "alchemy": "2.0.0-beta.87",
+    "changelogen": "0.6.2",
+    "effect": "4.1.4",
+    "eslint-plugin-ai-guard": "1.4.7",
+    "oxfmt": "0.79.0",
+    "oxlint": "1.94.0",
+    "oxlint-plugin-effect": "0.32.4",
+    "oxlint-tsgolint": "7.0.2007",
+    "tsrs": "7.1.0-beta.tsrs3",
+    "typescript": "7.0.2",
+    "vitest": "5.1.1"
+  },
+  "peerDependencies": {
+    "alchemy": "^2.0.0-beta.87",
+    "effect": "4.1.4"
+  },
+  "peerDependenciesMeta": {
+    "alchemy": {
+      "optional": true
+    }
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "11.3.0",
+      "onFail": "warn"
+    },
+    "runtime": {
+      "name": "node",
+      "version": ">=24.18.0",
+      "onFail": "warn"
+    }
+  },
+  "engines": {
+    "node": ">=24.18.0",
+    "pnpm": ">=11.1.2"
+  },
+  "packageManager": "pnpm@11.3.0"
+}

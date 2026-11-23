@@ -1,0 +1,49 @@
+import type { Conversation, Harness, HarnessOptions } from "@earendil-works/pi-durable";
+import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
+import type { AgentStartError } from "./Errors.ts";
+
+/**
+ * What a platform needs to open one agent's Harness.
+ *
+ * A host instance serves exactly one conversation: a Durable Object, a Rivet
+ * actor, or a test's layer is scoped to it. Storage is the platform's, so it
+ * is not a field here; two agents in one process need two hosts.
+ */
+export interface AgentConfig {
+  readonly models: HarnessOptions["models"];
+  readonly registry: HarnessOptions["registry"];
+  /** Run settings, read at each use by the Harness. */
+  readonly settings?: HarnessOptions["settings"];
+  /** Builds the conversation's environment (files, processes) at each use. */
+  readonly env?: HarnessOptions["env"];
+}
+
+/** One open Harness and the conversation it drives. */
+export interface RunningAgent {
+  readonly harness: Harness;
+  readonly conversation: Conversation;
+}
+
+/** Which kind of process carries the agent. */
+export type AgentHostKind = "memory" | "cloudflare" | "rivet";
+
+/**
+ * How agents are hosted: opened in this process, or by the platform object
+ * that owns the conversation.
+ *
+ * `PiDurable(options)` consumes this service; `MemoryHost` provides it for
+ * tests and local work, and the Cloudflare/Rivet layers provide it once their
+ * alarms are wired. Implementations MUST cache one Harness per host: two
+ * `PiDurable` calls on the same host share one conversation and its state.
+ */
+export interface AgentHostService {
+  readonly kind: AgentHostKind;
+  /** Open the conversation's Harness, or return the one this host already opened. */
+  readonly acquire: (config: AgentConfig) => Effect.Effect<RunningAgent, AgentStartError>;
+}
+
+/** The agent platform `PiDurable` requires. */
+export class AgentHost extends Context.Service<AgentHost, AgentHostService>()(
+  "@potion.run/pi-alchemy/AgentHost",
+) {}
