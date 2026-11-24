@@ -1,0 +1,403 @@
+import { DatabaseSync } from "node:sqlite";
+import type { ActorContextLike, ActorDatabase } from "@alchemy.run/rivet/DurableObjectState";
+import {
+  DurableObjectState,
+  makeDurableObjectState,
+  migrateStorage,
+} from "@alchemy.run/rivet/DurableObjectState";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { SqliteValue } from "@earendil-works/chord/sqlite";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+  createRegistry,
+  defineExtension,
+  defineTask,
+  type TaskGraph,
+  type TaskGraphWatch,
+  type TaskId,
+} from "@earendil-works/pi-durable";
+import { describe, expect, it } from "@effect/vitest";
+import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as Agent from "../src/Agent.ts";
+import type { AgentHost } from "../src/AgentHost.ts";
+import { PiDurable } from "../src/PiDurable.ts";
+import { RivetAgentSession, RivetAlarm, RivetHost } from "../src/Rivet.ts";
+
+const models = createModels();
+
+const Assistant = Agent.define("Assistant", { models });
+
+const Reviewer = Agent.define("Reviewer", { models });
+
+/** The state, activation, and socket registry alchemy's actor runtime builds per activation. */
+type ActorState = ReturnType<typeof makeDurableObjectState>;
+
+type Activation = Parameters<typeof makeDurableObjectState>[1];
+
+type Sockets = Parameters<typeof makeDurableObjectState>[2];
+
+let activations = 0;
+
+/** One activation record: only construction opens a section here; the test drives no calls back into it. */
+const activation = (): Activation => {
+  const id = `rivet-test-${activations++}`;
+  const construction = `${id}:construct`;
+
+  return { id, construction, open: new Set([construction]), next: 0 };
+};
+
+/** The test accepts no WebSockets, so the registry is empty. */
+const sockets: Sockets = {
+  add: () => {
+    throw new Error("The Rivet test accepts no WebSockets");
+  },
+  remove: () => undefined,
+  all: () => [],
+};
+
+const bindable = (args: ReadonlyArray<unknown>): SqliteValue[] =>
+  // SAFETY: alchemy's storage binds only portable SQLite scalars, which node:sqlite accepts unchanged.
+  args as SqliteValue[];
+
+type Scheduled = { readonly at: number };
+
+type ScheduleWaiter = { readonly at: number; readonly resolve: () => void };
+
+/** Sleeps until `at`; the alarm test only needs the committed wake, not a firing sleep. */
+const Sleep = defineTask<{ at: number }, { phase: "wait" }, null>({
+  name: "test.sleep",
+  version: 1,
+  initial: () => ({ phase: "wait" }),
+  phases: {
+    wait: (task, runtime, context) => runtime.sleepUntil(task.input.at, { phase: "wait" }, context),
+  },
+  abort: (_task, runtime, context) =>
+    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+/** Completes as soon as it is scheduled, so `RivetAlarm` has real work to resume. */
+const Once = defineTask<null, { phase: "run" }, number>({
+  name: "test.once",
+  version: 1,
+  initial: () => ({ phase: "run" }),
+  phases: {
+    run: (_task, runtime, context) =>
+      runtime.commit(
+        () => ({ status: "terminal", outcome: { status: "completed", result: 1 } }),
+        context,
+      ),
+  },
+  abort: (_task, runtime, context) =>
+    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+const makeRegistry = () => {
+  const registry = createRegistry();
+  registry.install(defineExtension({ name: "test", tasks: [Sleep, Once] }));
+
+  return registry;
+};
+
+interface FakeActor {
+  readonly state: ActorState;
+  readonly scheduled: ReadonlyArray<Scheduled>;
+  readonly waitForSchedule: (at: number) => Effect.Effect<void>;
+}
+
+/**
+ * A stand-in for a Rivet actor activation: `node:sqlite` behind the actor's
+ * `ActorDatabase`, a scheduler that records what it was asked to fire, and
+ * alchemy's own `makeDurableObjectState`, so the host drives the same
+ * `DurableObjectState` the actor runtime provides.
+ */
+const makeActor = (): Effect.Effect<FakeActor> =>
+  Effect.gen(function* () {
+    const database = new DatabaseSync(":memory:");
+    const scheduled: Scheduled[] = [];
+    const waiters: ScheduleWaiter[] = [];
+    let nextSchedule = 0;
+
+    const db: ActorDatabase = {
+      execute: <Row extends Record<string, unknown>>(query: string, ...args: unknown[]) =>
+        Promise.resolve(
+          // SAFETY: the fake stores only JSON text, safe integers, and null, so node:sqlite's rows match the actor's records.
+          database.prepare(query).all(...bindable(args)) as Row[],
+        ),
+      transaction: (callback) => {
+        database.exec("BEGIN");
+
+        return callback(db).then(
+          (result) => {
+            database.exec("COMMIT");
+
+            return result;
+          },
+          (error: Error) => {
+            database.exec("ROLLBACK");
+            throw error;
+          },
+        );
+      },
+    };
+
+    const context: ActorContextLike = {
+      key: ["conversation"],
+      db,
+      schedule: {
+        at: (at) => {
+          scheduled.push({ at });
+
+          const pending = waiters.splice(0);
+
+          for (const waiter of pending) {
+            if (waiter.at === at) waiter.resolve();
+            else waiters.push(waiter);
+          }
+
+          return Promise.resolve(`schedule-${nextSchedule++}`);
+        },
+        cancel: () => Promise.resolve(true),
+      },
+      waitUntil: () => undefined,
+      keepAwake: (promise) => promise,
+    };
+
+    yield* Effect.promise(() => migrateStorage(db));
+
+    return {
+      state: makeDurableObjectState(context, activation(), sockets),
+      scheduled,
+      waitForSchedule: (at) =>
+        Arr.some(scheduled, (entry) => entry.at === at)
+          ? Effect.void
+          : Effect.callback((resume) => {
+              waiters.push({ at, resolve: () => resume(Effect.void) });
+            }),
+    };
+  });
+
+/** Settle once the task graph no longer lists the task: terminal tasks leave the graph. */
+const waitForTaskToLeave = (watch: TaskGraphWatch, task: TaskId): Effect.Effect<void> => {
+  const done = (graph: TaskGraph) => graph.tasks[String(task)] === undefined;
+
+  return Effect.callback((resume) => {
+    const check = (graph: TaskGraph) => {
+      if (!done(graph)) return;
+
+      void watch.stop();
+      resume(Effect.void);
+    };
+
+    watch.start((call) => {
+      if (call.kind === "value") check(call.value);
+
+      return Promise.resolve();
+    });
+
+    check(watch.value);
+  });
+};
+
+const host = <A, E>(
+  effect: Effect.Effect<A, E, AgentHost | DurableObjectState>,
+  actor: FakeActor,
+) => effect.pipe(Effect.provide(RivetHost), Effect.provideService(DurableObjectState, actor.state));
+
+describe("RivetAgentSession", () => {
+  it.effect("opens the host, the agent, and the alarm in one scope", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* RivetAgentSession(Assistant);
+
+          yield* session.agent.submit({
+            type: "write",
+            entry: { kind: "app.note", data: { text: "session" } },
+          });
+
+          const entries = yield* session.agent.entries();
+          expect(entries[0]?.kind).toBe("app.note");
+        }).pipe(Effect.provideService(DurableObjectState, actor.state)),
+      );
+    }),
+  );
+
+  it.effect("closes the Harness when the session scope closes", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      const agent = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* RivetAgentSession(Assistant);
+
+          yield* session.agent.submit({
+            type: "write",
+            entry: { kind: "app.note", data: { text: "closing" } },
+          });
+
+          return session.agent;
+        }).pipe(Effect.provideService(DurableObjectState, actor.state)),
+      );
+
+      const failure = yield* agent.entries().pipe(Effect.flip);
+      expect(failure._tag).toBe("AgentRequestError");
+    }),
+  );
+});
+
+describe("RivetHost", () => {
+  it.effect("shares one conversation and one durable transcript across acquires", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      yield* host(
+        Effect.gen(function* () {
+          const first = yield* PiDurable({ models });
+          const second = yield* PiDurable({ models });
+
+          expect(second.conversationId).toBe(first.conversationId);
+
+          yield* first.submit({
+            type: "write",
+            entry: { kind: "app.note", data: { text: "hello" } },
+          });
+
+          const entries = yield* second.entries();
+          expect(entries[0]?.kind).toBe("app.note");
+          expect(entries[0]?.data).toStrictEqual({ text: "hello" });
+        }),
+        actor,
+      );
+    }),
+  );
+
+  it.effect("rejects a second, different definition on one actor", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      yield* host(
+        Effect.gen(function* () {
+          yield* PiDurable(Assistant);
+
+          const failure = yield* PiDurable(Reviewer).pipe(Effect.flip);
+
+          expect(failure._tag).toBe("AgentHostConflict");
+          expect(failure.message).toContain('the agent "Reviewer"');
+          expect(failure.message).toContain("Fix:");
+        }),
+        actor,
+      );
+    }),
+  );
+
+  it.effect("arms the actor's single alarm at the committed sleep", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+      // oxlint-disable-next-line effecttsgo/global-date-in-effect -- the host arms wall-clock deadlines, so the test must read the same clock the host reads, not the TestClock `it.effect` provides.
+      const started = Date.now();
+      const at = started + 3_600_000;
+
+      yield* host(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models, registry: makeRegistry() });
+          const conversation = yield* Effect.promise(() => agent.harness.root(BACKGROUND_CONTEXT));
+
+          yield* Effect.promise(() =>
+            conversation.commit(
+              (tx) => tx.createTask(Sleep, { at }, { ownership: { kind: "conversation" } }),
+              BACKGROUND_CONTEXT,
+            ),
+          );
+          yield* agent.resume;
+
+          yield* actor.waitForSchedule(at);
+
+          const alarm = yield* actor.state.storage.getAlarm();
+
+          // The recovery heartbeat may replace the sleep's deadline with an
+          // earlier one; the alarm is never later than the committed sleep.
+          expect(alarm).toBeGreaterThan(started);
+          expect(alarm).toBeLessThanOrEqual(at);
+        }),
+        actor,
+      );
+    }),
+  );
+
+  it.effect("resumes a pending task through the memoized host from RivetAlarm", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+      const config = { models, registry: makeRegistry() };
+
+      yield* host(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable(config);
+          const conversation = yield* Effect.promise(() => agent.harness.root(BACKGROUND_CONTEXT));
+
+          const task = yield* Effect.promise(() =>
+            conversation.commit(
+              (tx) => tx.createTask(Once, null, { ownership: { kind: "conversation" } }),
+              BACKGROUND_CONTEXT,
+            ),
+          );
+
+          // A watch is a read: it cannot enable scheduling, so the task can only
+          // leave the graph because `RivetAlarm` resumed it.
+          const watch = yield* Effect.promise(() =>
+            agent.harness.watchTaskGraph(BACKGROUND_CONTEXT),
+          );
+
+          yield* RivetAlarm(config);
+          yield* waitForTaskToLeave(watch, task);
+
+          // The task left the graph already; this read only reports its outcome.
+          const settled = yield* Effect.promise(() =>
+            agent.harness.waitForTask(task, BACKGROUND_CONTEXT),
+          );
+
+          expect(settled.state.outcome.status).toBe("completed");
+        }),
+        actor,
+      );
+    }),
+  );
+
+  it.effect("keeps a closed host terminal when an alarm arrives", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+      const config = { models, registry: makeRegistry() };
+
+      yield* Effect.gen(function* () {
+        const scope = yield* Scope.make();
+        const context = yield* Layer.buildWithScope(RivetHost, scope);
+        yield* PiDurable(config).pipe(Effect.provideContext(context));
+
+        yield* Scope.close(scope, Exit.void);
+
+        const failure = yield* RivetAlarm(config).pipe(Effect.flip);
+        expect(failure._tag).toBe("AgentStartError");
+        expect(failure.message).toContain("scope closed");
+      }).pipe(Effect.provideService(DurableObjectState, actor.state));
+    }),
+  );
+
+  it.effect("rejects an alarm when no host was built", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      const failure = yield* RivetAlarm({ models, registry: createRegistry() }).pipe(
+        Effect.flip,
+        Effect.provideService(DurableObjectState, actor.state),
+      );
+
+      expect(failure._tag).toBe("AgentStartError");
+      expect(failure.message).toContain("RivetHost");
+    }),
+  );
+});
