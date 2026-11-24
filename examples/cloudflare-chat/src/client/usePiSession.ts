@@ -2,44 +2,68 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { applyImmutable } from "@earendil-works/chord/delta";
 import {
   ConversationTranscript,
+  type ConversationRecord,
   type ConversationView,
   type Cursor,
   type EntryRecord,
   type Page,
+  ROOT_CONVERSATION_ID,
   type TaskGraph,
 } from "@earendil-works/pi-durable";
-import PartySocket from "partysocket";
-import { useCallback, useEffect, useReducer, useRef } from "react";
+import { useAtom } from "@effect/atom-react";
 import {
-  MAX_ENTRY_PAGE,
-  MAX_PROMPT_CHARACTERS,
-  parseServerEventEnvelope,
-  ROOT_CONVERSATION_ID,
-  type ClientCommand,
+  agentClient,
+  type AgentClient,
+  type AgentClientFailure,
+  makeAgentAtoms,
+  resumableConversation,
+  type SubmissionSnapshot,
+} from "@potion.run/pi-alchemy";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import { attributedPrompt } from "../identity.ts";
+import { MAX_PROMPT_CHARACTERS } from "../limits.ts";
+import { parsePresenceServerMessage } from "../presence-wire.ts";
+import {
+  chooseConversation,
   type ConnectionStatus,
-  type ConversationSummary,
-} from "../protocol.ts";
-import { CommandOutbox, type RetriableCommand } from "./command-outbox.ts";
-import {
   initialSessionState,
   sessionReducer,
   type ConversationSnapshot,
   type TranscriptGap,
 } from "./session-state.ts";
+import { browserAtomRuntimeFactory, browserManagedRuntime } from "./telemetry.ts";
 
 type EntryPage = Page<EntryRecord, Cursor>;
 
-/** A `conversation.entries` command waiting for its result. */
-type PendingPage = {
-  readonly resolve: (page: EntryPage) => void;
-  readonly reject: (error: Error) => void;
+type EntryQuery = {
+  readonly minEntryId?: number;
+  readonly maxEntryId?: number;
+  readonly order?: "ascending" | "descending";
 };
 
-const terminalProtocolClose = (code: number): boolean => code === 1002 || code === 1009;
+type CallOptions = { readonly headers: { readonly "x-chat-user": string } };
+
+const LIVE_RETRY = Schedule.exponential("250 millis");
+
+const presenceRetryDelay = (attempt: number): number => Math.min(250 * 2 ** attempt, 5_000);
+
+const reportMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+/** The atom setter rejects with the squashed cause; only transport failures get an automatic retry. */
+const isTransportFailure = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  "_tag" in error &&
+  (error as { readonly _tag?: unknown })._tag === "RpcClientError";
 
 export interface PiSession {
   readonly status: ConnectionStatus;
-  readonly conversations: readonly ConversationSummary[];
+  readonly conversations: readonly ConversationRecord[];
   readonly activeConversationId: number | undefined;
   readonly activeConversation: ConversationSnapshot | undefined;
   readonly activity: TaskGraph | undefined;
@@ -61,55 +85,100 @@ export function usePiSession(
   initialConversationId?: number,
 ): PiSession {
   const [state, dispatch] = useReducer(sessionReducer, initialSessionState);
-  const socketRef = useRef<PartySocket | null>(null);
-  const outboxRef = useRef<CommandOutbox | null>(null);
-  outboxRef.current ??= new CommandOutbox();
-  const outbox = outboxRef.current;
+  const agentUrl = useMemo(
+    () =>
+      new URL(`/api/sessions/${encodeURIComponent(sessionId)}/api/agent`, window.location.origin)
+        .href,
+    [sessionId],
+  );
+  const presenceUrl = useMemo(
+    () =>
+      new URL(
+        `/api/sessions/${encodeURIComponent(sessionId)}/presence?username=${encodeURIComponent(username)}`,
+        window.location.origin,
+      ).href,
+    [sessionId, username],
+  );
+  const callOptions = useMemo<CallOptions>(
+    () => ({ headers: { "x-chat-user": username } }),
+    [username],
+  );
+
+  // Mutations go through the published atoms; reads use the typed client below.
+  // `useMemo` keeps one atom service per session id while the hook calls stay
+  // unconditional. The shared runtime factory is what puts every atom under
+  // the browser tracer, so a click and the RPC it causes share one trace.
+  const Agent = useMemo(
+    () => makeAgentAtoms(agentUrl, { runtime: browserAtomRuntimeFactory }),
+    [agentUrl],
+  );
+  const [, submit] = useAtom(Agent.mutation("Submit"), { mode: "promise" });
+  const [, create] = useAtom(Agent.mutation("CreateConversation"), { mode: "promise" });
+  const [, fork] = useAtom(Agent.mutation("ForkConversation"), { mode: "promise" });
+
   const selectedConversationRef = useRef(initialConversationId ?? ROOT_CONVERSATION_ID);
-  // A conversation's view as last received, to apply operations to, and the transcript the client holds, which keeps
-  // entries that left the view's window and pages in older ones.
+  // A conversation's view as last received, to apply operations to, and the
+  // transcript the client holds, which keeps entries that left the view's
+  // window and pages in older ones.
   const viewsRef = useRef(new Map<number, ConversationView>());
   const transcriptsRef = useRef(new Map<number, ConversationTranscript>());
-  const pagesRef = useRef(new Map<string, PendingPage>());
+  const presenceSocketRef = useRef<WebSocket | null>(null);
+  const typingRef = useRef<{ conversationId: number; typing: boolean } | null>(null);
+  const pendingPromptRef = useRef<{
+    conversationId: number;
+    content: string;
+    commandId: string;
+  } | null>(null);
+  const pendingCreateRef = useRef<string | null>(null);
+  const pendingForkRef = useRef<{
+    conversationId: number;
+    entryId: number;
+    commandId: string;
+  } | null>(null);
+  const mutationTailRef = useRef<Promise<void>>(Promise.resolve());
+
+  /** The atom setter reports the next settled result, so writes are serialized one at a time. */
+  const serializeMutation = useCallback(<A>(operation: () => Promise<A>): Promise<A> => {
+    const next = mutationTailRef.current.then(operation, operation);
+    mutationTailRef.current = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }, []);
+
+  const reportFailure = useCallback((error: unknown) => {
+    dispatch({ type: "error", message: reportMessage(error) });
+  }, []);
 
   const requestPage = useCallback(
-    (
-      conversationId: number,
-      query: { minEntryId?: number; maxEntryId?: number; order?: "ascending" | "descending" },
-      limit: number,
-    ): Promise<EntryPage> => {
-      const socket = socketRef.current;
-      if (socket === null || socket.readyState !== socket.OPEN) {
-        return Promise.reject(new Error("The session is not connected"));
-      }
-      const requestId = crypto.randomUUID();
-      return new Promise((resolve, reject) => {
-        pagesRef.current.set(requestId, { resolve, reject });
-        socket.send(
-          JSON.stringify({
-            type: "conversation.entries",
-            requestId,
-            conversationId,
-            ...(query.minEntryId === undefined ? {} : { minEntryId: query.minEntryId }),
-            ...(query.maxEntryId === undefined ? {} : { maxEntryId: query.maxEntryId }),
-            order: query.order ?? "descending",
-            limit: Math.min(limit, MAX_ENTRY_PAGE),
-          } satisfies ClientCommand),
-        );
-      });
-    },
-    [],
+    (conversationId: number, query: EntryQuery, limit: number): Promise<EntryPage> =>
+      browserManagedRuntime.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* agentClient(agentUrl);
+
+            return yield* client.Entries.list(
+              { conversationId, ...query, take: limit },
+              callOptions,
+            );
+          }),
+        ),
+      ),
+    [agentUrl, callOptions],
   );
 
   const transcriptFor = useCallback(
     (conversationId: number): ConversationTranscript => {
       let transcript = transcriptsRef.current.get(conversationId);
+
       if (transcript === undefined) {
         transcript = new ConversationTranscript((query, limit) =>
           requestPage(conversationId, query, limit),
         );
         transcriptsRef.current.set(conversationId, transcript);
       }
+
       return transcript;
     },
     [requestPage],
@@ -123,199 +192,245 @@ export function usePiSession(
     [transcriptFor],
   );
 
+  const selectConversation = useCallback((conversationId: number) => {
+    selectedConversationRef.current = conversationId;
+    dispatch({ type: "select", conversationId });
+  }, []);
+
+  useEffect(() => {
+    viewsRef.current.clear();
+    transcriptsRef.current.clear();
+  }, [agentUrl, username]);
+
+  useEffect(() => {
+    const watch = Effect.gen(function* () {
+      const client = yield* agentClient(agentUrl);
+
+      yield* client.Conversations.watch(callOptions).pipe(
+        Stream.runForEach((frame) =>
+          Effect.sync(() => {
+            dispatch({ type: "connection", status: "connected" });
+
+            if (frame.kind === "changed") {
+              dispatch({ type: "conversation", conversation: frame.conversation });
+              return;
+            }
+
+            dispatch({ type: "conversations", conversations: frame.conversations });
+
+            const chosen = chooseConversation(frame.conversations, selectedConversationRef.current);
+
+            if (chosen !== undefined) selectConversation(chosen);
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.catch((error: AgentClientFailure) =>
+        Effect.sync(() => {
+          dispatch({ type: "connection", status: "connecting" });
+          reportFailure(error);
+        }),
+      ),
+      Effect.andThen(Effect.sleep("250 millis")),
+      Effect.forever,
+    );
+
+    const fiber = browserManagedRuntime.runFork(watch);
+
+    return () => {
+      browserManagedRuntime.runFork(Fiber.interrupt(fiber));
+    };
+  }, [agentUrl, callOptions, reportFailure, selectConversation]);
+
+  useEffect(() => {
+    const conversationId = state.activeConversationId;
+
+    if (conversationId === undefined) return;
+
+    const watch = Effect.gen(function* () {
+      const client = yield* agentClient(agentUrl);
+
+      yield* resumableConversation(
+        client,
+        { conversationId },
+        { call: callOptions, retry: LIVE_RETRY },
+      ).pipe(
+        Stream.runForEach((frame) =>
+          Effect.sync(() => {
+            if (frame.kind === "failed") {
+              dispatch({ type: "error", message: frame.message });
+              return;
+            }
+
+            if (frame.kind === "snapshot") {
+              showView(conversationId, frame.view);
+              return;
+            }
+
+            const view = viewsRef.current.get(conversationId);
+
+            if (view !== undefined) showView(conversationId, applyImmutable(view, frame.ops));
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.catch((error: AgentClientFailure) => Effect.sync(() => reportFailure(error))),
+    );
+
+    const fiber = browserManagedRuntime.runFork(watch);
+
+    return () => {
+      browserManagedRuntime.runFork(Fiber.interrupt(fiber));
+    };
+  }, [agentUrl, callOptions, reportFailure, showView, state.activeConversationId]);
+
+  useEffect(() => {
+    const watch = Effect.gen(function* () {
+      const client = yield* agentClient(agentUrl);
+
+      yield* client.Activity.watch(callOptions).pipe(
+        Stream.runForEach((activity) =>
+          Effect.sync(() => dispatch({ type: "activity", activity })),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.catch((error: AgentClientFailure) => Effect.sync(() => reportFailure(error))),
+      Effect.andThen(Effect.sleep("250 millis")),
+      Effect.forever,
+    );
+
+    const fiber = browserManagedRuntime.runFork(watch);
+
+    return () => {
+      browserManagedRuntime.runFork(Fiber.interrupt(fiber));
+    };
+  }, [agentUrl, callOptions, reportFailure]);
+
   useEffect(() => {
     let disposed = false;
-    let terminal = false;
-    let conversationOpened = false;
-    let failureMessage = "The session connection failed.";
-    const socket = new PartySocket({
-      host: window.location.host,
-      party: "sessions",
-      prefix: "api",
-      room: sessionId,
-      query: { username },
-      maxEnqueuedMessages: 16,
-      shouldReconnectOnClose: (event) => !terminal && !terminalProtocolClose(event.code),
-    });
-    socketRef.current = socket;
+    let socket: WebSocket | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
 
-    socket.addEventListener("open", () => {
-      conversationOpened = false;
-      dispatch({ type: "connection", status: "connected" });
-      dispatch({ type: "clear-error" });
-    });
-    socket.addEventListener("message", (event) => {
-      if (typeof event.data !== "string") {
-        terminal = true;
-        failureMessage = "Server sent a binary protocol frame.";
-        socket.close(1002, "Binary protocol frame");
-        return;
-      }
+    const clearTyping = () => {
+      const typing = typingRef.current;
 
-      let parsed;
-      try {
-        parsed = parseServerEventEnvelope(event.data);
-      } catch (error) {
-        console.error("Invalid session protocol frame", error);
-        terminal = true;
-        failureMessage = "Server sent an invalid protocol frame.";
-        socket.close(1002, "Invalid protocol frame");
-        return;
-      }
+      if (typing === null) return;
 
-      if (parsed.type === "conversation.view") {
-        showView(parsed.conversationId, parsed.view);
-        return;
-      }
-      if (parsed.type === "conversation.ops") {
-        const view = viewsRef.current.get(parsed.conversationId);
-        if (view !== undefined) showView(parsed.conversationId, applyImmutable(view, parsed.ops));
-        return;
-      }
-      if (parsed.type === "command.result" && parsed.command === "conversation.entries") {
-        const pending = pagesRef.current.get(parsed.requestId);
-        pagesRef.current.delete(parsed.requestId);
-        if (parsed.ok)
-          pending?.resolve({ items: parsed.page?.items ?? [], next: parsed.page?.next });
-        else pending?.reject(new Error(parsed.error.message));
-        return;
-      }
+      typingRef.current = { conversationId: typing.conversationId, typing: false };
+      dispatch({ type: "presence", conversationId: typing.conversationId, usernames: [] });
+    };
 
-      if (
-        parsed.type === "error" &&
-        (parsed.error.code === "invalid_message" ||
-          parsed.error.code === "invalid_command" ||
-          parsed.error.code === "frame_too_large")
-      ) {
-        terminal = true;
-        failureMessage = parsed.error.message;
-      }
-      dispatch({ type: "event", event: parsed });
-      if (parsed.type === "session.snapshot" && !conversationOpened) {
-        conversationOpened = true;
-        const desiredConversationId = selectedConversationRef.current;
-        const selectedStillExists = parsed.session.conversations.some(
-          ({ id }) => id === desiredConversationId,
-        );
-        const conversationId = selectedStillExists
-          ? desiredConversationId
-          : (parsed.session.conversations.find(({ id }) => id === ROOT_CONVERSATION_ID)?.id ??
-            parsed.session.conversations[0]?.id);
-        if (conversationId !== undefined) {
-          selectedConversationRef.current = conversationId;
-          if (conversationId !== ROOT_CONVERSATION_ID) {
-            dispatch({ type: "select", conversationId });
-            socket.send(
-              JSON.stringify({
-                type: "conversation.open",
-                requestId: crypto.randomUUID(),
-                conversationId,
-              } satisfies ClientCommand),
-            );
-          }
+    const connect = () => {
+      const current = new WebSocket(presenceUrl);
+      socket = current;
+      presenceSocketRef.current = current;
+
+      current.addEventListener("open", () => {
+        attempt = 0;
+
+        // Presence only knows the conversations a socket announces; the first
+        // frame subscribes the tab even before anyone types.
+        const typing = typingRef.current;
+
+        if (typing !== null) {
+          current.send(JSON.stringify({ type: "typing", ...typing }));
+        } else if (selectedConversationRef.current !== undefined) {
+          current.send(
+            JSON.stringify({
+              type: "typing",
+              conversationId: selectedConversationRef.current,
+              typing: false,
+            }),
+          );
         }
-        // Restore the previous watch first. Replayed create/fork commands then leave the server
-        // watching the newest acknowledged conversation rather than the pre-disconnect one.
-        outbox.replay((command) => socket.send(JSON.stringify(command)));
-      }
-      if (parsed.type === "command.result") {
-        const acknowledged = outbox.acknowledge(parsed);
-        if (
-          acknowledged !== undefined &&
-          parsed.ok &&
-          parsed.conversationId !== undefined &&
-          (acknowledged.type === "conversation.create" || acknowledged.type === "conversation.fork")
-        ) {
-          selectedConversationRef.current = parsed.conversationId;
+      });
+      current.addEventListener("message", (event) => {
+        if (typeof event.data !== "string") return;
+
+        const frame = parsePresenceServerMessage(event.data);
+
+        if (frame !== undefined) {
+          dispatch({
+            type: "presence",
+            conversationId: frame.conversationId,
+            usernames: frame.usernames,
+          });
         }
-      }
-    });
-    socket.addEventListener("error", () => {
-      if (!terminal) dispatch({ type: "connection", status: "connecting" });
-    });
-    socket.addEventListener("close", (event) => {
-      for (const pending of pagesRef.current.values()) {
-        pending.reject(new Error("The session connection closed"));
-      }
-      pagesRef.current.clear();
-      if (disposed) return;
-      if (terminalProtocolClose(event.code)) {
-        terminal = true;
-        if (failureMessage === "The session connection failed." && event.reason.length > 0) {
-          failureMessage = event.reason;
+      });
+      current.addEventListener("close", () => {
+        if (socket === current) {
+          socket = null;
+          presenceSocketRef.current = null;
         }
-      }
-      if (terminal) {
-        if (socketRef.current === socket) socketRef.current = null;
-        outbox.clear();
-        dispatch({ type: "connection", status: "failed" });
-        dispatch({ type: "error", message: failureMessage });
-      } else {
-        dispatch({ type: "connection", status: "connecting" });
-      }
-    });
+
+        if (disposed) return;
+
+        clearTyping();
+        retryTimer = setTimeout(connect, presenceRetryDelay(attempt));
+        attempt += 1;
+      });
+      current.addEventListener("error", () => current.close());
+    };
+
+    connect();
 
     return () => {
       disposed = true;
-      outbox.clear();
-      socket.close(1000, "Session view closed");
-      if (socketRef.current === socket) socketRef.current = null;
+
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+
+      const typing = typingRef.current;
+      typingRef.current = null;
+
+      if (typing !== null) {
+        dispatch({ type: "presence", conversationId: typing.conversationId, usernames: [] });
+      }
+
+      socket?.close(1000, "Session view closed");
     };
-  }, [outbox, sessionId, username, showView]);
+  }, [presenceUrl]);
 
-  const send = useCallback((command: ClientCommand): boolean => {
-    const socket = socketRef.current;
-    if (socket === null || socket.readyState !== socket.OPEN) {
-      dispatch({ type: "error", message: "The session is not connected" });
-      return false;
+  useEffect(() => {
+    const conversationId = state.activeConversationId;
+
+    if (conversationId === undefined) return;
+
+    typingRef.current = { conversationId, typing: false };
+
+    const socket = presenceSocketRef.current;
+
+    if (socket !== null && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "typing", conversationId, typing: false }));
     }
-    dispatch({ type: "clear-error" });
-    socket.send(JSON.stringify(command));
-    return true;
-  }, []);
-
-  const sendRetriable = useCallback(
-    (command: RetriableCommand, complete?: (accepted: boolean) => void): boolean => {
-      outbox.enqueue(command, complete);
-      if (send(command)) return true;
-      outbox.cancel(command.requestId);
-      return false;
-    },
-    [outbox, send],
-  );
-
-  const openConversation = useCallback(
-    (conversationId: number) => {
-      selectedConversationRef.current = conversationId;
-      dispatch({ type: "select", conversationId });
-      send({ type: "conversation.open", requestId: crypto.randomUUID(), conversationId });
-    },
-    [send],
-  );
-
-  const createConversation = useCallback(() => {
-    sendRetriable({ type: "conversation.create", requestId: crypto.randomUUID() });
-  }, [sendRetriable]);
-
-  const forkConversation = useCallback(
-    (conversationId: number, entryId: number) => {
-      sendRetriable({
-        type: "conversation.fork",
-        requestId: crypto.randomUUID(),
-        conversationId,
-        entryId,
-      });
-    },
-    [sendRetriable],
-  );
+  }, [state.activeConversationId]);
 
   const setTyping = useCallback((conversationId: number, typing: boolean) => {
-    const socket = socketRef.current;
-    if (socket === null || socket.readyState !== socket.OPEN) return;
-    socket.send(
-      JSON.stringify({ type: "presence.typing", conversationId, typing } satisfies ClientCommand),
-    );
+    typingRef.current = { conversationId, typing };
+
+    const socket = presenceSocketRef.current;
+
+    if (socket !== null && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "typing", conversationId, typing }));
+    }
   }, []);
+
+  const waitForSubmission = useCallback(
+    (conversationId: number, submissionId: number): Promise<SubmissionSnapshot> =>
+      browserManagedRuntime.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* agentClient(agentUrl);
+
+            return yield* client.Submission.wait({ conversationId, submissionId }, callOptions);
+          }),
+        ),
+      ),
+    [agentUrl, callOptions],
+  );
 
   const submitPrompt = useCallback(
     (conversationId: number, content: string): Promise<boolean> => {
@@ -323,6 +438,7 @@ export function usePiSession(
         dispatch({ type: "error", message: "A prompt must contain text" });
         return Promise.resolve(false);
       }
+
       if (content.length > MAX_PROMPT_CHARACTERS) {
         dispatch({
           type: "error",
@@ -330,37 +446,162 @@ export function usePiSession(
         });
         return Promise.resolve(false);
       }
-      if (outbox.has("prompt.submit")) {
-        throw new Error("A prompt submission is already pending");
+
+      const pending = pendingPromptRef.current;
+
+      if (
+        pending === null ||
+        pending.conversationId !== conversationId ||
+        pending.content !== content
+      ) {
+        pendingPromptRef.current = {
+          conversationId,
+          content,
+          commandId: crypto.randomUUID(),
+        };
       }
-      const command = {
-        type: "prompt.submit",
-        requestId: crypto.randomUUID(),
-        conversationId,
-        content,
-      } satisfies Extract<ClientCommand, { readonly type: "prompt.submit" }>;
-      return new Promise((resolve) => {
-        sendRetriable(command, resolve);
+
+      const prompt = pendingPromptRef.current;
+
+      if (prompt === null) return Promise.resolve(false);
+
+      dispatch({ type: "clear-error" });
+
+      return serializeMutation(async () => {
+        try {
+          const accepted = await submit({
+            payload: {
+              conversationId,
+              commandId: prompt.commandId,
+              draft: {
+                type: "input",
+                content: attributedPrompt(username, content),
+                whenBusy: "followUp",
+              },
+            },
+            headers: callOptions.headers,
+          });
+
+          pendingPromptRef.current = null;
+
+          try {
+            const settled = await waitForSubmission(conversationId, accepted.submissionId);
+
+            if (settled.status === "unanswered") {
+              dispatch({
+                type: "error",
+                message: settled.reason ?? "The agent did not answer the prompt.",
+              });
+            }
+          } catch (error) {
+            // Admission is the durable acknowledgement; a lost wait still
+            // leaves the submission readable through `Submission.status`.
+            reportFailure(error);
+          }
+
+          return true;
+        } catch (error) {
+          reportFailure(error);
+          return false;
+        }
       });
     },
-    [outbox, sendRetriable],
+    [callOptions.headers, reportFailure, serializeMutation, submit, username, waitForSubmission],
+  );
+
+  const createConversation = useCallback(() => {
+    pendingCreateRef.current ??= crypto.randomUUID();
+
+    const commandId = pendingCreateRef.current;
+    dispatch({ type: "clear-error" });
+
+    void serializeMutation(async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const created = await create({ payload: { commandId }, headers: callOptions.headers });
+
+          pendingCreateRef.current = null;
+          selectConversation(created.conversationId);
+          return;
+        } catch (error) {
+          if (attempt === 0 && isTransportFailure(error)) continue;
+
+          reportFailure(error);
+          return;
+        }
+      }
+    });
+  }, [callOptions.headers, create, reportFailure, selectConversation, serializeMutation]);
+
+  const forkConversation = useCallback(
+    (conversationId: number, entryId: number) => {
+      const pending = pendingForkRef.current;
+
+      if (
+        pending === null ||
+        pending.conversationId !== conversationId ||
+        pending.entryId !== entryId
+      ) {
+        pendingForkRef.current = { conversationId, entryId, commandId: crypto.randomUUID() };
+      }
+
+      const command = pendingForkRef.current;
+
+      if (command === null) return;
+
+      dispatch({ type: "clear-error" });
+
+      void serializeMutation(async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const forked = await fork({
+              payload: {
+                conversationId,
+                entryId,
+                commandId: command.commandId,
+              },
+              headers: callOptions.headers,
+            });
+
+            pendingForkRef.current = null;
+            selectConversation(forked.conversationId);
+            return;
+          } catch (error) {
+            if (attempt === 0 && isTransportFailure(error)) continue;
+
+            reportFailure(error);
+            return;
+          }
+        }
+      });
+    },
+    [callOptions.headers, fork, reportFailure, selectConversation, serializeMutation],
+  );
+
+  const openConversation = useCallback(
+    (conversationId: number) => selectConversation(conversationId),
+    [selectConversation],
   );
 
   const loadEarlier = useCallback((conversationId: number) => {
     const transcript = transcriptsRef.current.get(conversationId);
+
     if (transcript === undefined) return;
+
     transcript.loadEarlier(BACKGROUND_CONTEXT).then(
       (view) => dispatch({ type: "view", conversationId, view }),
-      (error: Error) => dispatch({ type: "error", message: error.message }),
+      (error: unknown) => dispatch({ type: "error", message: reportMessage(error) }),
     );
   }, []);
 
   const fillGap = useCallback((conversationId: number, gap: TranscriptGap) => {
     const transcript = transcriptsRef.current.get(conversationId);
+
     if (transcript === undefined) return;
+
     transcript.fillGap(gap, BACKGROUND_CONTEXT).then(
       (view) => dispatch({ type: "view", conversationId, view }),
-      (error: Error) => dispatch({ type: "error", message: error.message }),
+      (error: unknown) => dispatch({ type: "error", message: reportMessage(error) }),
     );
   }, []);
 

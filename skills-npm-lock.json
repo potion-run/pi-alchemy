@@ -1,0 +1,10 @@
+{
+  "version": 3,
+  "skills": {
+    "pi-alchemy": {
+      "package": "@potion.run/pi-alchemy",
+      "version": "0.0.1",
+      "skillPath": "skills/pi-alchemy/SKILL.md"
+    }
+  }
+}

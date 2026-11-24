@@ -21,6 +21,8 @@ export interface AgentConfig {
   readonly conversationCreated?: HarnessOptions["conversationCreated"];
   /** Receives failures that do not fail the calling operation. */
   readonly onReport?: HarnessOptions["onReport"];
+  /** Host-owned admission, phase, and tool telemetry; its propagation context joins the caller's trace. */
+  readonly telemetry?: HarnessOptions["telemetry"];
 }
 
 /** One open Harness and the conversation it drives. */

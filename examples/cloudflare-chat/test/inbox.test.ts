@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, InboxDoc, MemoryStorage } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
-import { queuedInputs } from "../src/protocol.ts";
+import { queuedInputs } from "../src/client/inbox.ts";
 
 const context = BACKGROUND_CONTEXT;
 

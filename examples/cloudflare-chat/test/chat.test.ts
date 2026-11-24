@@ -1,112 +1,166 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { applyImmutable, type Op } from "@earendil-works/chord/delta";
+import { applyImmutable } from "@earendil-works/chord/delta";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import {
-  type ConversationId,
   AssistantEntry,
+  type ConversationId,
+  type ConversationRecord,
   type ConversationView,
   type EntryRecord,
   Harness,
   type HarnessOptions,
   type InboxState,
+  ROOT_CONVERSATION_ID,
+  type TaskGraph,
   UserEntry,
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import {
+  agentClient,
+  type AgentClient,
+  type AgentClientFailure,
+  type ConversationFrame,
+  resumableConversation,
+} from "@potion.run/pi-alchemy";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
 import { createChatHarnessOptions } from "../src/chat.ts";
-import { MAX_CLIENT_FRAME_CHARACTERS, queuedInputs } from "../src/protocol.ts";
+import { queuedInputs } from "../src/client/inbox.ts";
+import { attributedPrompt } from "../src/identity.ts";
 import { DeliverScheduledInstruction } from "../src/schedule.ts";
-import worker from "../src/worker.ts";
 import { expectAlarm } from "./alarm.ts";
 
-type ProtocolMessage = {
-  readonly type?: string;
-  readonly conversationId?: number;
-  readonly usernames?: readonly string[];
-};
-
-const userEntryText = (entry: EntryRecord): string | undefined => {
-  const message = entry.model?.[0];
-  if (message?.role !== "user") return undefined;
-  if (typeof message.content === "string") return message.content;
-  return message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
-};
+const root = ROOT_CONVERSATION_ID;
 
 /** User texts in a view: entries of the window, and inputs queued in `pi.inbox`. */
 const submittedTexts = (view: ConversationView | undefined): readonly string[] => [
   ...(view?.entries ?? []).flatMap((entry) => {
-    const text = userEntryText(entry);
-    return text === undefined ? [] : [text];
+    const message = entry.model?.[0];
+
+    if (message?.role !== "user") return [];
+
+    return [
+      typeof message.content === "string"
+        ? message.content
+        : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"),
+    ];
   }),
   ...queuedInputs(view?.docs["pi.inbox"] as InboxState | undefined).map(({ text }) => text),
 ];
 
-const sessionSocketUrl = (sessionId: string, username: string, clientId: string): string => {
-  const url = new URL(`https://example.com/api/sessions/${sessionId}`);
-  url.searchParams.set("username", username);
-  url.searchParams.set("_pk", clientId);
-  return url.href;
+const auth = (username: string) => ({ headers: { "x-chat-user": username } });
+
+/** Routes the RPC client's HTTP requests through the Worker, as the browser does. */
+const workerHttpClient = (): Layer.Layer<HttpClient.HttpClient> =>
+  Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
+        const response = yield* Effect.promise(() => exports.default.fetch(web));
+
+        return HttpClientResponse.fromWeb(request, response);
+      }),
+    ),
+  );
+
+/** Drops the first response after its snapshot, so `resumableConversation` must resubscribe. */
+const flakyWorkerHttpClient = (): Layer.Layer<HttpClient.HttpClient> => {
+  let dropped = false;
+
+  return Layer.succeed(
+    HttpClient.HttpClient,
+    HttpClient.make((request) =>
+      Effect.gen(function* () {
+        const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
+        const response = yield* Effect.promise(() => exports.default.fetch(web));
+
+        if (dropped || response.body === null) {
+          return HttpClientResponse.fromWeb(request, response);
+        }
+
+        dropped = true;
+
+        const [first] = response.body.tee();
+        const reader = first.getReader();
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const chunk = await reader.read();
+
+            if (!chunk.done) controller.enqueue(chunk.value);
+
+            controller.error(new Error("The test transport dropped the stream"));
+          },
+        });
+
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(body, { status: response.status, headers: response.headers }),
+        );
+      }),
+    ),
+  );
 };
 
-const jsonMessages = (socket: WebSocket) => {
-  const queued: unknown[] = [];
-  const waiting: Array<(value: unknown) => void> = [];
-  /** Each conversation's view as the frames received so far leave it. */
-  const views = new Map<number, ConversationView>();
-  socket.addEventListener("message", (event) => {
-    const value: unknown = JSON.parse(String(event.data));
-    const frame = value as {
-      type?: string;
-      conversationId?: number;
-      view?: ConversationView;
-      ops?: Op[];
-    };
-    if (frame.type === "conversation.view") views.set(frame.conversationId!, frame.view!);
-    if (frame.type === "conversation.ops") {
-      views.set(
-        frame.conversationId!,
-        applyImmutable(views.get(frame.conversationId!), frame.ops!),
-      );
-    }
-    const resolve = waiting.shift();
-    if (resolve === undefined) queued.push(value);
-    else resolve(value);
-  });
-  const next = <T>(): Promise<T> => {
-    const value = queued.shift();
-    return value === undefined
-      ? new Promise((resolve) => waiting.push((message) => resolve(message as T)))
-      : Promise.resolve(value as T);
-  };
-  const nextMatching = async <T>(predicate: (value: T) => boolean): Promise<T> => {
-    for (;;) {
-      const value = await next<T>();
-      if (predicate(value)) return value;
-    }
-  };
-  return {
-    views,
-    next,
-    nextMatching,
-    /** Reads frames until the view of `conversationId` satisfies `predicate`. */
-    untilView: async (
-      conversationId: number,
-      predicate: (view: ConversationView) => boolean,
-    ): Promise<ConversationView> => {
-      for (;;) {
-        const view = views.get(conversationId);
-        if (view !== undefined && predicate(view)) return view;
-        await next();
-      }
-    },
-    /** Session snapshot, root conversation view, and typing presence. */
-    skipConnectFrames: async (): Promise<void> => {
-      for (let index = 0; index < 3; index++) await next();
-    },
-  };
-};
+const withAgent = <A, E>(
+  sessionId: string,
+  username: string,
+  use: (client: AgentClient) => Effect.Effect<A, E>,
+): Promise<A> =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* agentClient(
+          `https://example.com/api/sessions/${sessionId}/api/agent`,
+          { httpClient: workerHttpClient() },
+        );
+
+        return yield* use(client);
+      }),
+    ),
+  );
+
+/** Fold `snapshot` then `ops` frames into the view a client renders. */
+const views = (frames: Stream.Stream<ConversationFrame, AgentClientFailure>) =>
+  frames.pipe(
+    Stream.mapAccum(
+      (): ConversationView | undefined => undefined,
+      (view, frame) => {
+        const next =
+          frame.kind === "snapshot"
+            ? frame.view
+            : frame.kind === "ops" && view !== undefined
+              ? applyImmutable(view, frame.ops)
+              : view;
+
+        return [next, next === undefined ? [] : [next]];
+      },
+    ),
+  );
+
+const nextViewWhere = (
+  client: AgentClient,
+  conversationId: number,
+  username: string,
+  predicate: (view: ConversationView) => boolean,
+): Effect.Effect<ConversationView, AgentClientFailure> =>
+  views(client.Conversation.watch({ conversationId }, auth(username))).pipe(
+    Stream.filter((view): view is ConversationView => view !== undefined && predicate(view)),
+    Stream.take(1),
+    Stream.runHead,
+    Effect.map((head) => Option.getOrThrow(head)),
+  );
 
 /**
  * Write state as an earlier process would have. The live Session keeps its own harness open, so seed through a
@@ -133,7 +187,7 @@ async function seedSession<T>(
   return result;
 }
 
-const configureOfflineModel = (sessionId: string, conversationId: number = 1): Promise<void> =>
+const configureOfflineModel = (sessionId: string, conversationId: number = root): Promise<void> =>
   seedSession(sessionId, createChatHarnessOptions(), async (harness) => {
     await harness.root(BACKGROUND_CONTEXT);
     const conversation = await harness.conversation(
@@ -149,17 +203,17 @@ const configureOfflineModel = (sessionId: string, conversationId: number = 1): P
 
 const seedUserEntry = (sessionId: string, content: string): Promise<number> =>
   seedSession(sessionId, createChatHarnessOptions(), async (harness) => {
-    const root = await harness.root(BACKGROUND_CONTEXT);
-    const user = await root.commit(
+    const conversation = await harness.root(BACKGROUND_CONTEXT);
+    const user = await conversation.commit(
       (tx) =>
-        tx.appendEntry(UserEntry, root.id, {
+        tx.appendEntry(UserEntry, conversation.id, {
           model: [{ role: "user", content, timestamp: Date.now() }],
         }),
       BACKGROUND_CONTEXT,
     );
-    await root.commit(
+    await conversation.commit(
       (tx) =>
-        tx.appendEntry(AssistantEntry, root.id, {
+        tx.appendEntry(AssistantEntry, conversation.id, {
           model: [fauxAssistantMessage([fauxText("Seeded")])],
         }),
       BACKGROUND_CONTEXT,
@@ -168,239 +222,236 @@ const seedUserEntry = (sessionId: string, content: string): Promise<number> =>
   });
 
 describe("chat application", () => {
-  it("shares attributed prompts between clients in one session", async () => {
+  it("shares attributed prompts between AgentApi clients in one session", async () => {
     const sessionId = "multiplayer-prompts";
     await configureOfflineModel(sessionId);
-    const aliceResponse = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "alice-client"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const bobResponse = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Bob]\n[Assistant", "bob-client"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    expect(aliceResponse.status).toBe(101);
-    expect(bobResponse.status).toBe(101);
+    const aliceText = attributedPrompt("Alice", "Start the plan");
+    const bobText = attributedPrompt("Bob Assistant", "Add the risks");
 
-    const aliceSocket = aliceResponse.webSocket!;
-    const bobSocket = bobResponse.webSocket!;
-    const aliceMessages = jsonMessages(aliceSocket);
-    const bobMessages = jsonMessages(bobSocket);
-    aliceSocket.accept();
-    bobSocket.accept();
-    await Promise.all([aliceMessages.skipConnectFrames(), bobMessages.skipConnectFrames()]);
-    aliceSocket.send(JSON.stringify({ type: "presence.typing", conversationId: 1, typing: true }));
-    const [alicePresence, bobPresence] = await Promise.all([
-      aliceMessages.nextMatching<ProtocolMessage>(
-        (message) => message.type === "presence.typing" && message.conversationId === 1,
+    await withAgent(sessionId, "Alice", (alice) =>
+      Effect.promise(() =>
+        withAgent(sessionId, "Bob Assistant", (bob) =>
+          Effect.gen(function* () {
+            const aliceSeesAlice = yield* Effect.forkChild(
+              nextViewWhere(alice, root, "Alice", (view) =>
+                submittedTexts(view).includes(aliceText),
+              ),
+            );
+            const bobSeesAlice = yield* Effect.forkChild(
+              nextViewWhere(bob, root, "Bob Assistant", (view) =>
+                submittedTexts(view).includes(aliceText),
+              ),
+            );
+
+            yield* alice.Submit(
+              {
+                conversationId: root,
+                commandId: "alice-prompt",
+                draft: { type: "input", content: aliceText, whenBusy: "followUp" },
+              },
+              auth("Alice"),
+            );
+
+            yield* Fiber.join(aliceSeesAlice);
+            yield* Fiber.join(bobSeesAlice);
+
+            const aliceSeesBob = yield* Effect.forkChild(
+              nextViewWhere(alice, root, "Alice", (view) => submittedTexts(view).includes(bobText)),
+            );
+            const bobSeesBob = yield* Effect.forkChild(
+              nextViewWhere(bob, root, "Bob Assistant", (view) =>
+                submittedTexts(view).includes(bobText),
+              ),
+            );
+
+            yield* bob.Submit(
+              {
+                conversationId: root,
+                commandId: "bob-prompt",
+                draft: { type: "input", content: bobText, whenBusy: "followUp" },
+              },
+              auth("Bob Assistant"),
+            );
+
+            yield* Fiber.join(aliceSeesBob);
+            yield* Fiber.join(bobSeesBob);
+          }),
+        ),
       ),
-      bobMessages.nextMatching<ProtocolMessage>(
-        (message) => message.type === "presence.typing" && message.conversationId === 1,
-      ),
-    ]);
-    expect(alicePresence.usernames).toEqual([]);
-    expect(bobPresence.usernames).toEqual(["Alice"]);
-
-    aliceSocket.send(JSON.stringify({ type: "presence.typing", conversationId: 1, typing: false }));
-    const stoppedTyping = await bobMessages.nextMatching<ProtocolMessage>(
-      (message) => message.type === "presence.typing" && message.conversationId === 1,
     );
-    expect(stoppedTyping.usernames).toEqual([]);
-
-    aliceSocket.send(
-      JSON.stringify({
-        type: "prompt.submit",
-        requestId: "alice-prompt",
-        conversationId: 1,
-        content: "Start the plan",
-      }),
-    );
-
-    const aliceText = "[Alice]\nStart the plan";
-    await Promise.all([
-      aliceMessages.untilView(1, (view) => submittedTexts(view).includes(aliceText)),
-      bobMessages.untilView(1, (view) => submittedTexts(view).includes(aliceText)),
-    ]);
-
-    bobSocket.send(
-      JSON.stringify({
-        type: "prompt.submit",
-        requestId: "bob-prompt",
-        conversationId: 1,
-        content: "Add the risks",
-      }),
-    );
-
-    const bobText = "[Bob Assistant]\nAdd the risks";
-    await Promise.all([
-      aliceMessages.untilView(1, (view) => submittedTexts(view).includes(bobText)),
-      bobMessages.untilView(1, (view) => submittedTexts(view).includes(bobText)),
-    ]);
-
-    aliceSocket.close(1000, "test complete");
-    bobSocket.close(1000, "test complete");
   });
+
   it("clears the heartbeat alarm once a submitted turn settles", async () => {
     const sessionId = "heartbeat-cleared";
     await configureOfflineModel(sessionId);
     const stub = env.SESSIONS.getByName(sessionId);
-    const response = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "heartbeat-client"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
 
-    socket.send(
-      JSON.stringify({
-        type: "prompt.submit",
-        requestId: "heartbeat-prompt",
-        conversationId: 1,
-        content: "Answer and go idle",
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const accepted = yield* client.Submit(
+          {
+            conversationId: root,
+            commandId: "heartbeat-prompt",
+            draft: { type: "input", content: "Answer and go idle", whenBusy: "followUp" },
+          },
+          auth("Alice"),
+        );
+
+        const settled = yield* client.Submission.wait(
+          { conversationId: root, submissionId: accepted.submissionId },
+          auth("Alice"),
+        );
+
+        expect(settled.id).toBe(accepted.submissionId);
+        expect(["done", "unanswered"]).toContain(settled.status);
       }),
-    );
-    await messages.nextMatching<{ type: string; requestId?: string }>(
-      (message) => message.type === "command.result" && message.requestId === "heartbeat-prompt",
     );
 
     // Whatever the submit path armed, `onWake` deletes the alarm once nothing can run.
     await expectAlarm(stub, null);
-    socket.close(1000, "test complete");
   });
 
-  it("deduplicates a retried prompt by request ID", async () => {
+  it("deduplicates a retried prompt by commandId, across eviction", async () => {
     const sessionId = "retried-prompt";
+    const text = attributedPrompt("Alice", "Only once");
     await configureOfflineModel(sessionId);
-    const response = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "retry-client"),
-      { headers: { Upgrade: "websocket" } },
+
+    const accepted = await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const first = yield* client.Submit(
+          {
+            conversationId: root,
+            commandId: "stable-request",
+            draft: { type: "input", content: text, whenBusy: "followUp" },
+          },
+          auth("Alice"),
+        );
+        const retried = yield* client.Submit(
+          {
+            conversationId: root,
+            commandId: "stable-request",
+            draft: { type: "input", content: text, whenBusy: "followUp" },
+          },
+          auth("Alice"),
+        );
+
+        expect(retried.submissionId).toBe(first.submissionId);
+
+        const view = yield* nextViewWhere(client, root, "Alice", (each) =>
+          submittedTexts(each).includes(text),
+        );
+
+        expect(submittedTexts(view).filter((each) => each === text)).toHaveLength(1);
+
+        return first;
+      }),
     );
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
 
-    const command = JSON.stringify({
-      type: "prompt.submit",
-      requestId: "stable-request",
-      conversationId: 1,
-      content: "Only once",
-    });
-    socket.send(command);
-    socket.send(command);
-
-    type Acknowledgement = {
-      type: string;
-      requestId?: string;
-      submissionId?: number;
-    };
-    const isAcknowledgement = (message: Acknowledgement): boolean =>
-      message.type === "command.result" && message.requestId === "stable-request";
-    const acknowledgements = [
-      await messages.nextMatching<Acknowledgement>(isAcknowledgement),
-      await messages.nextMatching<Acknowledgement>(isAcknowledgement),
-    ];
-    expect(acknowledgements[0]?.submissionId).toEqual(expect.any(Number));
-    expect(acknowledgements[0]?.submissionId).toBe(acknowledgements[1]?.submissionId);
-
-    const closed = new Promise<void>((resolve) =>
-      socket.addEventListener("close", () => resolve(), { once: true }),
-    );
-    socket.close(1000, "reconnect test");
-    await closed;
     await evictDurableObject(env.SESSIONS.getByName(sessionId));
-    const reopened = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "retry-client-2"),
-      { headers: { Upgrade: "websocket" } },
+
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const retried = yield* client.Submit(
+          {
+            conversationId: root,
+            commandId: "stable-request",
+            draft: { type: "input", content: text, whenBusy: "followUp" },
+          },
+          auth("Alice"),
+        );
+
+        expect(retried.submissionId).toBe(accepted.submissionId);
+
+        const page = yield* client.Entries.list({ conversationId: root }, auth("Alice"));
+        const userTexts = page.items.flatMap(
+          (entry) =>
+            entry.model?.flatMap((message) =>
+              message.role === "user" && typeof message.content === "string"
+                ? [message.content]
+                : [],
+            ) ?? [],
+        );
+
+        expect(userTexts.filter((each) => each === text)).toHaveLength(1);
+      }),
     );
-    const reopenedSocket = reopened.webSocket!;
-    const reopenedMessages = jsonMessages(reopenedSocket);
-    reopenedSocket.accept();
-    await reopenedMessages.skipConnectFrames();
-    expect(
-      submittedTexts(reopenedMessages.views.get(1)).filter((text) => text === "[Alice]\nOnly once"),
-    ).toHaveLength(1);
-    reopenedSocket.close(1000, "test complete");
   });
-  it("acknowledges and deduplicates retried conversation creation", async () => {
+
+  it("acknowledges and deduplicates retried conversation creation, across eviction", async () => {
     const sessionId = "retried-conversation-create";
-    const command = JSON.stringify({
-      type: "conversation.create",
-      requestId: "stable-create-request",
-    });
-    const response = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "create-retry-client"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
 
-    socket.send(command);
-    type CreateEvent = {
-      type: string;
-      requestId?: string;
-      conversationId?: number;
-    };
-    const creationFrames: CreateEvent[] = [];
-    while (
-      !creationFrames.some(
-        ({ type, requestId }) => type === "command.result" && requestId === "stable-create-request",
-      ) ||
-      !creationFrames.some(
-        ({ type, conversationId }) => type === "conversation.view" && conversationId !== 1,
-      )
-    ) {
-      creationFrames.push(await messages.next<CreateEvent>());
-    }
-    const acknowledgementIndex = creationFrames.findIndex(
-      ({ type, requestId }) => type === "command.result" && requestId === "stable-create-request",
-    );
-    const watchIndex = creationFrames.findIndex(
-      ({ type, conversationId }) => type === "conversation.view" && conversationId !== 1,
-    );
-    expect(watchIndex).toBeLessThan(acknowledgementIndex);
-    const first = creationFrames[acknowledgementIndex]!;
-    expect(first).toMatchObject({
-      type: "command.result",
-      requestId: "stable-create-request",
-      conversationId: expect.any(Number),
-    });
+    const createdId = await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const created = yield* client.CreateConversation(
+          { commandId: "stable-create-request" },
+          auth("Alice"),
+        );
+        const retried = yield* client.CreateConversation(
+          { commandId: "stable-create-request" },
+          auth("Alice"),
+        );
 
-    const closed = new Promise<void>((resolve) =>
-      socket.addEventListener("close", () => resolve(), { once: true }),
+        expect(retried.conversationId).toBe(created.conversationId);
+
+        const conversations = yield* client.Conversations.list(auth("Alice"));
+
+        expect(conversations.map(({ id }) => id)).toEqual([root, created.conversationId]);
+
+        return created.conversationId;
+      }),
     );
-    socket.close(1000, "retry after eviction");
-    await closed;
+
     await evictDurableObject(env.SESSIONS.getByName(sessionId));
 
-    const reopened = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "create-retry-client-2"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const reopenedSocket = reopened.webSocket!;
-    const reopenedMessages = jsonMessages(reopenedSocket);
-    reopenedSocket.accept();
-    const snapshot = await reopenedMessages.next<{
-      type: string;
-      session: { conversations: Array<{ id: number }> };
-    }>();
-    expect(snapshot.session.conversations).toHaveLength(2);
-    for (let index = 0; index < 2; index++) await reopenedMessages.next();
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const retried = yield* client.CreateConversation(
+          { commandId: "stable-create-request" },
+          auth("Alice"),
+        );
 
-    reopenedSocket.send(command);
-    const retried = await reopenedMessages.nextMatching<CreateEvent>(
-      ({ type, requestId }) => type === "command.result" && requestId === "stable-create-request",
+        expect(retried.conversationId).toBe(createdId);
+
+        const conversations = yield* client.Conversations.list(auth("Alice"));
+
+        expect(conversations.map(({ id }) => id)).toEqual([root, createdId]);
+      }),
     );
-    expect(retried).toMatchObject({
-      type: "command.result",
-      requestId: "stable-create-request",
-      conversationId: first.conversationId,
-    });
-    reopenedSocket.close(1000, "test complete");
+  });
+
+  it("streams the conversation list and a conversation created after its snapshot", async () => {
+    const sessionId = "conversation-watch";
+
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const snapshotSeen = yield* Deferred.make<void>();
+        const watching = yield* Effect.forkChild(
+          client.Conversations.watch(auth("Alice")).pipe(
+            Stream.tap((frame) =>
+              frame.kind === "snapshot" ? Deferred.succeed(snapshotSeen, void 0) : Effect.void,
+            ),
+            Stream.take(2),
+            Stream.runCollect,
+          ),
+        );
+
+        yield* Deferred.await(snapshotSeen);
+
+        const created = yield* client.CreateConversation(
+          { commandId: "watched-create" },
+          auth("Alice"),
+        );
+
+        const frames = Array.from(yield* Fiber.join(watching));
+
+        expect(frames).toHaveLength(2);
+        expect(frames[0]).toMatchObject({ kind: "snapshot", conversations: [{ id: root }] });
+        expect(frames[1]).toMatchObject({
+          kind: "changed",
+          conversation: { id: created.conversationId },
+        });
+      }),
+    );
   });
 
   it("creates an opaque session URL", async () => {
@@ -414,375 +465,147 @@ describe("chat application", () => {
     expect(result.url).toBe(`/sessions/${result.sessionId}`);
   });
 
-  it("opens a session WebSocket with the root conversation", async () => {
-    const response = await exports.default.fetch(
-      "https://example.com/api/sessions/00000000-0000-4000-8000-000000000001",
-      { headers: { Upgrade: "websocket" } },
-    );
+  it("serves the root conversation, its list, and its activity through AgentApi", async () => {
+    const sessionId = "root-conversation";
 
-    expect(response.status).toBe(101);
-    const socket = response.webSocket;
-    expect(socket).toBeDefined();
-    const messages = jsonMessages(socket!);
-    socket!.accept();
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const head = yield* client.Conversation.watch({ conversationId: root }, auth("Alice")).pipe(
+          Stream.take(1),
+          Stream.runHead,
+        );
 
-    const session = await messages.next<{
-      type: string;
-      session: {
-        conversations: Array<{ id: number }>;
-        activity: { tasks: Record<string, unknown> };
-      };
-    }>();
-    expect(session).toEqual({
-      type: "session.snapshot",
-      session: { conversations: [{ id: 1 }], activity: { tasks: {} } },
-    });
-
-    await expect(messages.next()).resolves.toMatchObject({
-      type: "conversation.view",
-      conversationId: 1,
-      view: {
-        conversation: { id: 1 },
-        entries: [],
-        docs: {
-          "pi.agent": {
-            model: { provider: "openai", modelId: "gpt-6-luna" },
-            thinkingLevel: "off",
-            tools: ["get_weather", "schedule", "search_history"],
+        expect(Option.isSome(head) ? head.value : undefined).toMatchObject({
+          kind: "snapshot",
+          view: {
+            conversation: { id: root },
+            entries: [],
+            docs: {
+              "pi.agent": {
+                model: { provider: "openai", modelId: "gpt-6-luna" },
+                thinkingLevel: "off",
+                tools: ["get_weather", "schedule", "search_history"],
+              },
+            },
           },
-        },
-      },
-    });
-    await expect(messages.next()).resolves.toEqual({
-      type: "presence.typing",
-      conversationId: 1,
-      usernames: [],
-    });
+        });
 
-    socket!.close(1000, "test complete");
-  });
+        const conversations = yield* client.Conversations.list(auth("Alice"));
+        expect(conversations).toEqual([{ id: root }]);
 
-  it("restores participant and conversation state after Durable Object eviction", async () => {
-    const sessionId = "websocket-eviction";
-    const response = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "eviction-client"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
-
-    socket.send(
-      JSON.stringify({ type: "conversation.create", requestId: "create-before-eviction" }),
-    );
-    const created = await messages.nextMatching<{
-      type: string;
-      requestId?: string;
-      conversationId?: number;
-    }>(
-      (message) =>
-        message.type === "command.result" && message.requestId === "create-before-eviction",
-    );
-    expect(created.conversationId).toEqual(expect.any(Number));
-
-    await evictDurableObject(env.SESSIONS.getByName(sessionId));
-    await configureOfflineModel(sessionId, created.conversationId);
-    socket.send(
-      JSON.stringify({
-        type: "prompt.submit",
-        requestId: "prompt-after-eviction",
-        conversationId: created.conversationId,
-        content: "Continue here",
+        const activity = yield* client.Activity.watch(auth("Alice")).pipe(
+          Stream.take(1),
+          Stream.runHead,
+        );
+        expect(Option.isSome(activity) ? activity.value : undefined).toEqual({ tasks: {} });
       }),
     );
-
-    // The restarted object watches the conversation again for the hibernated socket: a fresh first value.
-    const restored = await messages.nextMatching<ProtocolMessage>(
-      (message) =>
-        message.type === "conversation.view" && message.conversationId === created.conversationId,
-    );
-    expect(restored.conversationId).toBe(created.conversationId);
-    await messages.untilView(created.conversationId!, (view) =>
-      submittedTexts(view).includes("[Alice]\nContinue here"),
-    );
-    socket.close(1000, "test complete");
   });
 
-  it("restores typing presence after Durable Object eviction", async () => {
-    const sessionId = "typing-presence-eviction";
-    const aliceResponse = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Alice", "typing-alice"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const bobResponse = await exports.default.fetch(
-      sessionSocketUrl(sessionId, "Bob", "typing-bob"),
-      { headers: { Upgrade: "websocket" } },
-    );
-    const aliceSocket = aliceResponse.webSocket!;
-    const bobSocket = bobResponse.webSocket!;
-    const aliceMessages = jsonMessages(aliceSocket);
-    const bobMessages = jsonMessages(bobSocket);
-    aliceSocket.accept();
-    bobSocket.accept();
-    await Promise.all([aliceMessages.skipConnectFrames(), bobMessages.skipConnectFrames()]);
+  it("rejects a call without the demo's caller identity", async () => {
+    const sessionId = "authorized-calls";
 
-    aliceSocket.send(JSON.stringify({ type: "presence.typing", conversationId: 1, typing: true }));
-    await expect(
-      bobMessages.nextMatching<ProtocolMessage>(
-        (message) =>
-          message.type === "presence.typing" &&
-          message.conversationId === 1 &&
-          message.usernames?.includes("Alice") === true,
-      ),
-    ).resolves.toMatchObject({ usernames: ["Alice"] });
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const refused = yield* client.Conversations.list().pipe(Effect.flip);
 
-    await evictDurableObject(env.SESSIONS.getByName(sessionId));
-    bobSocket.send(
-      JSON.stringify({
-        type: "conversation.open",
-        requestId: "wake-after-eviction",
-        conversationId: 1,
+        expect(refused._tag).toBe("AgentApiError");
+        expect("message" in refused ? refused.message : "").toContain("x-chat-user");
+        expect("message" in refused ? refused.message : "").toContain("Fix:");
+
+        yield* client.Conversations.list(auth("Alice"));
+
+        const refusedWatch = yield* client.Conversation.watch({ conversationId: root }).pipe(
+          Stream.runDrain,
+          Effect.flip,
+        );
+
+        expect(refusedWatch._tag).toBe("AgentApiError");
       }),
     );
-
-    await expect(
-      bobMessages.nextMatching<ProtocolMessage>(
-        (message) =>
-          message.type === "presence.typing" &&
-          message.conversationId === 1 &&
-          message.usernames?.includes("Alice") === true,
-      ),
-    ).resolves.toMatchObject({ usernames: ["Alice"] });
-
-    aliceSocket.close(1000, "test complete");
-    bobSocket.close(1000, "test complete");
   });
 
-  it("closes the WebSocket after a malformed command frame", async () => {
-    const response = await exports.default.fetch(
-      "https://example.com/api/sessions/malformed-frame",
-      { headers: { Upgrade: "websocket" } },
-    );
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
-    const closed = new Promise<CloseEvent>((resolve) =>
-      socket.addEventListener("close", resolve, { once: true }),
-    );
-
-    socket.send("{");
-
-    await expect(messages.next()).resolves.toEqual({
-      type: "error",
-      error: { code: "invalid_command", message: "Message must contain valid JSON" },
-    });
-    await expect(closed).resolves.toMatchObject({ code: 1002 });
-  });
-
-  it("rejects oversized command frames before parsing", async () => {
-    const response = await exports.default.fetch(
-      "https://example.com/api/sessions/oversized-frame",
-      { headers: { Upgrade: "websocket" } },
-    );
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
-    const closed = new Promise<CloseEvent>((resolve) =>
-      socket.addEventListener("close", resolve, { once: true }),
-    );
-
-    socket.send("x".repeat(MAX_CLIENT_FRAME_CHARACTERS + 1));
-
-    await expect(messages.next()).resolves.toEqual({
-      type: "error",
-      error: { code: "frame_too_large", message: "Command frame exceeds the size limit" },
-    });
-    await expect(closed).resolves.toMatchObject({ code: 1009 });
-  });
-
-  it("requires a GET WebSocket upgrade on session socket routes", async () => {
-    const nonGetResponse = await worker.fetch(
-      new Request("https://example.com/api/sessions/non-get-upgrade", {
-        method: "POST",
-        headers: { Upgrade: "websocket" },
-      }),
-      env,
-    );
-
-    expect(nonGetResponse.status).toBe(405);
-    expect(nonGetResponse.headers.get("Allow")).toBe("GET");
-    await nonGetResponse.body?.cancel();
-
-    const nonUpgradeResponse = await worker.fetch(
-      new Request("https://example.com/api/sessions/non-upgrade"),
-      env,
-    );
-    expect(nonUpgradeResponse.status).toBe(426);
-    expect(nonUpgradeResponse.headers.get("Upgrade")).toBe("websocket");
-    await nonUpgradeResponse.body?.cancel();
-
-    const extraSegmentResponse = await worker.fetch(
-      new Request("https://example.com/api/sessions/opaque/extra", {
-        headers: { Upgrade: "websocket" },
-      }),
-      env,
-    );
-    expect(extraSegmentResponse.status).toBe(404);
-    await extraSegmentResponse.body?.cancel();
-  });
-
-  it("creates a durable fork at a committed transcript entry", async () => {
-    const sessionId = "fork-over-websocket";
+  it("creates a durable fork at a committed transcript entry and retries it once", async () => {
+    const sessionId = "fork-over-agent-api";
     const entryId = await seedUserEntry(sessionId, "Fork this");
 
-    const response = await exports.default.fetch(`https://example.com/api/sessions/${sessionId}`, {
-      headers: { Upgrade: "websocket" },
-    });
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const forked = yield* client.ForkConversation(
+          { conversationId: root, entryId, commandId: "fork-1" },
+          auth("Alice"),
+        );
 
-    socket.send(
-      JSON.stringify({
-        type: "conversation.fork",
-        requestId: "fork-1",
-        conversationId: 1,
-        entryId,
+        const retried = yield* client.ForkConversation(
+          { conversationId: root, entryId, commandId: "fork-1" },
+          auth("Alice"),
+        );
+
+        expect(retried.conversationId).toBe(forked.conversationId);
+
+        const conversations = yield* client.Conversations.list(auth("Alice"));
+        const record = conversations.find(({ id }) => id === forked.conversationId) as
+          | ConversationRecord
+          | undefined;
+
+        expect(record?.parent).toEqual({ conversationId: root, at: entryId });
+        expect(conversations.filter(({ parent }) => parent !== undefined)).toHaveLength(1);
+
+        const view = yield* nextViewWhere(
+          client,
+          forked.conversationId,
+          "Alice",
+          (each) => each.conversation.id === forked.conversationId,
+        );
+
+        expect(view.conversation.parent).toEqual({ conversationId: root, at: entryId });
       }),
     );
-
-    type Event = {
-      type: string;
-      requestId?: string;
-      ok?: boolean;
-      conversationId?: number;
-      session?: {
-        conversations: Array<{
-          id: number;
-          parent?: { conversationId: number; at: number };
-        }>;
-      };
-    };
-    let forkId: number | undefined;
-    let forkSummary: { id: number; parent?: { conversationId: number; at: number } } | undefined;
-    let receivedForkSnapshot = false;
-    for (
-      let index = 0;
-      index < 10 && (forkId === undefined || forkSummary === undefined || !receivedForkSnapshot);
-      index++
-    ) {
-      const event = await messages.next<Event>();
-      if (event.type === "command.result" && event.requestId === "fork-1" && event.ok) {
-        forkId = event.conversationId;
-      }
-      if (event.type === "session.snapshot") {
-        forkSummary = event.session?.conversations.find(({ parent }) => parent !== undefined);
-      }
-      if (event.type === "conversation.view" && event.conversationId !== 1) {
-        receivedForkSnapshot = true;
-      }
-    }
-
-    expect(forkId).toEqual(expect.any(Number));
-    expect(forkSummary).toEqual({
-      id: forkId,
-      parent: { conversationId: 1, at: entryId },
-    });
-    expect(receivedForkSnapshot).toBe(true);
-    socket.send(
-      JSON.stringify({
-        type: "conversation.fork",
-        requestId: "fork-1",
-        conversationId: 1,
-        entryId,
-      }),
-    );
-    const retryFrames: Event[] = [];
-    while (
-      !retryFrames.some(
-        (event) => event.type === "command.result" && event.requestId === "fork-1",
-      ) ||
-      !retryFrames.some((event) => event.type === "session.snapshot")
-    ) {
-      retryFrames.push(await messages.next<Event>());
-    }
-    const retried = retryFrames.find(
-      (event) => event.type === "command.result" && event.requestId === "fork-1",
-    );
-    expect(retried).toMatchObject({ ok: true, conversationId: forkId });
-    const afterRetry = retryFrames.find((event) => event.type === "session.snapshot");
-    expect(
-      afterRetry?.session?.conversations.filter(({ parent }) => parent !== undefined),
-    ).toHaveLength(1);
-    socket.close(1000, "test complete");
   });
 
   it("pages transcript entries outside the view's window", async () => {
     const sessionId = "entries-paging";
     const input = await seedUserEntry(sessionId, "Page me");
-    const response = await exports.default.fetch(`https://example.com/api/sessions/${sessionId}`, {
-      headers: { Upgrade: "websocket" },
-    });
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    await messages.skipConnectFrames();
-    const closed = new Promise<CloseEvent>((resolve) =>
-      socket.addEventListener("close", resolve, { once: true }),
-    );
-    type PageResult = {
-      type: string;
-      requestId?: string;
-      ok?: boolean;
-      page?: { items: EntryRecord[]; next?: unknown };
-    };
-    const requestPage = async (requestId: string, query: object): Promise<PageResult> => {
-      socket.send(
-        JSON.stringify({ type: "conversation.entries", requestId, conversationId: 1, ...query }),
-      );
-      return messages.nextMatching<PageResult>(
-        (message) => message.type === "command.result" && message.requestId === requestId,
-      );
-    };
 
-    // Newest first: the answer, with more before it.
-    const newest = await requestPage("page-1", { order: "descending", limit: 1 });
-    expect(newest.ok).toBe(true);
-    expect(newest.page?.items).toHaveLength(1);
-    expect(newest.page?.next).toBeDefined();
-    // Up to the input, the first entry: nothing before it.
-    const first = await requestPage("page-2", { maxEntryId: input, order: "descending", limit: 1 });
-    expect(first.page?.items.map(({ id }) => id)).toEqual([input]);
-    expect(first.page?.next).toBeUndefined();
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        // Newest first: the answer, with more before it.
+        const newest = yield* client.Entries.list(
+          { conversationId: root, order: "descending", take: 1 },
+          auth("Alice"),
+        );
+        expect(newest.items).toHaveLength(1);
+        expect(newest.next).toBeDefined();
 
-    // Out-of-range limits are protocol errors.
-    socket.send(
-      JSON.stringify({
-        type: "conversation.entries",
-        requestId: "page-3",
-        conversationId: 1,
-        order: "ascending",
-        limit: 1_000,
+        // Up to the input, the first entry: nothing before it.
+        const first = yield* client.Entries.list(
+          { conversationId: root, maxEntryId: input, order: "descending", take: 1 },
+          auth("Alice"),
+        );
+        expect(first.items.map(({ id }) => id)).toEqual([input]);
+        expect(first.next).toBeUndefined();
+
+        // From the input forward: the input, then the answer.
+        const forward = yield* client.Entries.list(
+          { conversationId: root, minEntryId: input, order: "ascending", take: 1 },
+          auth("Alice"),
+        );
+        expect(forward.items.map(({ id }) => id)).toEqual([input]);
       }),
     );
-    await expect(closed).resolves.toMatchObject({ code: 1002 });
   });
 
-  it("lists subagent conversations with their owner", async () => {
+  it("lists subagent conversations with their owner and activity", async () => {
     const sessionId = "owned-conversations-listed";
     // A task-owned conversation, as history search creates for its subagent.
     const childId = await seedSession(sessionId, createChatHarnessOptions(), async (harness) => {
-      const root = await harness.root(BACKGROUND_CONTEXT);
-      return root.commit(async (tx) => {
+      const conversation = await harness.root(BACKGROUND_CONTEXT);
+      return conversation.commit(async (tx) => {
         const task = await tx.createTask(
           DeliverScheduledInstruction,
           {
             id: "schedule:owner",
-            conversationId: root.id,
+            conversationId: conversation.id,
             instruction: "Owner only",
             runAt: Date.now() + 3_600_000,
           },
@@ -795,34 +618,88 @@ describe("chat application", () => {
       }, BACKGROUND_CONTEXT);
     });
 
-    const response = await exports.default.fetch(`https://example.com/api/sessions/${sessionId}`, {
-      headers: { Upgrade: "websocket" },
-    });
-    const socket = response.webSocket!;
-    const messages = jsonMessages(socket);
-    socket.accept();
-    // The reopened Session resumes the delivery, which goes to sleep: its activity update may precede the snapshot.
-    const snapshot = await messages.nextMatching<{
-      type: string;
-      session: {
-        conversations: unknown[];
-        activity: { tasks: Record<string, unknown> };
-      };
-    }>(({ type }) => type === "session.snapshot");
-    expect(snapshot).toMatchObject({
-      type: "session.snapshot",
-      session: {
-        conversations: [{ id: 1 }, { id: childId, owner: { conversationId: 1 } }],
-      },
-    });
-    expect(Object.values(snapshot.session.activity.tasks)).toEqual([
-      expect.objectContaining({
-        kind: "app.deliver-scheduled-instruction",
-        conversationId: 1,
-        background: true,
-        conversations: [childId],
+    await withAgent(sessionId, "Alice", (client) =>
+      Effect.gen(function* () {
+        const conversations = yield* client.Conversations.list(auth("Alice"));
+
+        expect(conversations).toMatchObject([
+          { id: root },
+          { id: childId, owner: { conversationId: root } },
+        ]);
+
+        const head = yield* client.Activity.watch(auth("Alice")).pipe(
+          Stream.take(1),
+          Stream.runHead,
+        );
+
+        const activity = Option.isSome(head) ? head.value : undefined;
+        const tasks = Object.values((activity as TaskGraph | undefined)?.tasks ?? {});
+
+        expect(tasks).toEqual([
+          expect.objectContaining({
+            kind: "app.deliver-scheduled-instruction",
+            conversationId: root,
+            background: true,
+            conversations: [childId],
+          }),
+        ]);
       }),
-    ]);
-    socket.close(1000, "test complete");
+    );
+  });
+
+  it("resumes a dropped conversation watch with the last seen cursor", async () => {
+    const sessionId = "watch-resume";
+    const text = attributedPrompt("Bob", "After the drop");
+    await configureOfflineModel(sessionId);
+
+    await withAgent(sessionId, "Alice", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const watcher = yield* agentClient(
+            `https://example.com/api/sessions/${sessionId}/api/agent`,
+            { httpClient: flakyWorkerHttpClient() },
+          );
+          const attached = yield* Deferred.make<void>();
+          const frames = resumableConversation(
+            watcher,
+            { conversationId: root },
+            { call: auth("Alice"), retry: Schedule.spaced("50 millis") },
+          ).pipe(
+            Stream.tap((frame) =>
+              frame.kind === "snapshot" ? Deferred.succeed(attached, void 0) : Effect.void,
+            ),
+          );
+          const resumed = yield* Effect.forkChild(
+            views(frames).pipe(
+              Stream.filter(
+                (view): view is ConversationView =>
+                  view !== undefined && submittedTexts(view).includes(text),
+              ),
+              Stream.take(1),
+              Stream.runHead,
+            ),
+          );
+
+          // The first stream delivered its snapshot, then the transport failed.
+          yield* Deferred.await(attached);
+
+          yield* Effect.promise(() =>
+            withAgent(sessionId, "Bob", (writer) =>
+              writer.Submit(
+                {
+                  conversationId: root,
+                  commandId: "after-drop",
+                  draft: { type: "input", content: text, whenBusy: "followUp" },
+                },
+                auth("Bob"),
+              ),
+            ),
+          );
+
+          const head = yield* Fiber.join(resumed);
+          expect(Option.isSome(head)).toBe(true);
+        }),
+      ),
+    );
   });
 });

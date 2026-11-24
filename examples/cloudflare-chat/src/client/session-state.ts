@@ -3,6 +3,7 @@ import type { AssistantMessage, Message, NestedToolCalls } from "@earendil-works
 import type {
   AgentState,
   CompactionReason,
+  ConversationRecord,
   EntryRecord,
   InboxState,
   LiveState,
@@ -13,16 +14,16 @@ import type {
   TranscriptView,
   UsageState,
 } from "@earendil-works/pi-durable";
-import { CompactionEntry, ResetEntry, ToolResultEntry } from "@earendil-works/pi-durable";
 import {
+  CompactionEntry,
+  ResetEntry,
   ROOT_CONVERSATION_ID,
-  parseScheduledInstruction,
-  queuedInputs,
-  type ConnectionStatus,
-  type ConversationSummary,
-  type QueuedInput,
-  type ServerEvent,
-} from "../protocol.ts";
+  ToolResultEntry,
+} from "@earendil-works/pi-durable";
+import { parseScheduledInstruction } from "../scheduled-instruction.ts";
+import { queuedInputs, type QueuedInput } from "./inbox.ts";
+
+export type ConnectionStatus = "connecting" | "connected" | "failed";
 
 export interface TranscriptToolCall {
   readonly callId: string;
@@ -113,7 +114,7 @@ export interface ConversationSnapshot {
 
 export interface SessionState {
   readonly status: ConnectionStatus;
-  readonly conversations: readonly ConversationSummary[];
+  readonly conversations: readonly ConversationRecord[];
   readonly activeConversationId?: number;
   readonly snapshots: Readonly<Record<number, ConversationSnapshot>>;
   readonly activity?: TaskGraph;
@@ -122,10 +123,18 @@ export interface SessionState {
 
 export type SessionAction =
   | { readonly type: "connection"; readonly status: ConnectionStatus }
+  | { readonly type: "conversations"; readonly conversations: readonly ConversationRecord[] }
+  /** One committed conversation record, upserted by id: a create, a fork, or a tool-created subagent. */
+  | { readonly type: "conversation"; readonly conversation: ConversationRecord }
   | { readonly type: "select"; readonly conversationId: number }
-  | { readonly type: "event"; readonly event: ServerEvent }
   /** A conversation's view with the client's whole transcript (`ConversationTranscript.merge()`). */
   | { readonly type: "view"; readonly conversationId: number; readonly view: TranscriptView }
+  | { readonly type: "activity"; readonly activity: TaskGraph }
+  | {
+      readonly type: "presence";
+      readonly conversationId: number;
+      readonly usernames: readonly string[];
+    }
   | { readonly type: "error"; readonly message: string }
   | { readonly type: "clear-error" };
 
@@ -135,18 +144,52 @@ export const initialSessionState: SessionState = {
   snapshots: {},
 };
 
+/** Keep a caller's desired conversation when it exists, otherwise fall back to the root, then the first. */
+export const chooseConversation = (
+  conversations: readonly ConversationRecord[],
+  desired: number | undefined,
+): number | undefined =>
+  conversations.some(({ id }) => id === desired)
+    ? desired
+    : (conversations.find(({ id }) => id === ROOT_CONVERSATION_ID)?.id ?? conversations[0]?.id);
+
 export function sessionReducer(state: SessionState, action: SessionAction): SessionState {
   switch (action.type) {
     case "connection":
       return { ...state, status: action.status };
+    case "conversations":
+      return {
+        ...state,
+        conversations: action.conversations,
+        activeConversationId: chooseConversation(action.conversations, state.activeConversationId),
+      };
+    case "conversation":
+      return {
+        ...state,
+        conversations: [
+          ...state.conversations.filter(({ id }) => id !== action.conversation.id),
+          action.conversation,
+        ].sort((left, right) => left.id - right.id),
+      };
     case "select":
       return { ...state, activeConversationId: action.conversationId, error: undefined };
+    case "activity":
+      return { ...state, activity: action.activity };
+    case "presence": {
+      const before =
+        state.snapshots[action.conversationId] ?? emptyConversation(action.conversationId);
+      return {
+        ...state,
+        snapshots: {
+          ...state.snapshots,
+          [action.conversationId]: { ...before, typing: action.usernames },
+        },
+      };
+    }
     case "error":
       return { ...state, error: action.message };
     case "clear-error":
       return { ...state, error: undefined };
-    case "event":
-      return reduceServerEvent(state, action.event);
     case "view": {
       const typing = state.snapshots[action.conversationId]?.typing ?? [];
       return {
@@ -157,56 +200,6 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
         },
       };
     }
-  }
-}
-
-function reduceServerEvent(state: SessionState, event: ServerEvent): SessionState {
-  switch (event.type) {
-    case "session.snapshot": {
-      const conversations = event.session.conversations;
-      const selectedStillExists = conversations.some(({ id }) => id === state.activeConversationId);
-      const activeConversationId = selectedStillExists
-        ? state.activeConversationId
-        : (conversations.find(({ id }) => id === ROOT_CONVERSATION_ID)?.id ?? conversations[0]?.id);
-      return {
-        ...state,
-        conversations,
-        activeConversationId,
-        ...(event.session.activity === undefined ? {} : { activity: event.session.activity }),
-      };
-    }
-    case "conversation.created": {
-      const conversations = [
-        ...state.conversations.filter(({ id }) => id !== event.conversation.id),
-        event.conversation,
-      ].sort((left, right) => left.id - right.id);
-      return { ...state, conversations };
-    }
-    case "session.activity":
-      return { ...state, activity: event.activity };
-    // Views and their operations are merged into the conversation's transcript first; see `view` actions.
-    case "conversation.view":
-    case "conversation.ops":
-      return state;
-    case "presence.typing": {
-      const before =
-        state.snapshots[event.conversationId] ?? emptyConversation(event.conversationId);
-      return {
-        ...state,
-        snapshots: {
-          ...state.snapshots,
-          [event.conversationId]: { ...before, typing: event.usernames },
-        },
-      };
-    }
-    case "command.result":
-      if (!event.ok) return { ...state, error: event.error.message };
-      return event.conversationId === undefined ||
-        (event.command !== "conversation.create" && event.command !== "conversation.fork")
-        ? state
-        : { ...state, activeConversationId: event.conversationId, error: undefined };
-    case "error":
-      return { ...state, error: event.error.message };
   }
 }
 

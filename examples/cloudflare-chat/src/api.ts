@@ -8,9 +8,9 @@ export const CreatedSession = Schema.Struct({
 });
 
 /**
- * The app's HTTP surface, shared by the Worker that implements it and the
- * React client that calls it. Only the JSON endpoints live here; the session
- * socket is a WebSocket upgrade, outside `HttpApi`.
+ * The app's JSON surface, shared by the Worker that implements it and the
+ * React client that calls it. `AgentApi` is served by `effect/rpc` and the
+ * presence channel is a WebSocket upgrade, so neither belongs in `HttpApi`.
  */
 export const SessionApi = HttpApi.make("session-api").add(
   HttpApiGroup.make("sessions").add(

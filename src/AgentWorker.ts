@@ -36,12 +36,19 @@ export const AGENT_WORKER_MODEL_LOCK_BINDING = "AGENT_MODEL_LOCK";
  * Worker's `env` (see `packages/cloudflare/src/Workers/DurableObject.ts`).
  * Typed and built structurally so this module imports no Cloudflare provider.
  */
-export interface AgentDurableObjectBinding {
+export interface AgentDurableObjectBinding<DurableObject = unknown> {
   readonly kind: "Cloudflare.DurableObject";
   readonly name: string;
   readonly className: string;
   /** SQLite is what `CloudflareHost`'s `openDurableObjectSqliteStorage` needs. */
   readonly storage: "sqlite";
+  /**
+   * @internal phantom: the Durable Object class the namespace is typed with.
+   * Never written at runtime; `Cloudflare.InferEnv` reads this key to type the
+   * binding.
+   */
+  // oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- alchemy's `DurableObjectLike` reads `T["Shape"]`; renaming the key would erase the namespace type from `Cloudflare.InferEnv`.
+  readonly Shape?: DurableObject;
 }
 
 /** What the model lock's Action returns; it rides the Worker's `env` as the dependency edge. */
@@ -55,8 +62,8 @@ const modelLockResult: AgentModelLockResult = { locked: true };
 export type AgentSecret = ModelSecret | Config.Config<ModelSecret>;
 
 /** One value the preset writes into a Worker's `env`. */
-export type AgentWorkerEnvValue =
-  | AgentDurableObjectBinding
+export type AgentWorkerEnvValue<DurableObject = unknown> =
+  | AgentDurableObjectBinding<DurableObject>
   | Redacted.Redacted<string>
   | Config.Config<Redacted.Redacted<string>>
   | Output.Output<AgentModelLockResult, never>;
@@ -68,7 +75,15 @@ export interface AgentWorkerCompatibility {
 }
 
 /** What `agentWorkerProps` accepts: platform wiring, with no deploy and no Effect. */
-export interface AgentWorkerPropsOptions {
+export interface AgentWorkerPropsOptions<DurableObject = unknown> {
+  /**
+   * @internal phantom: the Durable Object class the binding's namespace is
+   * typed with. Never written at runtime; `CloudflareAgentWorker` threads it
+   * through the generic so `Cloudflare.InferEnv` yields
+   * `DurableObjectNamespace<DurableObject>`.
+   */
+  // oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- the phantom key is alchemy's `DurableObjectLike` contract; renaming it would drop the namespace type from `Cloudflare.InferEnv`.
+  readonly Shape?: DurableObject;
   /**
    * The Worker's entry module (usually `import.meta.url`). It exports the
    * Durable Object class the app owns and, if the Worker answers requests, its
@@ -92,7 +107,8 @@ export interface AgentWorkerOptions<
   A = void,
   E = never,
   R = never,
-> extends AgentWorkerPropsOptions {
+  DurableObject = unknown,
+> extends AgentWorkerPropsOptions<DurableObject> {
   /**
    * The model access the deployed agent will use, validated at deploy time by
    * `Models.validate` unless `validateModels: false`.
@@ -108,18 +124,18 @@ export interface AgentWorkerOptions<
    * so the one provider-specific call stays with the app that installed the
    * provider.
    */
-  readonly declare: (props: AgentWorkerDeployProps) => Effect.Effect<A, E, R>;
+  readonly declare: (props: AgentWorkerDeployProps<DurableObject>) => Effect.Effect<A, E, R>;
 }
 
 /** The alchemy `Worker` props the preset builds and hands to the app's `declare` call. */
-export interface AgentWorkerProps {
+export interface AgentWorkerProps<DurableObject = unknown> {
   readonly main: string;
-  readonly env: Readonly<Record<string, AgentWorkerEnvValue>>;
+  readonly env: Readonly<Record<string, AgentWorkerEnvValue<DurableObject>>>;
   readonly compatibility: AgentWorkerCompatibility;
 }
 
 /** The `Worker` props `AgentWorker` hands to the app's `declare` call. */
-export type AgentWorkerDeployProps = AgentWorkerProps;
+export type AgentWorkerDeployProps<DurableObject = unknown> = AgentWorkerProps<DurableObject>;
 
 interface AgentModelLockInput {
   readonly fingerprint: string;
@@ -156,12 +172,12 @@ const assemblyError = (message: string): AgentWorkerError => AgentWorkerError.ma
 const toSecret = (secret: ModelSecret): Redacted.Redacted<string> =>
   Redacted.isRedacted(secret) ? secret : Redacted.make(secret.value);
 
-const toEnvSecret = (secret: AgentSecret): AgentWorkerEnvValue =>
+const toEnvSecret = (secret: AgentSecret): AgentWorkerEnvValue<never> =>
   Config.isConfig(secret) ? Config.map(secret, toSecret) : toSecret(secret);
 
-const secretBindings = (
+const secretBindings = <DurableObject = unknown>(
   secrets: Readonly<Record<string, AgentSecret>> = {},
-): Record<string, AgentWorkerEnvValue> => Records.map(secrets, toEnvSecret);
+): Record<string, AgentWorkerEnvValue<DurableObject>> => Records.map(secrets, toEnvSecret);
 
 const compatibilityOf = (options: AgentWorkerPropsOptions): AgentWorkerCompatibility => {
   const date = options.compatibilityDate ?? AGENT_WORKER_COMPATIBILITY_DATE;
@@ -260,7 +276,9 @@ const missingModels = (): AgentWorkerError =>
  * `AGENT_WORKER_MODEL_LOCK_BINDING`, the name the deploy reserves for the
  * model lock's result.
  */
-export const agentWorkerProps = (options: AgentWorkerPropsOptions): AgentWorkerProps => {
+export const agentWorkerProps = <DurableObject = unknown>(
+  options: AgentWorkerPropsOptions<DurableObject>,
+): AgentWorkerProps<DurableObject> => {
   const binding = options.binding ?? AGENT_WORKER_BINDING;
 
   return {
@@ -272,7 +290,7 @@ export const agentWorkerProps = (options: AgentWorkerPropsOptions): AgentWorkerP
         className: options.className,
         storage: "sqlite",
       },
-      ...secretBindings(options.secrets),
+      ...secretBindings<DurableObject>(options.secrets),
     },
     compatibility: compatibilityOf(options),
   };
@@ -329,9 +347,9 @@ const lockModels = (
  * @requires alchemy/Stack
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- `AgentWorker` takes the resource's logical id and options together from a stack's `Effect.gen`; a curried or pipeable form would invent a calling convention alchemy's resources do not use.
-export const AgentWorker = <A, E = never, R = never>(
+export const AgentWorker = <A, E = never, R = never, DurableObject = unknown>(
   name: string,
-  options: AgentWorkerOptions<A, E, R>,
+  options: AgentWorkerOptions<A, E, R, DurableObject>,
 ): Effect.Effect<A, AgentWorkerError | E, R | Stack> =>
   Effect.gen(function* () {
     yield* validateNames(options);

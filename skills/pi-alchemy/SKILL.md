@@ -1,0 +1,171 @@
+---
+name: pi-alchemy
+description: Host a pi-durable agent behind alchemy-shaped Effect layers, publish it as a typed Api, and drive it from an alchemy frontend. Use when wiring PiDurable, AgentHost, CloudflareHost/CloudflareAlarm, CloudflareAgentWorker, AgentApi, AgentClient, or Registry.fromToolkit/fromRpcGroup, or when a browser, MCP server, CLI, or another Worker needs to reach an agent.
+---
+
+# Building an agent with pi-alchemy
+
+`@potion.run/pi-alchemy` is pi-durable's Harness behind alchemy's layer seam. There are two halves, and every change lands in one of them:
+
+- **The seam**: `PiDurable(options)` reads the ambient `AgentHost`, acquires the conversation's Harness, and returns an `AgentHandle`. It owns no process, storage, or transport.
+- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, config)` for a Durable Object, and a Rivet actor when it lands. A host opens storage, wires `onWake`, and closes the Harness when its scope closes.
+
+Do not open a second `Harness` beside the host's. One host, one conversation, one alarm owner.
+
+## Choose the host
+
+| Where the agent runs        | Host                                                                                                        |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| A test or local script      | `MemoryHost()`                                                                                              |
+| A Cloudflare Durable Object | `CloudflareAgentSession(ctx, config)` (preferred) or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, config)` |
+| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                           |
+
+`CloudflareAgentSession` opens the host, acquires the agent, and arms the object's alarm once. Keep its scope for the object's lifetime.
+
+```ts
+export class Session extends DurableObject<Env> {
+  readonly #session = this.ctx.blockConcurrencyWhile(() =>
+    Effect.runPromise(
+      CloudflareAgentSession(this.ctx, config).pipe(Scope.provide(Scope.makeUnsafe())),
+    ),
+  );
+  readonly #api = this.#session.then((session) =>
+    agentApiHandler(session.agent, {
+      path: "/api/agent",
+      // Every call and stream is refused before its handler runs.
+      authorize: ({ headers }) => verifyCaller(headers),
+    }),
+  );
+
+  async fetch(request: Request) {
+    // Presence (typing, cursors) is the app's own ephemeral WebSocket; every
+    // agent read and write is HTTP on this handler.
+    return (await this.#api).handler(request);
+  }
+
+  async alarm() {
+    await Effect.runPromise((await this.#session).alarm);
+  }
+}
+```
+
+## Publish the conversation
+
+`AgentApi` is the agent's published language, the same shape as `@alchemy.run/domain`'s `Api`: commands with `commandId` for idempotent retries, live reads as streams, entries as a paged read, and one typed `AgentApiError` — a defect in a handler or in `authorize` included.
+
+```ts
+const { handler } = agentApiHandler(agent, {
+  path: "/api/agent",
+  authorize: ({ tag, headers }) => verifyCaller(tag, headers), // Effect<void, AgentApiError>
+});
+return { fetch: handler };
+```
+
+Rules:
+
+- The browser, MCP, CLI, and in-process tools share `AgentApi`. Do not hand-write a second agent WebSocket protocol; a presence or cursor socket is the app's own ephemeral channel.
+- Send the caller's identity in per-call headers and verify it in `authorize`. It validates only; it cannot rewrite the payload. AgentApi does not persist an actor into conversation config (pi-durable's `SubmissionDraft` has no actor field), so durable attribution is your own entry or document keyed by the `commandId`.
+- A write carries a client-allocated `commandId`; it becomes the submission's `requestId`, so a retry is safe. `CreateConversation` and `ForkConversation` take one too, so a retry returns the first conversation instead of creating a second.
+- `Submission.status` reads a submission's durable record; `Submission.wait` resolves on `done`/`unanswered` and still resolves after a reopen.
+- `Agent.get` reads the conversation's model, thinking level, and tools; `Conversation.configure` changes the stored model or thinking level (`null` clears a field, an absent field leaves it).
+- `Conversations.watch` emits the list as its first `{ kind: "snapshot" }` frame, then one `{ kind: "changed", conversation }` per commit.
+- A live conversation read sends a snapshot first, then Chord operations. Keep `applyImmutable` on the client instead of sending the whole view again.
+- Never expose `AgentHandle.harness` over the wire. It is the in-process escape hatch.
+
+## Connect the frontend
+
+Vanilla Effect:
+
+```ts
+const client = yield * agentClient("https://app.example/api/agent");
+const call = { headers: { authorization: `Bearer ${token}` } };
+const accepted = yield * client.Submit({ conversationId, commandId, draft }, call);
+
+// The first frame is the whole view (`{ kind: "snapshot", view }`); later frames are ops.
+const watch = client.Conversation.watch({ conversationId }, call);
+const frame = yield * watch.pipe(Stream.take(1), Stream.runHead);
+
+// A dropped watch resumes from the newest entry the last snapshot contained.
+const frames = resumableConversation(client, { conversationId }, { call });
+
+// Admission is the acknowledgement; `wait` reads the durable record.
+const submission = { conversationId, submissionId: accepted.submissionId };
+const settled = yield * client.Submission.wait(submission, call);
+```
+
+Every call takes the same `{ headers }` second argument, streams included, and `agentClient` needs a `Scope` (`Effect.scoped`).
+
+React with `effect/reactivity` atoms (use `@effect/atom-react` in the component):
+
+```tsx
+const Agent = makeAgentAtoms("/api/agent");
+const submit = Agent.mutation("Submit");
+
+// A stream query is a *pull* atom: AsyncResult<{ done, items: ConversationFrame[] }>.
+const [chunk, pull] = useAtom(Agent.query("Conversation.watch", { conversationId }));
+
+// A mutation is written with its `{ payload }` envelope (and optional headers).
+submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft }, headers });
+```
+
+- `items` accumulates: `items[0]` is the snapshot and later frames are ops. Fold them; there is no `view` in a later item.
+- Nothing arrives until you `pull()`, and `waiting` means a pull is in flight. Pull once per settled chunk.
+- `Submit` does not invalidate the watch. Pull after a submit, or use the client stream.
+
+For a view that is always live, prefer `agentClient` + `resumableConversation` in an Effect fiber (`Stream.mapAccum` the frames) over a pull atom. Provide the client or atoms once, at module scope or in the app's root layer. Do not create one per render.
+
+## Give the agent tools
+
+Pick the bridge that matches where the domain lives:
+
+| Domain location                  | Bridge                                                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Same process (tests, one Worker) | `DomainAi.toToolkit(api, { expose })` → `Registry.fromToolkit({ toolkit, layer })`                                                   |
+| Another Worker or a remote Api   | `RpcClient.make(api.group, { flatten: true })` → `Registry.fromRpcGroup({ apiName: api.apiName, group: api.group, client, expose })` |
+
+Expose only the calls the agent needs; nothing is exposed by default. The agent is another client of the domain's published language: middleware, `decide`, and `validate` still run, and a rejection comes back as the tool's typed failure.
+
+Pass the caller's authorization context with the submission, not from the process:
+
+```ts
+const { toolkit, layer } = DomainAi.toToolkit(CustomerApi, {
+  expose: ["TransferMoney", "AccountSummary.get"],
+  headers: Effect.map(CurrentSession, (session) => ({ authorization: `Bearer ${session.token}` })),
+});
+```
+
+An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so pass the caller's headers to the toolkit explicitly and record attribution in your own commit, keyed by the `commandId`.
+
+## Conventions
+
+- `Agent.model.ts` is platform-free: models, registry, extensions, prompt sections. It imports pi-durable and effect, not Cloudflare.
+- `AgentApi.api.ts` publishes the surface. The web imports this, never the Harness.
+- `Session.ts` owns the process: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm.
+- `web/Agent.ts` owns the client: `makeAgentAtoms`/`agentClient`, optimistic rows by `commandId`, and the transcript reducer.
+- One alarm owner. A Durable Object that hosts a domain model (`makeCallback`) must not also host the agent's `CloudflareHost`.
+- Tests drive a real Harness with `MemoryHost()`; do not mock pi-durable.
+
+## Deploy
+
+```ts
+// alchemy.run.ts
+export const Chat = CloudflareAgentWorker<Session>()("Chat", {
+  main: "./src/worker.ts",
+  className: "Session",
+  binding: "SESSIONS",
+  secrets: { OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY") },
+});
+
+// env.ts
+export type AgentEnv = CloudflareAgentEnv<typeof Chat>;
+```
+
+`CloudflareAgentWorker` is curried so the class and the `binding`/`secrets` keys are both inferred. It imports `@alchemy.run/cloudflare` at runtime, so it ships from `/CloudflareAgentWorker`, outside the barrel, and that peer is optional for everyone else. `env` is alchemy's `Cloudflare.InferEnv` (`CloudflareAgentEnv<typeof Chat>`): `env.SESSIONS` is a `DurableObjectNamespace<Session>`, and the app writes no `env as never`.
+
+## Verify
+
+```sh
+pnpm check     # lint, format, typecheck, typed diagnostics
+pnpm test      # a real Harness through MemoryHost
+pnpm build
+```

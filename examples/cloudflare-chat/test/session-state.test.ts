@@ -1,12 +1,17 @@
 import { applyImmutable } from "@earendil-works/chord/delta";
-import { ConversationTranscript, type ConversationView } from "@earendil-works/pi-durable";
+import {
+  ConversationTranscript,
+  type ConversationRecord,
+  type ConversationView,
+  type TaskGraph,
+} from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
 import {
   initialSessionState,
   sessionReducer,
   type SessionState,
 } from "../src/client/session-state.ts";
-import { parseServerEventEnvelope, formatScheduledInstruction } from "../src/protocol.ts";
+import { formatScheduledInstruction } from "../src/scheduled-instruction.ts";
 
 const usage = {
   input: 0,
@@ -28,14 +33,15 @@ const assistant = (text: string) => ({
   timestamp: 2,
 });
 
-const event = (value: unknown) => parseServerEventEnvelope(JSON.stringify(value));
-
 const user = (id: number, content: string) => ({
   id,
   conversationId: 1,
   kind: "pi.user",
   model: [{ role: "user", content, timestamp: 1 }],
 });
+
+const conversation = (id: number, extra: Record<string, unknown> = {}): ConversationRecord =>
+  ({ id, ...extra }) as unknown as ConversationRecord;
 
 const viewOf = (
   entries: readonly object[],
@@ -62,21 +68,15 @@ const show = (
 
 describe("session state", () => {
   it("renders a late join and the streamed answer from view operations", () => {
-    const frame = event({
-      type: "conversation.view",
-      conversationId: 1,
-      view: viewOf([user(2, "Hello")], {
-        "pi.live": {
-          run: { taskId: 5, inputs: [3], turns: 0 },
-          generation: { attempt: 1, message: assistant("Hel") },
-        },
-        "pi.agent": { thinkingLevel: "off", tools: [] },
-        "pi.usage": { models: {}, tools: {} },
-      }),
+    let view = viewOf([user(2, "Hello")], {
+      "pi.live": {
+        run: { taskId: 5, inputs: [3], turns: 0 },
+        generation: { attempt: 1, message: assistant("Hel") },
+      },
+      "pi.agent": { thinkingLevel: "off", tools: [] },
+      "pi.usage": { models: {}, tools: {} },
     });
-    if (frame.type !== "conversation.view") throw new Error("Expected a view frame");
     const client = transcript();
-    let view = frame.view;
     let state = show(initialSessionState, view, client);
     expect(state.snapshots[1]).toMatchObject({
       entries: [{ role: "user", text: "Hello" }],
@@ -85,10 +85,8 @@ describe("session state", () => {
       usage: { models: {}, tools: {} },
     });
 
-    const apply = (ops: unknown[]) => {
-      const update = event({ type: "conversation.ops", conversationId: 1, ops });
-      if (update.type !== "conversation.ops") throw new Error("Expected an operations frame");
-      view = applyImmutable(view, update.ops);
+    const apply = (ops: Parameters<typeof applyImmutable>[1]) => {
+      view = applyImmutable(view, ops);
       state = show(state, view, client);
     };
 
@@ -115,13 +113,57 @@ describe("session state", () => {
     });
   });
 
-  it("rejects malformed view operations", () => {
-    expect(() =>
-      event({ type: "conversation.ops", conversationId: 1, ops: [["s", [], 1]] }),
-    ).toThrow();
-    expect(() => event({ type: "conversation.view", conversationId: 1, view: {} })).toThrow(
-      "Conversation view payload is invalid",
-    );
+  it("selects from the conversation snapshot and upserts committed records", () => {
+    let state = sessionReducer(initialSessionState, {
+      type: "conversations",
+      conversations: [
+        conversation(1),
+        conversation(7, { owner: { conversationId: 1, taskId: 2 } }),
+      ],
+    });
+    expect(state.conversations.map(({ id }) => id)).toEqual([1, 7]);
+    expect(state.activeConversationId).toBe(1);
+
+    state = sessionReducer(state, { type: "select", conversationId: 7 });
+    expect(state.activeConversationId).toBe(7);
+
+    state = sessionReducer(state, {
+      type: "conversations",
+      conversations: [conversation(1), conversation(7), conversation(9)],
+    });
+    expect(state.activeConversationId).toBe(7);
+
+    state = sessionReducer(state, {
+      type: "conversation",
+      conversation: conversation(7, { owner: { conversationId: 1, taskId: 3 } }),
+    });
+    expect(state.conversations).toEqual([
+      { id: 1 },
+      { id: 7, owner: { conversationId: 1, taskId: 3 } },
+      { id: 9 },
+    ]);
+    expect(state.activeConversationId).toBe(7);
+  });
+
+  it("keeps a URL conversation from the first snapshot and falls back to the root", () => {
+    let state = sessionReducer(initialSessionState, { type: "select", conversationId: 7 });
+    state = sessionReducer(state, {
+      type: "conversations",
+      conversations: [conversation(1), conversation(7)],
+    });
+    expect(state.activeConversationId).toBe(7);
+
+    state = sessionReducer(state, {
+      type: "conversations",
+      conversations: [conversation(1), conversation(2)],
+    });
+    expect(state.activeConversationId).toBe(1);
+
+    state = sessionReducer(state, {
+      type: "conversations",
+      conversations: [conversation(3), conversation(4)],
+    });
+    expect(state.activeConversationId).toBe(3);
   });
 
   it("labels scheduled deliveries rather than user messages", () => {
@@ -407,216 +449,93 @@ describe("session state", () => {
 
   it("keeps typing presence when the view changes", () => {
     let state = sessionReducer(initialSessionState, {
-      type: "event",
-      event: event({ type: "presence.typing", conversationId: 1, usernames: ["Bob"] }),
+      type: "presence",
+      conversationId: 1,
+      usernames: ["Bob"],
     });
     state = show(state, viewOf([user(2, "Hi")]));
     expect(state.snapshots[1]?.typing).toEqual(["Bob"]);
   });
 
-  it("does not change the selected conversation for prompt acknowledgements", () => {
-    let state = sessionReducer(initialSessionState, { type: "select", conversationId: 2 });
-    state = sessionReducer(state, {
-      type: "event",
-      event: event({
-        type: "command.result",
-        command: "prompt.submit",
-        requestId: "prompt-1",
-        ok: true,
-        conversationId: 1,
-        submissionId: 3,
-      }),
-    });
-    expect(state.activeConversationId).toBe(2);
-
-    state = sessionReducer(state, {
-      type: "event",
-      event: event({
-        type: "command.result",
-        command: "conversation.create",
-        requestId: "create-1",
-        ok: true,
-        conversationId: 4,
-      }),
-    });
-    expect(state.activeConversationId).toBe(4);
-  });
-
-  it("tracks the session activity graph from snapshots and updates", () => {
-    let state = sessionReducer(initialSessionState, {
-      type: "event",
-      event: event({
-        type: "session.snapshot",
-        session: {
-          conversations: [{ id: 1 }],
-          activity: {
-            tasks: {
-              "4": {
-                id: 4,
-                kind: "pi.generation",
-                conversationId: 1,
-                background: false,
-                abortRequested: false,
-                state: { status: "running", phase: "stream" },
-                conversations: [],
-              },
-            },
-          },
-        },
-      }),
-    });
-
-    expect(state.activity?.tasks["4"]).toMatchObject({
-      kind: "pi.generation",
-      state: { status: "running", phase: "stream" },
-    });
-
-    const sleeping = {
-      id: 6,
-      kind: "app.deliver-scheduled-instruction",
-      conversationId: 1,
-      background: true,
-      abortRequested: false,
-      state: { status: "sleeping", phase: "wait", until: 1_800_000_000_000 },
-      conversations: [],
-    };
-    state = sessionReducer(state, {
-      type: "event",
-      event: event({ type: "session.activity", activity: { tasks: { "6": sleeping } } }),
-    });
-    expect(state.activity).toEqual({ tasks: { "6": sleeping } });
-    expect(() =>
-      event({
-        type: "session.activity",
-        activity: {
-          tasks: { "6": { ...sleeping, state: { status: "sleeping", phase: "wait" } } },
-        },
-      }),
-    ).toThrow("Activity sleeping task state is invalid");
-    expect(
-      event({
-        type: "session.activity",
-        activity: { tasks: { "6": { ...sleeping, blocked: "missing_task" } } },
-      }),
-    ).toMatchObject({ activity: { tasks: { "6": { blocked: "missing_task" } } } });
-    // Pi Durable 1.5 ends tasks at the restart limit instead of parking them.
-    expect(() =>
-      event({
-        type: "session.activity",
-        activity: { tasks: { "6": { ...sleeping, blocked: "restart_limit" } } },
-      }),
-    ).toThrow("Activity task blocked reason is invalid");
-
-    state = sessionReducer(state, {
-      type: "event",
-      event: event({ type: "session.activity", activity: { tasks: {} } }),
-    });
-    expect(state.activity).toEqual({ tasks: {} });
-
-    expect(() =>
-      event({
-        type: "session.activity",
-        activity: {
-          tasks: {
-            "4": {
-              id: 5,
-              kind: "pi.generation",
-              conversationId: 1,
-              background: false,
-              abortRequested: false,
-              state: { status: "running", phase: "stream" },
-              conversations: [],
-            },
-          },
-        },
-      }),
-    ).toThrow("Activity task key does not match its id");
-  });
-
-  it("keeps conversation owners in the session snapshot", () => {
-    const state = sessionReducer(initialSessionState, {
-      type: "event",
-      event: event({
-        type: "session.snapshot",
-        session: { conversations: [{ id: 1 }, { id: 7, owner: { conversationId: 1 } }] },
-      }),
-    });
-    expect(state.conversations).toEqual([{ id: 1 }, { id: 7, owner: { conversationId: 1 } }]);
-    expect(() =>
-      event({
-        type: "session.snapshot",
-        session: { conversations: [{ id: 7, owner: { conversationId: "1" } }] },
-      }),
-    ).toThrow("conversation.owner.conversationId must be a positive integer");
-  });
-
-  it("adds a committed subagent conversation without replacing the session snapshot", () => {
-    const initial = sessionReducer(initialSessionState, {
-      type: "event",
-      event: event({
-        type: "session.snapshot",
-        session: { conversations: [{ id: 1 }] },
-      }),
-    });
-    const state = sessionReducer(initial, {
-      type: "event",
-      event: event({
-        type: "conversation.created",
-        conversation: { id: 7, owner: { conversationId: 1 } },
-      }),
-    });
-
-    expect(state.conversations).toEqual([{ id: 1 }, { id: 7, owner: { conversationId: 1 } }]);
-  });
-
-  it("rejects command results without a valid command discriminator", () => {
-    expect(() =>
-      event({
-        type: "command.result",
-        requestId: "prompt-1",
-        ok: true,
-        conversationId: 1,
-      }),
-    ).toThrow("Command result command is invalid");
-  });
-
   it("tracks typing presence per conversation", () => {
     let state = sessionReducer(initialSessionState, {
-      type: "event",
-      event: event({
-        type: "presence.typing",
-        conversationId: 2,
-        usernames: ["Anne", "John"],
-      }),
+      type: "presence",
+      conversationId: 2,
+      usernames: ["Anne", "John"],
     });
     expect(state.snapshots[2]?.typing).toEqual(["Anne", "John"]);
 
     state = sessionReducer(state, {
-      type: "event",
-      event: event({ type: "presence.typing", conversationId: 2, usernames: [] }),
+      type: "presence",
+      conversationId: 2,
+      usernames: [],
     });
     expect(state.snapshots[2]?.typing).toEqual([]);
   });
 
-  it("validates entry pages in command results", () => {
-    expect(
-      event({
-        type: "command.result",
-        command: "conversation.entries",
-        requestId: "page-1",
-        ok: true,
-        conversationId: 1,
-        page: { items: [user(2, "Hi")], next: { id: 1 } },
-      }),
-    ).toMatchObject({ page: { items: [{ id: 2 }], next: { id: 1 } } });
-    expect(() =>
-      event({
-        type: "command.result",
-        command: "conversation.entries",
-        requestId: "page-1",
-        ok: true,
-        page: { items: "nope" },
-      }),
-    ).toThrow("Entries page is invalid");
+  it("tracks the session activity graph from Activity.watch", () => {
+    const activity = {
+      tasks: {
+        "4": {
+          id: 4,
+          kind: "pi.generation",
+          conversationId: 1,
+          background: false,
+          abortRequested: false,
+          state: { status: "running", phase: "stream" },
+          conversations: [],
+        },
+      },
+    } as unknown as TaskGraph;
+
+    const state = sessionReducer(initialSessionState, { type: "activity", activity });
+    expect(state.activity?.tasks["4"]).toMatchObject({
+      kind: "pi.generation",
+      state: { status: "running", phase: "stream" },
+    });
+  });
+
+  it("keeps conversation owners in the conversation list", () => {
+    const state = sessionReducer(initialSessionState, {
+      type: "conversations",
+      conversations: [
+        conversation(1),
+        conversation(7, { owner: { conversationId: 1, taskId: 2 } }),
+      ],
+    });
+    expect(state.conversations).toEqual([
+      { id: 1 },
+      { id: 7, owner: { conversationId: 1, taskId: 2 } },
+    ]);
+  });
+
+  it("adds a committed subagent conversation without replacing the conversation list", () => {
+    const initial = sessionReducer(initialSessionState, {
+      type: "conversations",
+      conversations: [conversation(1)],
+    });
+    const state = sessionReducer(initial, {
+      type: "conversation",
+      conversation: conversation(7, { owner: { conversationId: 1, taskId: 2 } }),
+    });
+
+    expect(state.conversations).toEqual([
+      { id: 1 },
+      { id: 7, owner: { conversationId: 1, taskId: 2 } },
+    ]);
+  });
+
+  it("turns connection changes and failures into renderable state", () => {
+    let state = sessionReducer(initialSessionState, { type: "connection", status: "connected" });
+    expect(state.status).toBe("connected");
+
+    state = sessionReducer(state, { type: "error", message: "The session is not connected" });
+    expect(state.error).toBe("The session is not connected");
+
+    state = sessionReducer(state, { type: "clear-error" });
+    expect(state.error).toBeUndefined();
+
+    state = sessionReducer(state, { type: "connection", status: "failed" });
+    expect(state.status).toBe("failed");
   });
 });

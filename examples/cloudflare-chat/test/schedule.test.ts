@@ -13,8 +13,8 @@ import {
   MemoryStorage,
 } from "@earendil-works/pi-durable";
 import { describe, expect, it, vi } from "vitest";
-import { formatScheduledInstruction } from "../src/protocol.ts";
 import { DeliverScheduledInstruction, ScheduleDeliveries } from "../src/schedule.ts";
+import { formatScheduledInstruction } from "../src/scheduled-instruction.ts";
 import { scheduleTool } from "../src/tools.ts";
 
 const context = BACKGROUND_CONTEXT;

@@ -57,7 +57,8 @@ has not run: `pnpm install`.
 ## Layout
 
 - `src/<PascalCase>.ts` — one concern per module, named for the thing it
-  exports (`PiDurable.ts`, `AgentHost.ts`).
+  exports (`PiDurable.ts`, `AgentHost.ts`, `AgentApi.ts`). `Protocol.ts` holds
+  the wire schemas `agentHttp` and `AgentApi` share.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
@@ -73,8 +74,11 @@ has not run: `pnpm install`.
   refreshes the source mirrors.
 - `scripts/release/` — the changelog generator copied from alchemy. Run it via
   `pnpm release:notes <tag>`; it owns no state and only edits `CHANGELOG.md`.
+- `skills/pi-alchemy/SKILL.md` — the agent-facing convention, shipped in the
+  tarball so a coding agent wires the seam, the host, the Api, and the tool
+  bridges the way this package intends.
 - `package.json` — conditional `exports`: `types`/`default` resolve to `lib/`,
-  `bun`/`worker` to `src/`.
+  `bun`/`worker` to `src`.
 
 ## API invariants
 
@@ -100,7 +104,22 @@ has not run: `pnpm install`.
   replacement in a code span>`. Add a tag rather than reusing a near-miss one.
 - **The harness is the escape hatch.** `AgentHandle.harness` exposes unwrapped
   calls (forks, tasks, signals); wrapping one earns its place only when the
-  wrapper adds a typed failure or a durable guarantee.
+  wrapper adds a typed failure or a durable guarantee. The live wrappers
+  (`watchConversation`, `watchActivity`, `entriesPage`) do: each maps a
+  Harness failure to `AgentRequestError`.
+- **One published language.** A browser, MCP server, CLI, or in-process tool
+  reaches a conversation through `AgentApi`, never through a hand-written wire
+  protocol and never through `harness`. A write carries a client-allocated
+  `commandId`, which becomes the submission's durable `requestId`.
+- **The agent is a domain client.** Its tools come from the domain's published
+  Api (`DomainAi.toToolkit` + `Registry.fromToolkit` in process, or
+  `Registry.fromRpcGroup` over a network client), expose only the calls the
+  caller listed, and carry the caller's authorization context with the
+  submission. The agent never writes a domain store directly.
+- **The host helper owns the ceremony.** `CloudflareAgentSession(state, config)`
+  builds `CloudflareHost`, acquires the agent, and arms the alarm in one scoped
+  effect. An app must not build the host once per request or arm a second
+  alarm.
 
 ## The lint fence
 

@@ -22,6 +22,7 @@
   },
   "files": [
     "lib",
+    "skills",
     "src",
     "NOTICE",
     "README.md"
@@ -62,7 +63,7 @@
     "typecheck": "tsrs -p tsconfig.json",
     "verify:seam": "quint typecheck quint/AgentHostSeam.qnt && quint typecheck quint/AgentHostSeamTest.qnt && quint run quint/AgentHostSeam.qnt --main=seam --max-steps 14 --max-samples 1000 --invariants memoizedHarness --invariants alarmTracksWake --invariants scopeOwnsHarness --witnesses twoCallersShareHarness --witnesses crashRecoveredByAlarm --witnesses scopeClosedReached --witnesses wakeRecommitted && quint test quint/AgentHostSeamTest.qnt",
     "vendor:agent-sources": "./scripts/vendor-agent-sources.sh",
-    "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing"
+    "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing && skills-npm"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.0",
@@ -70,6 +71,7 @@
     "@earendil-works/pi-durable": "1.6.0"
   },
   "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/daytona": "2.0.0-beta.87",
     "@alchemy.run/e2b": "2.0.0-beta.87",
     "@cloudflare/vitest-plugin": "1.6.1",
@@ -91,18 +93,23 @@
     "oxlint": "1.94.0",
     "oxlint-plugin-effect": "0.32.4",
     "oxlint-tsgolint": "7.0.2007",
+    "skills-npm": "4.1.0",
     "tsrs": "7.1.0-beta.tsrs3",
     "typescript": "7.0.2",
     "vitest": "5.1.1",
     "wrangler": "4.159.0"
   },
   "peerDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/daytona": "^2.0.0-beta.87",
     "@alchemy.run/e2b": "^2.0.0-beta.87",
     "alchemy": "^2.0.0-beta.87",
     "effect": "4.1.4"
   },
   "peerDependenciesMeta": {
+    "@alchemy.run/cloudflare": {
+      "optional": true
+    },
     "@alchemy.run/daytona": {
       "optional": true
     },

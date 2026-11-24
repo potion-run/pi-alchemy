@@ -1,19 +1,20 @@
 import { FileSystem, Path } from "effect";
 import * as Effect from "effect/Effect";
-import { Etag, HttpPlatform } from "effect/http";
+import { Etag, FetchHttpClient, HttpPlatform } from "effect/http";
 import { HttpApiBuilder } from "effect/http-api";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import { SessionApi } from "./api.ts";
 import type { AgentEnv } from "./env.ts";
 import { Session } from "./session.ts";
+import { chatTelemetryRelay, TELEMETRY_RELAY_PATH, telemetryRequestContext } from "./telemetry.ts";
 
 export { Session };
 
 const json = (body: unknown, status: number, headers?: HeadersInit): Response =>
   Response.json(body, { status, headers });
 
-const sessionSocketRoute = /^\/api\/sessions\/([^/]+)\/?$/;
+const sessionRoute = /^\/api\/sessions\/([^/]+)\/(presence|api\/agent)\/?$/;
 
 /**
  * The JSON API. `HttpApiBuilder` turns the shared `SessionApi` declaration into
@@ -46,9 +47,26 @@ const { handler: httpApi } = HttpRouter.toWebHandler(
   { disableLogger: true },
 );
 
+/**
+ * The browser posts OTLP/JSON to this origin; the relay forwards each batch to
+ * the deployment's own telemetry, so the client never holds an ingest token.
+ * The route answers 404/405/413 itself and accepts-and-drops without a
+ * configured destination.
+ */
+const { handler: telemetry } = HttpRouter.toWebHandler(
+  HttpRouter.add("*", `${TELEMETRY_RELAY_PATH}/*`, () => chatTelemetryRelay).pipe(
+    Layer.provide(FetchHttpClient.layer),
+  ),
+  { disableLogger: true },
+);
+
 export default {
   async fetch(request: Request, env: AgentEnv): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname.startsWith(`${TELEMETRY_RELAY_PATH}/`)) {
+      return telemetry(request, telemetryRequestContext(env));
+    }
 
     if (url.pathname === "/api/sessions" || url.pathname === "/api/sessions/") {
       if (request.method !== "POST") {
@@ -58,15 +76,23 @@ export default {
       return httpApi(request);
     }
 
-    const sessionMatch = sessionSocketRoute.exec(url.pathname);
+    const sessionMatch = sessionRoute.exec(url.pathname);
+
     if (sessionMatch !== null) {
-      if (request.method !== "GET") {
-        return json({ error: "Method not allowed" }, 405, { Allow: "GET" });
+      // Demo-only surface: authenticate, authorize, and rate limit before
+      // exposing model-backed sessions publicly. `Session.authorize` checks the
+      // display name, not a credential.
+      if (sessionMatch[2] === "presence") {
+        if (request.method !== "GET") {
+          return json({ error: "Method not allowed" }, 405, { Allow: "GET" });
+        }
+        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+          return json({ error: "WebSocket upgrade required" }, 426, { Upgrade: "websocket" });
+        }
       }
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return json({ error: "WebSocket upgrade required" }, 426, { Upgrade: "websocket" });
-      }
-      // Demo-only surface: authenticate and rate limit before exposing model-backed rooms publicly.
+
+      // Forward the request untouched: the agent API answers with NDJSON
+      // streams that must not be buffered on the way to the Durable Object.
       return env.SESSIONS.getByName(sessionMatch[1]).fetch(request);
     }
 

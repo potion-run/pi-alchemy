@@ -1,16 +1,26 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   createRegistry,
+  type Conversation,
   type ConversationId,
+  type ConversationRecord,
+  type ConversationWatch,
+  type ConversationWindow,
+  type Cursor,
+  type EntryId,
+  type EntryQuery,
   type EntryRecord,
   type Harness,
   type HarnessOptions,
+  type Page,
   type SettledSubmissionRecord,
   type Submission,
   type SubmissionDraft,
+  type TaskGraphWatch,
   type Wake,
 } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { AgentHost, type AgentConfig } from "./AgentHost.ts";
 import { type AgentStartError, AgentRequestError } from "./Errors.ts";
 
@@ -25,6 +35,12 @@ export interface PiDurableOptions {
   readonly conversationCreated?: HarnessOptions["conversationCreated"];
   /** Receives failures that do not fail the calling operation. */
   readonly onReport?: HarnessOptions["onReport"];
+  /**
+   * Host-owned admission and tool telemetry. Supply an adapter whose
+   * `propagation` reads the caller's span to join the agent's durable run to
+   * the request that submitted it.
+   */
+  readonly telemetry?: HarnessOptions["telemetry"];
 }
 
 /** A durable agent, wired to the conversation its host opened. */
@@ -47,6 +63,31 @@ export interface AgentHandle {
   wait(submission: Submission): Effect.Effect<SettledSubmissionRecord, AgentRequestError>;
   /** The newest committed entries of the active transcript, newest first. */
   entries(limit?: number): Effect.Effect<ReadonlyArray<EntryRecord>, AgentRequestError>;
+  /** One page of a conversation's fork-aware history, for transcript paging. */
+  entriesPage(
+    conversationId: ConversationId,
+    query: Omit<EntryQuery, "conversationId">,
+    limit: number,
+    cursor?: Cursor,
+  ): Effect.Effect<Page<EntryRecord, Cursor>, AgentRequestError>;
+  /** Every conversation in this host's Harness, oldest first. */
+  conversations: Effect.Effect<ReadonlyArray<ConversationRecord>, AgentRequestError>;
+  /** The conversation's handle, or a typed failure when the id is not in this Harness. */
+  conversation(conversationId: ConversationId): Effect.Effect<Conversation, AgentRequestError>;
+  /** Create an ownerless conversation and return its handle. */
+  createConversation: Effect.Effect<Conversation, AgentRequestError>;
+  /** Fork a conversation at one visible entry and return the new handle. */
+  forkConversation(
+    conversationId: ConversationId,
+    at: EntryId,
+  ): Effect.Effect<Conversation, AgentRequestError>;
+  /** The conversation's structural view: a snapshot, then each committed change. */
+  watchConversation(
+    conversationId: ConversationId,
+    window?: ConversationWindow,
+  ): Effect.Effect<ConversationWatch, AgentRequestError>;
+  /** The live task graph of this Harness. */
+  watchActivity: Effect.Effect<TaskGraphWatch, AgentRequestError>;
   /** Whether this agent needs a running process now, and the earliest sleep when it does not. */
   readonly wake: Effect.Effect<Wake, AgentRequestError>;
   /** Enable task scheduling: continue work a previous process left unfinished. */
@@ -88,9 +129,12 @@ const toAgentConfig = (options: PiDurableOptions): AgentConfig => {
       ? withEnv
       : { ...withEnv, conversationCreated: options.conversationCreated };
 
-  return options.onReport === undefined
-    ? withCreated
-    : { ...withCreated, onReport: options.onReport };
+  const withReport =
+    options.onReport === undefined ? withCreated : { ...withCreated, onReport: options.onReport };
+
+  return options.telemetry === undefined
+    ? withReport
+    : { ...withReport, telemetry: options.telemetry };
 };
 
 /**
@@ -118,6 +162,50 @@ export const PiDurable = (
   Effect.gen(function* () {
     const host = yield* AgentHost;
     const { harness, conversation } = yield* host.acquire(toAgentConfig(options));
+
+    const missingConversation = (conversationId: ConversationId) =>
+      AgentRequestError.make({
+        message: `The agent has no conversation ${conversationId}. The id belongs to another Harness, or the conversation was never created. Fix: create it with \`agent.createConversation\`, or use one of the ids from \`agent.conversations\`.`,
+        cause: new Error(`Conversation ${conversationId} does not exist`),
+      });
+
+    const requireConversation = (
+      conversationId: ConversationId,
+    ): Effect.Effect<Conversation, AgentRequestError> =>
+      Effect.gen(function* () {
+        const target = yield* Effect.map(
+          request(
+            "could not read the conversation",
+            "check that the id belongs to this Harness and that its host scope is still open",
+            () => harness.conversation(conversationId, BACKGROUND_CONTEXT),
+          ),
+          Option.fromNullishOr,
+        );
+
+        return Option.isNone(target) ? yield* missingConversation(conversationId) : target.value;
+      });
+
+    const scanConversations = (
+      cursor: Option.Option<Cursor>,
+      found: ReadonlyArray<ConversationRecord>,
+    ): Effect.Effect<ReadonlyArray<ConversationRecord>, AgentRequestError> =>
+      Effect.gen(function* () {
+        const page = yield* request(
+          "could not list its conversations",
+          "check that the Harness is still open; a Host whose scope closed rejects every read",
+          () =>
+            harness.commit(
+              (tx) => tx.scanConversations({}, 100, Option.getOrUndefined(cursor)),
+              BACKGROUND_CONTEXT,
+            ),
+        );
+
+        const all = [...found, ...page.items];
+
+        const next = Option.fromNullishOr(page.next);
+
+        return Option.isNone(next) ? all : yield* scanConversations(next, all);
+      });
 
     const submitTo = (
       conversationId: ConversationId,
@@ -160,6 +248,48 @@ export const PiDurable = (
               .entries({}, limit, undefined, BACKGROUND_CONTEXT)
               .then((page) => page.items),
         ),
+      entriesPage: (conversationId, query, limit, cursor) =>
+        Effect.gen(function* () {
+          const target = yield* requireConversation(conversationId);
+
+          return yield* request(
+            "could not read the conversation's entries",
+            "check that the conversation exists in this Harness and that the limit is at least 1",
+            () => target.entries(query, limit, cursor, BACKGROUND_CONTEXT),
+          );
+        }),
+      conversations: scanConversations(Option.none(), []),
+      conversation: requireConversation,
+      createConversation: request(
+        "could not create a conversation",
+        "check that the Harness is still open and writable; a read-only or closed Harness rejects new conversations",
+        () => harness.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT),
+      ),
+      forkConversation: (conversationId, at) =>
+        Effect.gen(function* () {
+          const target = yield* requireConversation(conversationId);
+
+          return yield* request(
+            "could not fork the conversation",
+            "fork at an entry id the conversation can see; `agent.entriesPage` lists them oldest first",
+            () => target.fork(at, { ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT),
+          );
+        }),
+      watchConversation: (conversationId, window) =>
+        Effect.gen(function* () {
+          const target = yield* requireConversation(conversationId);
+
+          return yield* request(
+            "could not watch the conversation",
+            "check that the Harness is still open; a Host whose scope closed cannot keep a watch alive",
+            () => target.watch(BACKGROUND_CONTEXT, window),
+          );
+        }),
+      watchActivity: request(
+        "could not watch the task graph",
+        "check that the Harness is still open; a Host whose scope closed cannot keep a watch alive",
+        () => harness.watchTaskGraph(BACKGROUND_CONTEXT),
+      ),
       wake: attempt(
         "could not read its wake state",
         "reopen the agent with a host whose scope is still open; `harness.wake()` throws after the Harness closes",

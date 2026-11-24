@@ -25,6 +25,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 import { AgentToolkitError, Registry } from "../src/Domain.ts";
 import { MemoryHost, PiDurable } from "../src/index.ts";
@@ -136,6 +138,77 @@ const explodeBridge = Registry.fromToolkit({
   layer: explodeToolkit.toLayer({
     Explode: () => Effect.fail("the domain refused the call"),
   }),
+});
+
+const LookupRpc = Rpc.make("Lookup", {
+  payload: { key: Schema.String },
+  success: Schema.Struct({ value: Schema.String }),
+});
+
+const LookupGroup = RpcGroup.make(LookupRpc);
+
+const LookupPayload = Schema.Struct({ key: Schema.String });
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- the flat RPC payload is untrusted; this parses it with the RPC's schema.
+const keyOf = (payload: unknown): string =>
+  Option.getOrElse(Schema.decodeUnknownOption(LookupPayload)(payload), () => ({ key: "" })).key;
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- the flat RPC client is the boundary; `keyOf` parses the payload with the RPC's schema.
+const rpcClient = Effect.succeed((tag: string, payload: unknown) =>
+  Effect.succeed({ value: `${tag}:${keyOf(payload)}` }),
+);
+
+const rpcBridge = Registry.fromRpcGroup({
+  apiName: "Test",
+  group: LookupGroup,
+  client: rpcClient,
+  expose: ["Lookup"],
+  describe: () => "Look up a key through the Api.",
+});
+
+describe("Registry.fromRpcGroup", () => {
+  it("installs one tool per exposed one-shot RPC", () => {
+    const tools = rpcBridge.registry.snapshot().tools();
+
+    expect(Array.map(tools, (entry) => entry.tool.name)).toStrictEqual(["Test_Lookup"]);
+    expect(tools[0]?.tool.description).toBe("Look up a key through the Api.");
+  });
+
+  it("rejects a tag the group does not hold", () => {
+    expect(() =>
+      Registry.fromRpcGroup({
+        apiName: "Test",
+        group: LookupGroup,
+        client: rpcClient,
+        expose: ["Missing"],
+      }),
+    ).toThrow(AgentToolkitError);
+  });
+
+  it.layer(MemoryHost(), { buildPerTest: true })((it) => {
+    it.effect("answers a model's tool call through the connected client", () =>
+      Effect.gen(function* () {
+        const faux = fauxProvider();
+        faux.setResponses([
+          fauxAssistantMessage([fauxToolCall("Test_Lookup", { key: "answer" }, { id: "call-1" })], {
+            stopReason: "toolUse",
+          }),
+          fauxAssistantMessage([fauxText("done")]),
+        ]);
+
+        const agent = yield* openFauxAgent(faux, rpcBridge.registry);
+
+        const submission = yield* agent.submit({ type: "input", content: "look it up" });
+        yield* agent.wait(submission);
+
+        const entries = yield* agent.entries(50);
+        const result = Option.getOrThrow(toolResultOf(entries));
+
+        expect(result.isError).toBe(false);
+        expect(Option.getOrThrow(textOf(result))).toBe('{"value":"Lookup:answer"}');
+      }).pipe(Effect.provide(rpcBridge.layer)),
+    );
+  });
 });
 
 describe("Registry.fromToolkit", () => {

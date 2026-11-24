@@ -1,6 +1,6 @@
 import { defineDoc, type ToolRegistration } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { MAX_PROMPT_CHARACTERS } from "./protocol.ts";
+import { MAX_PROMPT_CHARACTERS } from "./limits.ts";
 import {
   DeliverScheduledInstruction,
   nextRecurrenceRunAt,

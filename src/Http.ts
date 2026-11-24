@@ -1,9 +1,4 @@
-import type {
-  EntryRecord,
-  SettledSubmissionRecord,
-  SubmissionDraft,
-  Wake,
-} from "@earendil-works/pi-durable";
+import type { EntryRecord, SettledSubmissionRecord, Wake } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerError from "effect/http/HttpServerError";
@@ -13,52 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type { AgentRequestError, AgentStartError } from "./Errors.ts";
 import type { AgentHandle } from "./PiDurable.ts";
-
-const TextContent = Schema.Struct({
-  type: Schema.Literal("text"),
-  text: Schema.String,
-  textSignature: Schema.optionalKey(Schema.String),
-});
-
-const ImageContent = Schema.Struct({
-  type: Schema.Literal("image"),
-  data: Schema.String,
-  mimeType: Schema.String,
-});
-
-const UserInput = Schema.Union([
-  Schema.String,
-  Schema.Union([TextContent, ImageContent]).pipe(Schema.Array, Schema.mutable),
-]);
-
-const InputEntry = Schema.Struct({
-  kind: Schema.String,
-  data: Schema.optionalKey(Schema.MutableJson),
-});
-
-// The HTTP draft is the portable subset of `SubmissionDraft`: entry model
-// messages and context edits belong to the in-process Harness, and ids such as
-// `notify.taskId` are not meaningful to a caller that does not own the task.
-const SubmissionDraftBody = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal("input"),
-    content: UserInput,
-    whenBusy: Schema.optionalKey(Schema.Literals(["steer", "followUp", "reject"])),
-    whenIdle: Schema.optionalKey(Schema.Literal("reject")),
-    onAbort: Schema.optionalKey(Schema.Literals(["withdraw", "keep"])),
-    entry: Schema.optionalKey(InputEntry),
-  }),
-  Schema.Struct({
-    type: Schema.Literal("write"),
-    entry: Schema.Struct({
-      kind: Schema.String,
-      data: Schema.optionalKey(Schema.MutableJson),
-    }),
-  }),
-  Schema.Struct({
-    type: Schema.Literal("continue"),
-  }),
-]) satisfies Schema.Schema<SubmissionDraft>;
+import { SubmissionDraftBody } from "./Protocol.ts";
 
 const EntriesQuery = Schema.Struct({
   limit: Schema.optionalKey(

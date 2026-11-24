@@ -5,9 +5,11 @@ chat example, ported to this repository's seam:
 
 - **alchemy** declares and deploys the whole app in `alchemy.run.ts`. There is
   no `wrangler.jsonc` in the deploy path.
-- **pi-alchemy** hosts the agent: `CloudflareHost(ctx)` opens the Harness on the
-  conversation's Durable Object, `PiDurable(...)` returns the typed handle,
-  and `CloudflareAlarm(ctx, config)` owns the object's single alarm.
+- **pi-alchemy** hosts and deploys the agent: `CloudflareAgentWorker` declares
+  the SQLite-backed Durable Object and the Vite site, `CloudflareAgentEnv` types
+  the Worker's `env`, and `CloudflareAgentSession(ctx, config)` opens the host,
+  acquires the agent, and arms the conversation's single alarm in one scoped
+  effect.
 - **Effect** runs the HTTP surface (`effect/http-api`) and the client's async
   fetch (`effect/reactivity` + `@effect/atom-react`).
 
@@ -44,19 +46,26 @@ imports the workspace package through its published export map.
 
 ## Where to look
 
-- [`alchemy.run.ts`](./alchemy.run.ts) — the stack. `AgentWorker` owns the
-  SQLite-backed Durable Object namespace, the `SESSIONS` binding, the OpenAI
-  secret, and the deploy-time model lock; `Cloudflare.Website.Vite` builds and
-  serves the React client and the Worker entry together.
-- [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It builds
-  the pi-alchemy host layer once, acquires the agent through `PiDurable`, and
-  delegates `alarm()` to `CloudflareAlarm`. Everything else is the upstream
-  conversation protocol; the Harness escape hatch (`agent.harness`) carries
-  conversations, watches, forks, and scans.
+- [`alchemy.run.ts`](./alchemy.run.ts) — the stack.
+  `CloudflareAgentWorker<Session>()` owns the SQLite-backed Durable Object
+  namespace, the `SESSIONS` binding, the OpenAI secret, the deploy-time model
+  lock, and the one `Cloudflare.Website.Vite` call that builds and serves the
+  React client and the Worker entry together. [`src/env.ts`](./src/env.ts)
+  derives `AgentEnv` from it with `CloudflareAgentEnv<typeof Chat>`, so
+  `env.SESSIONS` is a `DurableObjectNamespace<Session>` and the app never casts.
+- [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It opens
+  `CloudflareAgentSession` once, then serves the published `AgentApi` at
+  `/api/sessions/:id/api/agent` through `agentApiHandler`; the `authorize` hook
+  checks the demo's `x-chat-user` header. Typing is the only other socket, an
+  ephemeral `/api/sessions/:id/presence` channel owned by
+  [`src/presence.ts`](./src/presence.ts); every other read and write, including
+  the conversation and activity streams, is `AgentApi` over NDJSON. No
+  hand-written command protocol sits between the browser and the agent.
 - [`src/api.ts`](./src/api.ts) — the `HttpApi` declaration shared by the Worker
-  and the React client.
+  and the React client for `POST /api/sessions`.
 - [`src/worker.ts`](./src/worker.ts) — the Worker entry: `HttpApiBuilder` for
-  `POST /api/sessions`, then the WebSocket route into the `Session` object.
+  `POST /api/sessions`, then the presence upgrade and the streaming `AgentApi`
+  route forwarded to the `Session` object without buffering.
 - [`src/chat.ts`](./src/chat.ts) — the app-owned agent composition: models,
   registry, tools, tasks, and the default conversation settings. The deployed
   Session builds its models from the secret alchemy provisioned.
@@ -64,9 +73,51 @@ imports the workspace package through its published export map.
   typed `AtomHttpApi` client. `createSession` is an atom mutation; the landing
   page renders its `AsyncResult` with `useAtom` instead of a hand-written
   loading flag.
-- [`src/client/`](./src/client/) — the upstream React client, unchanged in
-  behavior. It applies view operations with `ConversationTranscript` and renders
-  entries plus `pi.live`.
+- [`src/client/`](./src/client/) — the React client. `usePiSession` reads through
+  `agentClient` (`Conversations.watch`, `resumableConversation`,
+  `Activity.watch`, `Entries.list`), mutates through `makeAgentAtoms`
+  (`Submit`, `CreateConversation`, `ForkConversation`), and opens the small
+  presence `WebSocket` for typing. It applies view operations with
+  `ConversationTranscript` and renders entries plus `pi.live`.
+
+## Telemetry
+
+The browser runs one OTLP tracer (`src/client/telemetry.ts`): the `agentClient`
+streams, the one-shot reads, and every atom mutation share it, so a click and
+its `Submit` RPC carry one trace id. Spans export as OTLP/JSON to the app's own
+origin, `POST /api/telemetry/v1/traces`, and `src/worker.ts` relays each batch
+to the deployment's telemetry with the deployment's credentials — no ingest
+token ever reaches the browser.
+
+The trace continues on the server. `effect/rpc` sends the browser's trace id and
+span id with each request; the Session's RPC server makes its handler span a
+child of that span, and `src/session.ts` passes `agentTracing(this.env)` to
+`agentApiHandler`, so every server span is exported to the same destination. A
+click and the `Submit` (or read) it causes therefore meet in the collector as
+one trace.
+
+That is the RPC carriage, not the whole run. The agent's durable run, phase, and
+tool spans come from pi-durable's `HarnessOptions.telemetry` — a
+`TelemetryContext` adapter with `propagation.inject`/`extract`. `PiDurable`
+and `AgentConfig` expose that field as `telemetry`, but this example ships no
+adapter, so the Harness uses its no-op context: the durable work a `Submit`
+starts does not join the browser trace even though the admitting handler does.
+Supplying the adapter is the remaining step for a click → submission →
+tool-call trace.
+
+The demo ships no destination on purpose: with none configured the Session's
+server tracer is absent (a no-op) and the relay accepts each batch and drops
+it, so the app works without a collector. Turn both on by binding
+`ALCHEMY_OTEL_EXPORTERS` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or
+`OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_HEADERS` or
+`OTEL_EXPORTER_OTLP_HEADERS`) on the deployed Worker; a Durable Object sees the
+Worker's bindings, so the relay and the Session's tracer read the same
+destination. The preset does not expose an `env` or telemetry option yet, so
+that binding needs a change in `alchemy.run.ts` or the preset. The relay itself
+accepts only `POST /api/telemetry/v1/traces` (405 otherwise, 404 for another
+signal, 413 over 1 MiB) and is a public endpoint: this demo has no session
+cookie to gate it with, so add authentication and rate limiting before exposing
+a deployment.
 
 ## Commands
 
@@ -77,6 +128,10 @@ pnpm check      # format, types, and tests
 pnpm deploy     # deploy the stack with alchemy
 pnpm destroy    # tear the stack down
 ```
+
+The repository root ships the `pi-alchemy` agent skill under `skills/`. Its own
+`prepare` runs `skills-npm`, which links it at `.agents/skills/pi-alchemy`; a
+consumer that installs this package gets the skill linked the same way.
 
 ## Deploy
 
@@ -95,9 +150,11 @@ model credentials.
 ## Tests and the deploy path
 
 The tests drive the Worker through `@cloudflare/vitest-plugin` in real Workerd.
-[`wrangler.test.jsonc`](./wrangler.test.jsonc) exists only as that test harness;
-it mirrors the namespace, class, and SQLite migration that `AgentWorker`
-declares in `alchemy.run.ts`. It is not used to deploy.
+`vitest.config.ts` derives `wrangler.test.jsonc` from the same
+`CloudflareAgentWorker` options the stack deploys, through the preset's
+`cloudflareWorkerTestConfig`; the file is generated and gitignored, so the test
+namespace, class, and SQLite migration cannot drift from `alchemy.run.ts`. It
+is not used to deploy.
 
 Upstream pinned pi-durable 1.5.2. This port uses 1.6.0, where one open Harness
 drives a storage. The tests that used to seed a second Harness beside the live

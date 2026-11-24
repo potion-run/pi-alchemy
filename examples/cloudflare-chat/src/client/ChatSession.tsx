@@ -1,3 +1,4 @@
+import { ROOT_CONVERSATION_ID, type ConversationRecord } from "@earendil-works/pi-durable";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -8,11 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  MAX_PROMPT_CHARACTERS,
-  type ConversationSummary,
-  ROOT_CONVERSATION_ID,
-} from "../protocol.ts";
+import { MAX_PROMPT_CHARACTERS } from "../limits.ts";
 import { ActivityPanel } from "./ActivityPanel.tsx";
 import type { ConversationSnapshot } from "./session-state.ts";
 import { MessageText, TranscriptList } from "./Transcript.tsx";
@@ -23,7 +20,7 @@ interface ChatSessionProps {
   readonly username: string;
 }
 
-const conversationLabel = ({ id, parent, owner }: ConversationSummary): string => {
+const conversationLabel = ({ id, parent, owner }: ConversationRecord): string => {
   if (id === ROOT_CONVERSATION_ID) return `Main conversation (id: ${id})`;
   if (owner !== undefined) return `Subagent (id: ${id}, owner: ${owner.conversationId})`;
   if (parent !== undefined) return `Fork (id: ${id}, from: ${parent.at})`;

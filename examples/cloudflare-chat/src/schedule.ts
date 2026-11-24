@@ -1,5 +1,7 @@
 import { type ConversationId, defineDoc, defineTask } from "@earendil-works/pi-durable";
-import { formatScheduledInstruction } from "./protocol.ts";
+import { formatScheduledInstruction } from "./scheduled-instruction.ts";
+
+export { formatScheduledInstruction, parseScheduledInstruction } from "./scheduled-instruction.ts";
 
 export type ScheduleCadence = {
   readonly unit: "minute" | "hour" | "day" | "week" | "month";

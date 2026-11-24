@@ -1,3 +1,5 @@
+/// <reference types="@cloudflare/workers-types" />
+
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { describe, expect, it } from "@effect/vitest";
@@ -9,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Order from "effect/Order";
 import * as Records from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import { expectTypeOf } from "vitest";
 import {
   AGENT_WORKER_COMPATIBILITY_DATE,
   AGENT_WORKER_MODEL_LOCK_BINDING,
@@ -17,6 +20,11 @@ import {
   catalogFingerprint,
   type AgentWorkerDeployProps,
 } from "../src/AgentWorker.ts";
+import {
+  CloudflareAgentWorker,
+  cloudflareWorkerTestConfig,
+  type CloudflareAgentEnv,
+} from "../src/CloudflareAgentWorker.ts";
 import {
   AgentModelError,
   AgentRequestError,
@@ -297,6 +305,74 @@ describe("AgentWorker", () => {
       expect(failure.message).toContain("Fix:");
       expect(Records.keys(actions)).toStrictEqual([]);
     }).pipe(Effect.provideService(Stack, stack));
+  });
+});
+
+describe("CloudflareAgentWorker", () => {
+  it("derives the Workerd test config from the deployed declaration", () => {
+    const config = cloudflareWorkerTestConfig({
+      name: "pi-alchemy-cloudflare-chat-test",
+      main: "./src/worker.ts",
+      className: "Session",
+      binding: "SESSIONS",
+      compatibilityDate: "2026-09-23",
+      compatibilityFlags: ["nodejs_compat"],
+    });
+
+    expect(config).toStrictEqual({
+      name: "pi-alchemy-cloudflare-chat-test",
+      main: "./src/worker.ts",
+      compatibility_date: "2026-09-23",
+      compatibility_flags: ["nodejs_compat"],
+      migrations: [{ tag: "v1", new_sqlite_classes: ["Session"] }],
+      durable_objects: { bindings: [{ name: "SESSIONS", class_name: "Session" }] },
+    });
+  });
+
+  it("defaults the test config to the preset's binding and compatibility date", () => {
+    const config = cloudflareWorkerTestConfig({
+      name: "pi-alchemy-agent-worker-test",
+      main: "./src/worker.ts",
+      className: "AgentObject",
+    });
+
+    expect(config.compatibility_date).toBe(AGENT_WORKER_COMPATIBILITY_DATE);
+    expect(config.compatibility_flags).toStrictEqual([]);
+    expect(config.durable_objects.bindings[0]?.name).toBe("AGENT");
+  });
+
+  it("keeps the Durable Object class phantom off the runtime binding", () => {
+    const props = agentWorkerProps({
+      main: "./src/worker.ts",
+      className: "Session",
+      binding: "SESSIONS",
+    });
+
+    expect(props.env.SESSIONS).toStrictEqual({
+      kind: "Cloudflare.DurableObject",
+      name: "SESSIONS",
+      className: "Session",
+      storage: "sqlite",
+    });
+  });
+
+  it("types the namespace and the secret from the declared options", () => {
+    type Session = Rpc.DurableObjectBranded & {
+      ping(): string;
+    };
+
+    const Chat = CloudflareAgentWorker<Session>()("Chat", {
+      main: "./src/worker.ts",
+      className: "Session",
+      binding: "SESSIONS",
+      secrets: { OPENAI_API_KEY: { value: "sk-test" } },
+      validateModels: false,
+    });
+
+    type ChatEnv = CloudflareAgentEnv<typeof Chat>;
+
+    expectTypeOf<ChatEnv["SESSIONS"]>().toEqualTypeOf<DurableObjectNamespace<Session>>();
+    expectTypeOf<ChatEnv["OPENAI_API_KEY"]>().toEqualTypeOf<string>();
   });
 });
 

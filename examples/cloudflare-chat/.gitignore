@@ -3,3 +3,6 @@ node_modules/
 .env*
 !.env.example
 dist/
+
+# Derived from ../../src/CloudflareAgentWorker.ts by vitest.config.ts.
+wrangler.test.jsonc

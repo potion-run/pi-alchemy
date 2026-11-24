@@ -11,6 +11,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import { AgentHost, type AgentConfig, type RunningAgent } from "./AgentHost.ts";
 import { AgentRequestError, AgentStartError } from "./Errors.ts";
+import { PiDurable, type AgentHandle } from "./PiDurable.ts";
 
 // oxlint-disable-next-line effecttsgo/global-date -- a Durable Object's alarm is wall-clock epoch milliseconds, the clock the platform fires on; Effect's `Clock` can be test-controlled and would arm an alarm the object never reaches.
 const wallClock = () => Date.now();
@@ -197,9 +198,12 @@ const toHarnessOptions = (config: AgentConfig, wake: (value: Wake) => void): Har
       ? withEnv
       : { ...withEnv, conversationCreated: config.conversationCreated };
 
-  return config.onReport === undefined
-    ? withCreated
-    : { ...withCreated, onReport: config.onReport };
+  const withReport =
+    config.onReport === undefined ? withCreated : { ...withCreated, onReport: config.onReport };
+
+  return config.telemetry === undefined
+    ? withReport
+    : { ...withReport, telemetry: config.telemetry };
 };
 
 /**
@@ -340,6 +344,61 @@ export const CloudflareHost = (
 ): Layer.Layer<AgentHost, AgentStartError> =>
   // oxlint-disable-next-line anti-slop-effect/require-service-make-layer -- `AgentHost` is a platform seam: each host module provides it for one process kind, and this layer needs the Durable Object state it closes over, so there is no state-free `make` or static layer to give it.
   Layer.effect(AgentHost, make(state));
+
+/** One open agent on a Durable Object, and the object's alarm handler. */
+export interface CloudflareAgentSession {
+  /** The typed agent handle; one per host, shared by every call. */
+  readonly agent: AgentHandle;
+  /** Re-arm from the committed wake and resume work a lost instance left. */
+  readonly alarm: Effect.Effect<void, AgentStartError | AgentRequestError>;
+  /** Close the Harness; the layer's scope also closes it. */
+  readonly close: Effect.Effect<void, AgentRequestError>;
+}
+
+/**
+ * The whole Cloudflare host ceremony in one scoped effect: build
+ * `CloudflareHost(ctx)` once, acquire the agent, arm the object's alarm from
+ * the committed wake, and keep the scope that owns the Harness for the
+ * object's lifetime.
+ *
+ * A Durable Object opens it in `blockConcurrencyWhile`, with a scope it keeps:
+ *
+ * ```typescript
+ * export class Session extends DurableObject<Env> {
+ *   readonly #scope = Scope.makeUnsafe();
+ *   readonly #session = this.ctx.blockConcurrencyWhile(() =>
+ *     Effect.runPromise(
+ *       CloudflareAgentSession(this.ctx, config).pipe(Scope.provide(this.#scope)),
+ *     ),
+ *   );
+ *
+ *   async alarm(): Promise<void> {
+ *     await Effect.runPromise(Effect.flatMap(Effect.promise(() => this.#session), (s) => s.alarm));
+ *   }
+ * }
+ * ```
+ *
+ * The app still owns the Durable Object class, its `main` module, and any
+ * WebSocket or HTTP surface; this helper owns only the storage, the Harness,
+ * and the single alarm.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the state and config are the resource this helper opens, as `CloudflareHost(state)`; a pipeable form would have no self to pipe.
+export const CloudflareAgentSession = (
+  state: CloudflareObjectState,
+  config: AgentConfig,
+): Effect.Effect<CloudflareAgentSession, AgentStartError | AgentRequestError, Scope.Scope> =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.Scope;
+    const context = yield* Layer.buildWithScope(CloudflareHost(state), scope);
+    const agent = yield* PiDurable(config).pipe(Effect.provideContext(context));
+    const alarm = CloudflareAlarm(state, config);
+
+    // Arm before returning: a call can start work as soon as the agent is
+    // reachable, and the host's `onWake` runs after that commit.
+    yield* alarm;
+
+    return { agent, alarm, close: agent.close };
+  });
 
 /**
  * What a Durable Object's `alarm()` handler delegates to: re-arm from the

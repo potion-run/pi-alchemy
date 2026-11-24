@@ -15,7 +15,12 @@ import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import { AgentHost } from "../src/AgentHost.ts";
-import { CloudflareAlarm, CloudflareHost, type AgentObjectState } from "../src/Cloudflare.ts";
+import {
+  CloudflareAgentSession,
+  CloudflareAlarm,
+  CloudflareHost,
+  type AgentObjectState,
+} from "../src/Cloudflare.ts";
 import type { AgentStartError } from "../src/Errors.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
@@ -277,6 +282,30 @@ const makeRegistry = () => {
 
   return registry;
 };
+
+describe("CloudflareAgentSession", () => {
+  it.effect("opens the host, the agent, and the alarm in one scope", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const session = yield* CloudflareAgentSession(fake.state, {
+        models,
+        registry: createRegistry(),
+      });
+
+      yield* session.agent.submit({
+        type: "write",
+        entry: { kind: "app.note", data: { text: "session" } },
+      });
+
+      const entries = yield* session.agent.entries();
+      expect(entries[0]?.kind).toBe("app.note");
+
+      yield* session.alarm;
+      expect(fake.calls.length).toBeGreaterThan(0);
+    }),
+  );
+});
 
 describe("CloudflareHost", () => {
   it.effect("shares one conversation and one durable transcript across acquires", () => {

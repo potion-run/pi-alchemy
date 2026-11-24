@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import { MemoryHost, PiDurable } from "../src/index.ts";
 
@@ -61,6 +62,43 @@ describe("PiDurable", () => {
 
         expect(page.items[0]?.kind).toBe("app.note");
         expect(page.items[0]?.data).toStrictEqual({ text: "elsewhere" });
+      }),
+    );
+
+    it.effect("reads the live view, paged history, conversations, and forks", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+
+        yield* agent.submit({
+          type: "write",
+          entry: { kind: "app.note", data: { text: "fork me" } },
+        });
+
+        const page = yield* agent.entriesPage(agent.conversationId, {}, 10);
+        const entry = page.items[0];
+
+        if (entry === undefined) throw new Error("the submitted entry is missing");
+
+        const watch = yield* agent.watchConversation(agent.conversationId);
+        expect(watch.value.conversation.id).toBe(agent.conversationId);
+        expect(watch.value.entries[0]?.kind).toBe("app.note");
+
+        const activity = yield* agent.watchActivity;
+        expect(activity.value.tasks).toStrictEqual({});
+
+        const created = yield* agent.createConversation;
+        const forked = yield* agent.forkConversation(agent.conversationId, entry.id);
+
+        expect(created.id).not.toBe(agent.conversationId);
+        expect(forked.id).not.toBe(agent.conversationId);
+
+        const forkedPage = yield* agent.entriesPage(forked.id, {}, 10);
+        expect(forkedPage.items[0]?.id).toBe(entry.id);
+
+        const conversations = yield* agent.conversations;
+        expect(Arr.map(conversations, (conversation) => conversation.id)).toEqual(
+          expect.arrayContaining([agent.conversationId, created.id, forked.id]),
+        );
       }),
     );
 

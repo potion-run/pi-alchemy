@@ -1,4 +1,40 @@
 export {
+  AgentApi,
+  AgentApiError,
+  agentApiHandler,
+  agentApiLayer,
+  agentClient,
+  agentProtocol,
+  makeAgentAtoms,
+  resumableConversation,
+  type Accepted,
+  type AgentApiOptions,
+  type AgentApiRequest,
+  type AgentAtoms,
+  type AgentAtomsOptions,
+  type AgentCallOptions,
+  type AgentClient,
+  type AgentClientFailure,
+  type AgentClientOptions,
+  type ConfigureConversationPayload,
+  type ConversationWatchPayload,
+  type CreateConversationPayload,
+  type EntriesPayload,
+  type ForkConversationPayload,
+  type GetAgentPayload,
+  type ResumableConversationOptions,
+  type SubmissionPayload,
+  type SubmitPayload,
+} from "./AgentApi.ts";
+
+export type {
+  AgentInfo,
+  ConversationFrame,
+  ConversationListFrame,
+  SubmissionSnapshot,
+} from "./Protocol.ts";
+
+export {
   AgentHost,
   type AgentConfig,
   type AgentHostKind,
