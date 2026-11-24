@@ -5,6 +5,7 @@
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -151,6 +152,16 @@ describe("CloudflareAgentObject on workerd", () => {
       );
 
       expect(second.conversationId).toBe(first.conversationId);
+
+      // A wake rebuilds the host from durable storage, so the transcript before
+      // the eviction must still be there, in commit order.
+      const page = await Effect.runPromise(
+        client.conversation(first.conversationId).entries({ order: "ascending" }),
+      );
+
+      expect(Arr.map(page.items, (entry) => entry.kind)).toStrictEqual(["app.note", "app.note"]);
+      expect(page.items[0]?.data).toStrictEqual({ text: "before" });
+      expect(page.items[1]?.data).toStrictEqual({ text: "after" });
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
@@ -171,6 +182,43 @@ describe("CloudflareAgentObject on workerd", () => {
           (tx) => tx.createTask(FactoryWake, null, { ownership: { kind: "conversation" } }),
           BACKGROUND_CONTEXT,
         );
+
+        await instance.alarm();
+
+        const settled = await session.agent.harness.waitForTask(task, BACKGROUND_CONTEXT);
+
+        return settled.state.outcome;
+      },
+    );
+
+    expect(outcome).toStrictEqual({ status: "completed", result: "woken" });
+  });
+
+  // oxlint-disable-next-line effecttsgo/async-function -- the whole point is the platform boundary: commit, evict, then let a cold alarm handler run in a new instance.
+  it("wakes a committed task from a cold alarm after eviction", async () => {
+    const stub = stubOf("alarm-after-eviction");
+
+    const task = await runInDurableObject(
+      stub,
+      // oxlint-disable-next-line effecttsgo/async-function -- the callback runs inside the Durable Object to reach its live instance; the test only commits and returns the task id.
+      async (instance) => {
+        const session = await instance.session;
+        const conversation = await session.agent.harness.root(BACKGROUND_CONTEXT);
+
+        return conversation.commit(
+          (tx) => tx.createTask(FactoryWake, null, { ownership: { kind: "conversation" } }),
+          BACKGROUND_CONTEXT,
+        );
+      },
+    );
+
+    await evictDurableObject(stub);
+
+    const outcome = await runInDurableObject(
+      stub,
+      // oxlint-disable-next-line effecttsgo/async-function -- Workerd re-instantiates the object and runs this callback on the new activation; the alarm and wait are the platform bridge.
+      async (instance) => {
+        const session = await instance.session;
 
         await instance.alarm();
 

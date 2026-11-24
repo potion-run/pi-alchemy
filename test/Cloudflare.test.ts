@@ -576,6 +576,58 @@ describe("CloudflareHost", () => {
     }).pipe(Effect.provide(CloudflareHost(fake.state)));
   });
 
+  it.effect(
+    "reopens the conversation and re-arms committed work over the same object state",
+    () => {
+      const fake = makeState();
+      const config = { models, registry: makeRegistry() };
+      // oxlint-disable-next-line effecttsgo/global-date -- the sleep deadline is a platform wall-clock value; the test only needs a future wake in the reopened host.
+      const at = Date.now() + 3_600_000;
+
+      return Effect.gen(function* () {
+        const first = yield* Scope.make();
+        const firstContext = yield* Layer.buildWithScope(CloudflareHost(fake.state), first);
+        const agent = yield* PiDurable(config).pipe(Effect.provideContext(firstContext));
+
+        yield* agent.submit({
+          type: "write",
+          entry: { kind: "app.note", data: { text: "survives" } },
+        });
+
+        const conversation = yield* Effect.promise(() => agent.harness.root(BACKGROUND_CONTEXT));
+
+        yield* Effect.promise(() =>
+          conversation.commit(
+            (tx) => tx.createTask(Sleep, { at }, { ownership: { kind: "conversation" } }),
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        yield* Scope.close(first, Exit.void);
+
+        const second = yield* Scope.make();
+        const secondContext = yield* Layer.buildWithScope(CloudflareHost(fake.state), second);
+        yield* Effect.addFinalizer(() => Scope.close(second, Exit.void));
+
+        const reopened = yield* PiDurable(config).pipe(Effect.provideContext(secondContext));
+        const entries = yield* reopened.entries();
+
+        expect(entries).toHaveLength(1);
+        expect(entries[0]?.kind).toBe("app.note");
+        expect(entries[0]?.data).toStrictEqual({ text: "survives" });
+
+        yield* CloudflareAlarm(fake.state, config);
+
+        const alarm = yield* Effect.promise(() => fake.state.storage.getAlarm());
+
+        // The recovery heartbeat may replace the sleep's deadline with an
+        // earlier one; the reopened host is never later than the committed sleep.
+        expect(alarm).toBeGreaterThan(0);
+        expect(alarm).toBeLessThanOrEqual(at);
+      });
+    },
+  );
+
   it.effect("rejects an alarm when no host layer was built", () => {
     const fake = makeState();
 

@@ -58,6 +58,41 @@ conversation through `submitTo`/`entriesPage`. Declare `capabilities` only for a
 host that genuinely cannot express one; the suite exists to find the host that
 can and does not.
 
+## Run the same contract on every transport
+
+The published `AgentApi` is one language, so its behaviour must not depend on
+whether a call arrives in process, over HTTP, or over a WebSocket. Drive the
+same cases through each typed client and assert on what the client returns:
+
+- `AgentApi.clientInProcess(agent)` for a tool or another agent;
+- `AgentApi.clientHttp(url)` behind `agentApiHandler` for a Worker or server;
+- `agentWebSocketClient(url, …)` for a hibernating browser socket.
+
+The cases in `test/fixtures/ApiConformance.ts` are the reference: commit and
+read back a write, settle a submission idempotently, create and fork with a
+`commandId`, configure the conversation, map an unknown conversation to
+`AgentApiError`, and open a live read with a snapshot. A transport that passes
+only the first case has not implemented the language.
+
+## Restart a host over its own storage
+
+A durable host's central promise is that a new activation over the same storage
+serves the same conversation. The crash section below proves the seam ordering
+with failpoints; the host suites also reopen a real adapter:
+
+1. open the host in a scope and commit a write and a sleeping task;
+2. close the scope, which closes the Harness;
+3. build a fresh host over the same Durable Object state (or the same Rivet
+   actor database) and acquire again;
+4. assert the committed transcript is intact and the alarm is armed at or
+   before the committed sleep.
+
+`test/Cloudflare.test.ts` and `test/Rivet.test.ts` carry these cases.
+`test/CloudflareObject.runtime.test.ts` runs the same promise on Workerd: it
+commits, evicts the object, wakes it, and reads the pre-eviction transcript
+back. A restart that only shares a conversation id is not enough; the entries
+must be the ones the first activation committed.
+
 ## Crash a host on purpose
 
 `HostFailpointLocations` names the seam steps where a process can die. A

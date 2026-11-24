@@ -50,8 +50,9 @@ pnpm test            # vitest against a real Harness
 ```
 
 `pnpm fix` applies the safe lint and format fixes; `pnpm build` then `pnpm pack`
-proves the published tarball. A change is done when `pnpm check`, `pnpm test`,
-and `pnpm build` are green.
+proves the published tarball. A change is done when `pnpm check` and `pnpm build`
+are green. `.github/workflows/ci.yml` runs the same gate on every push and pull
+request, plus the Workerd suite, the seam model, and every example.
 
 ## Pins
 
@@ -108,7 +109,10 @@ has not run: `pnpm install`.
   typechecked by `pnpm check:snippets`; `GLOSSARY.md` is the one vocabulary.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
   contract lives in `src/HostConformance.ts`; crash/restart cases in
-  `test/AgentHostSeam.test.ts` drive the kernel's failpoints.
+  `test/AgentHostSeam.test.ts` drive the kernel's failpoints. Each host suite
+  also reopens its adapter over the same storage, and
+  `test/fixtures/ApiConformance.ts` runs one set of cases through every
+  `AgentApi` transport (`test/fixtures/WebSocketPair.ts` is its socket).
 - `quint/` — the `AgentHostSeam` formal model of the Cloudflare host, its
   `quint test` suite, and the honest record in `quint/README.md`. Outside the
   TypeScript build and `pnpm check`; `pnpm verify:seam` runs it.

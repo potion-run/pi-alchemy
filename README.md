@@ -162,9 +162,15 @@ behaves exactly as before.
 
 ## Testing
 
-`pnpm test` is the credential-free gate: the sandbox adapters run the
-pi-durable `ExecutionEnv` conformance suite against fakes, so it never touches
-E2B or Daytona.
+`pnpm check` runs lint, formatting, both type checks, the doc snippets, and the
+credential-free test suite. The sandbox adapters run the pi-durable
+`ExecutionEnv` conformance suite against fakes, and the host suites run the
+shared `HostConformance` contract plus a restart over their own storage; none of
+it touches E2B or Daytona.
+
+`pnpm test:cloudflare` runs the Durable Object host and its live reads under
+Workerd, including an eviction that must keep the transcript. `pnpm verify:seam`
+model-checks the host seam with Quint. Both run in CI alongside every example.
 
 `pnpm test:e2e` is the live suite. It deploys a real sandbox, runs the same
 conformance contract (exec, watch, listFiles, symlinks) plus the

@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The documented gate: lint, format, typecheck, type-aware diagnostics,
+      # doc snippets, and the Harness test suite.
+      - name: Check
+        run: pnpm check
+
+      # The workerd suite cannot run under the Node config; without this step it
+      # would only run when a release tag is pushed.
+      - name: Cloudflare runtime tests
+        run: pnpm test:cloudflare
+
+      - name: Verify seam model
+        run: pnpm verify:seam
+
+      - name: Build
+        run: pnpm build
+
+      - name: Pack
+        run: pnpm pack --pack-destination "$RUNNER_TEMP"
+
+  examples:
+    name: Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The ladder is documentation that is only true while it compiles and
+      # passes; the root gate formats it but does not run it.
+      - name: Check every example
+        run: pnpm -r --filter "./examples/*" run check

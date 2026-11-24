@@ -44,9 +44,6 @@ jobs:
       - name: Gate
         run: pnpm check
 
-      - name: Test
-        run: pnpm test
-
       - name: Cloudflare runtime tests
         run: pnpm test:cloudflare
 

@@ -25,7 +25,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Agent from "../src/Agent.ts";
-import type { AgentHost } from "../src/AgentHost.ts";
+import { AgentHost } from "../src/AgentHost.ts";
 import * as HostConformance from "../src/HostConformance.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 import { RivetAgentSession, RivetAlarm, RivetHost } from "../src/Rivet.ts";
@@ -108,6 +108,8 @@ const makeRegistry = () => {
 
 interface FakeActor {
   readonly state: ActorState;
+  /** A fresh activation over the same actor database, as an eviction and restart produces. */
+  readonly reactivate: () => ActorState;
   readonly scheduled: ReadonlyArray<Scheduled>;
   readonly waitForSchedule: (at: number) => Effect.Effect<void>;
 }
@@ -174,6 +176,7 @@ const makeActor = (): Effect.Effect<FakeActor> =>
 
     return {
       state: makeDurableObjectState(context, activation(), sockets),
+      reactivate: () => makeDurableObjectState(context, activation(), sockets),
       scheduled,
       waitForSchedule: (at) =>
         Arr.some(scheduled, (entry) => entry.at === at)
@@ -312,6 +315,51 @@ describe("RivetHost", () => {
     }),
   );
 
+  it.effect("arms the actor's fallback while building the host, before any acquire", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      yield* Effect.void.pipe(
+        Effect.provide(RivetHost),
+        Effect.provideService(DurableObjectState, actor.state),
+      );
+
+      expect(actor.scheduled.length).toBeGreaterThan(0);
+    }),
+  );
+
+  it.effect("does not schedule work when armed before an acquire", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      yield* host(
+        Effect.gen(function* () {
+          const agentHost = yield* AgentHost;
+          const scheduledBefore = actor.scheduled.length;
+
+          yield* agentHost.arm;
+
+          expect(actor.scheduled.length).toBe(scheduledBefore);
+
+          const agent = yield* PiDurable({ models });
+          expect(agent.conversationId).toBeGreaterThan(0);
+        }),
+        actor,
+      );
+    }),
+  );
+
+  it.effect("clears the actor's alarm when the agent has no work", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      yield* host(Effect.asVoid(PiDurable({ models })), actor);
+
+      const alarm = yield* actor.state.storage.getAlarm();
+      expect(alarm).toBeNull();
+    }),
+  );
+
   it.effect("arms the actor's single alarm at the committed sleep", () =>
     Effect.gen(function* () {
       const actor = yield* makeActor();
@@ -382,6 +430,64 @@ describe("RivetHost", () => {
         actor,
       );
     }),
+  );
+
+  it.effect(
+    "reopens the conversation and re-arms committed work over the same actor database",
+    () => {
+      const config = { models, registry: makeRegistry() };
+      // oxlint-disable-next-line effecttsgo/global-date -- the sleep deadline is a platform wall-clock value; the test only needs a future wake in the reopened host.
+      const at = Date.now() + 3_600_000;
+
+      return Effect.gen(function* () {
+        const actor = yield* makeActor();
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const session = yield* RivetAgentSession(config);
+
+            yield* session.agent.submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text: "survives" } },
+            });
+
+            const conversation = yield* Effect.promise(() =>
+              session.agent.harness.root(BACKGROUND_CONTEXT),
+            );
+
+            yield* Effect.promise(() =>
+              conversation.commit(
+                (tx) => tx.createTask(Sleep, { at }, { ownership: { kind: "conversation" } }),
+                BACKGROUND_CONTEXT,
+              ),
+            );
+          }).pipe(Effect.provideService(DurableObjectState, actor.state)),
+        );
+
+        const restored = actor.reactivate();
+        const scheduledBefore = actor.scheduled.length;
+
+        yield* Effect.gen(function* () {
+          const agent = yield* PiDurable(config);
+          const entries = yield* agent.entries();
+
+          expect(entries).toHaveLength(1);
+          expect(entries[0]?.kind).toBe("app.note");
+          expect(entries[0]?.data).toStrictEqual({ text: "survives" });
+
+          yield* RivetAlarm(config);
+
+          expect(actor.scheduled.length).toBeGreaterThan(scheduledBefore);
+
+          const alarm = yield* restored.storage.getAlarm();
+
+          // The recovery heartbeat may replace the sleep's deadline with an
+          // earlier one; the reopened host is never later than the committed sleep.
+          expect(alarm).toBeGreaterThan(0);
+          expect(alarm).toBeLessThanOrEqual(at);
+        }).pipe(Effect.provide(RivetHost), Effect.provideService(DurableObjectState, restored));
+      });
+    },
   );
 
   it.effect("keeps a closed host terminal when an alarm arrives", () =>
