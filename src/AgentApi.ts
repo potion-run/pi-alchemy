@@ -1,5 +1,4 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop-effect/require-service-make-layer, anti-slop-effect/no-service-parameters -- this module is the erased RPC adapter: `RpcClient.make` returns a per-tag record, the group's own tag list is the only narrowing evidence, and `Client` is bound to the caller's protocol as alchemy's `Api.layerClient` binds it. Every value crossing the boundary is encoded by the RPC codec. */
-/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type -- the flat RPC client is an erased surface: each tag's payload and success are validated by that RPC's own codec, so the builder must accept and return the erased shapes the generated client has. */
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc and effect/reactivity are this module's contract: the agent's published surface is an RPC group, and the typed client/atoms are generated from it. effect is pinned exactly, so the adapter moves with it. */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -456,6 +455,10 @@ export interface AgentCallOptions {
 }
 
 // ------------------------------------------------------------------ the Api
+
+// The Api class, its protocol clients, and the `Client`/`layerClient` pair are
+// adapted from `@alchemy.run/domain`'s `src/Api.ts`
+// (https://github.com/alchemy-run/alchemy, Apache-2.0); see NOTICE.
 
 /** A published RPC group, read structurally: the calls it holds, by tag. */
 export interface AgentApiGroup {
