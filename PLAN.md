@@ -1,9 +1,10 @@
 # Agent definition plan (handover)
 
-Status: core (Phases 1–3) and DX-1–DX-7 plus DX-10 are implemented and green.
-DX-8 (telemetry preset) and DX-9 (WebSocket live reads) remain open; Phase 4
-(Rivet) still needs the owner sign-off AGENTS.md requires. This file remains the
-handover artifact.
+Status: core (Phases 1–3), DX-1–DX-7, and DX-10 are implemented and green.
+DX-5 landed the `CloudflareAgentObject` factory; its multi-class Worker preset is
+still open. DX-8 (telemetry preset) and DX-9 (WebSocket live reads) remain open;
+Phase 4 (Rivet) still needs the owner sign-off AGENTS.md requires. This file
+remains the handover artifact.
 
 Audience: the next coding agent. Read `AGENTS.md` first — it is the repository law and this plan assumes it. Then read `README.md`, `src/AgentHost.ts`, `src/PiDurable.ts`, `src/MemoryHost.ts`, `src/Cloudflare.ts`, and the tests named below.
 
