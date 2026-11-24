@@ -7,26 +7,29 @@ description: Host a pi-durable agent behind alchemy-shaped Effect layers, publis
 
 `@potion.run/pi-alchemy` is pi-durable's Harness behind alchemy's layer seam. There are two halves, and every change lands in one of them:
 
-- **The seam**: `PiDurable(options)` reads the ambient `AgentHost`, acquires the conversation's Harness, and returns an `AgentHandle`. It owns no process, storage, or transport.
-- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, config)` for a Durable Object, and a Rivet actor when it lands. A host opens storage, wires `onWake`, and closes the Harness when its scope closes.
+- **The definition**: `Agent.define("Assistant", { models, registry, ... })` names what the agent is, with no platform import. `Agent.layer(Assistant)` acquires it once for a layer's lifetime and exposes it as `AgentRuntime`.
+- **The seam**: `PiDurable(definition | options)` reads the ambient `AgentHost`, acquires the conversation's Harness, and returns an `AgentHandle`. It owns no process, storage, or transport.
+- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, definition)` for a Durable Object, and a Rivet actor when it lands. A host opens storage, wires `onWake`, and closes the Harness when its scope closes.
 
-Do not open a second `Harness` beside the host's. One host, one conversation, one alarm owner.
+Do not open a second `Harness` beside the host's. One host, one conversation, one alarm owner. One host also serves one definition: a second, different definition fails with `AgentHostConflict`, because the registry and settings are Harness-wide.
 
 ## Choose the host
 
-| Where the agent runs        | Host                                                                                                        |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| A test or local script      | `MemoryHost()`                                                                                              |
-| A Cloudflare Durable Object | `CloudflareAgentSession(ctx, config)` (preferred) or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, config)` |
-| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                           |
+| Where the agent runs        | Host                                                                                                              |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| A test or local script      | `MemoryHost()`                                                                                                    |
+| A Cloudflare Durable Object | `CloudflareAgentSession(ctx, Assistant)` (preferred) or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
+| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                 |
 
 `CloudflareAgentSession` opens the host, acquires the agent, and arms the object's alarm once. Keep its scope for the object's lifetime.
 
 ```ts
+const Assistant = Agent.define("Assistant", { models });
+
 export class Session extends DurableObject<Env> {
   readonly #session = this.ctx.blockConcurrencyWhile(() =>
     Effect.runPromise(
-      CloudflareAgentSession(this.ctx, config).pipe(Scope.provide(Scope.makeUnsafe())),
+      CloudflareAgentSession(this.ctx, Assistant).pipe(Scope.provide(Scope.makeUnsafe())),
     ),
   );
   readonly #api = this.#session.then((session) =>
@@ -138,7 +141,8 @@ An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so
 
 ## Conventions
 
-- `Agent.model.ts` is platform-free: models, registry, extensions, prompt sections. It imports pi-durable and effect, not Cloudflare.
+- `Agent.define("Assistant", { ... })` is platform-free: models, registry, extensions, prompt sections. It imports pi-durable and effect, not Cloudflare.
+- One definition, one host. Give a second definition its own host context, Durable Object, or actor; do not merge two `AgentHost` layers in one context.
 - `AgentApi.api.ts` publishes the surface. The web imports this, never the Harness.
 - `Session.ts` owns the process: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm.
 - `web/Agent.ts` owns the client: `makeAgentAtoms`/`agentClient`, optimistic rows by `commandId`, and the transcript reducer.

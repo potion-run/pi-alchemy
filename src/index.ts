@@ -34,15 +34,21 @@ export type {
   SubmissionSnapshot,
 } from "./Protocol.ts";
 
+export * as Agent from "./Agent.ts";
+
+export { AgentRuntime, type AgentDefinition } from "./Agent.ts";
+
 export {
   AgentHost,
   type AgentConfig,
+  type AgentDefinitionRef,
   type AgentHostKind,
   type AgentHostService,
   type RunningAgent,
 } from "./AgentHost.ts";
 
 export {
+  AgentHostConflict,
   AgentModelError,
   AgentRequestError,
   AgentStartError,
@@ -60,4 +66,9 @@ export { Models, type ModelLockOptions } from "./ModelLock.ts";
 
 export { type ModelsFromSecrets, type ModelSecret } from "./Models.ts";
 
-export { PiDurable, type AgentHandle, type PiDurableOptions } from "./PiDurable.ts";
+export {
+  PiDurable,
+  type AgentHandle,
+  type PiDurableInput,
+  type PiDurableOptions,
+} from "./PiDurable.ts";

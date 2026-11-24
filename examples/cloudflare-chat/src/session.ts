@@ -1,6 +1,7 @@
 import {
   type AgentApiRequest,
-  type AgentConfig,
+  type AgentDefinition,
+  Agent,
   AgentApiError,
   agentApiHandler,
   Models,
@@ -41,18 +42,18 @@ const reportError = (
  * provisioned, plus the app's registry and conversation defaults. The host
  * owns storage, the alarm, and recovery; this is only what the agent is.
  */
-async function sessionConfig(env: AgentEnv): Promise<AgentConfig> {
+async function sessionConfig(env: AgentEnv): Promise<AgentDefinition> {
   const models = await Effect.runPromise(
     Models.fromSecrets({
       providers: { openai: Effect.succeed(Redacted.make(env.OPENAI_API_KEY)) },
     }),
   );
 
-  return {
+  return Agent.define("Chat", {
     ...createChatHarnessOptions(models),
     // `kind` says what happened, e.g. `task_faulted` or `task_interrupted`, with the task and extension.
     onReport: ({ error, ...report }) => reportError("Harness reported a failure", error, report),
-  };
+  });
 }
 
 /**

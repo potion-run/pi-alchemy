@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
+import * as Agent from "../src/Agent.ts";
 import { AgentHost } from "../src/AgentHost.ts";
 import {
   CloudflareAgentSession,
@@ -24,10 +25,14 @@ import {
   CloudflareHost,
   type AgentObjectState,
 } from "../src/Cloudflare.ts";
-import type { AgentStartError } from "../src/Errors.ts";
+import type { AgentHostConflict, AgentStartError } from "../src/Errors.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
 const models = createModels();
+
+const Assistant = Agent.define("Assistant", { models });
+
+const Reviewer = Agent.define("Reviewer", { models });
 
 type SqlValue = Exclude<Parameters<DurableObjectSqliteStorage["sql"]["exec"]>[1], undefined>;
 
@@ -308,9 +313,36 @@ describe("CloudflareAgentSession", () => {
       expect(fake.calls.length).toBeGreaterThan(0);
     }),
   );
+
+  it.effect("rejects an alarm carrying a different definition than the session", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      yield* CloudflareAgentSession(fake.state, Assistant);
+
+      const failure = yield* CloudflareAlarm(fake.state, Reviewer).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentHostConflict");
+      expect(failure.message).toContain("Fix:");
+    }),
+  );
 });
 
 describe("CloudflareHost", () => {
+  it.effect("rejects a second, different definition on one object", () => {
+    const fake = makeState();
+
+    return Effect.gen(function* () {
+      yield* PiDurable(Assistant);
+
+      const failure = yield* PiDurable(Reviewer).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentHostConflict");
+      expect(failure.message).toContain('the agent "Reviewer"');
+      expect(failure.message).toContain("Fix:");
+    }).pipe(Effect.provide(CloudflareHost(fake.state)));
+  });
+
   it.effect("shares one conversation and one durable transcript across acquires", () => {
     const fake = makeState();
 
@@ -431,7 +463,7 @@ describe("CloudflareHost", () => {
 
         if (!Exit.isFailure(exit)) throw new Error("expected the acquire to fail");
 
-        const failure = Cause.findErrorOption<AgentStartError>(exit.cause);
+        const failure = Cause.findErrorOption<AgentStartError | AgentHostConflict>(exit.cause);
 
         if (Option.isNone(failure)) throw new Error("expected a typed failure");
 

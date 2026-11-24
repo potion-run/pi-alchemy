@@ -21,8 +21,9 @@ import {
 } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { AgentHost, type AgentConfig } from "./AgentHost.ts";
-import { type AgentStartError, AgentRequestError } from "./Errors.ts";
+import type { AgentDefinition } from "./Agent.ts";
+import { AgentHost, type AgentConfig, type AgentDefinitionRef } from "./AgentHost.ts";
+import { type AgentHostConflict, type AgentStartError, AgentRequestError } from "./Errors.ts";
 
 /** What `PiDurable` accepts: model access plus the Harness settings a host cannot supply. */
 export interface PiDurableOptions {
@@ -116,11 +117,32 @@ const attempt = <A>(what: string, fix: string, call: () => A) =>
       }),
   });
 
-const toAgentConfig = (options: PiDurableOptions): AgentConfig => {
-  const base = { models: options.models, registry: options.registry ?? createRegistry() };
+/** Options, an already-normalized config, or a named definition. */
+export type PiDurableInput =
+  | (PiDurableOptions & { readonly definition?: AgentDefinitionRef })
+  | AgentDefinition;
+
+const isDefinition = (input: PiDurableInput): input is AgentDefinition =>
+  "kind" in input && input.kind === "AgentDefinition";
+
+/** Normalize any accepted input, preserving the definition identity a host compares. */
+export const toAgentConfig = (input: PiDurableInput): AgentConfig => {
+  if (isDefinition(input)) return input.config;
+
+  const options = input;
+
+  const base: AgentConfig = {
+    models: options.models,
+    registry: options.registry ?? createRegistry(),
+  };
+
+  const withDefinition =
+    options.definition === undefined ? base : { ...base, definition: options.definition };
 
   const withSettings =
-    options.settings === undefined ? base : { ...base, settings: options.settings };
+    options.settings === undefined
+      ? withDefinition
+      : { ...withDefinition, settings: options.settings };
 
   const withEnv = options.env === undefined ? withSettings : { ...withSettings, env: options.env };
 
@@ -157,11 +179,11 @@ const toAgentConfig = (options: PiDurableOptions): AgentConfig => {
  * @requires @potion.run/pi-alchemy/AgentHost
  */
 export const PiDurable = (
-  options: PiDurableOptions,
-): Effect.Effect<AgentHandle, AgentStartError, AgentHost> =>
+  input: PiDurableInput,
+): Effect.Effect<AgentHandle, AgentStartError | AgentHostConflict, AgentHost> =>
   Effect.gen(function* () {
     const host = yield* AgentHost;
-    const { harness, conversation } = yield* host.acquire(toAgentConfig(options));
+    const { harness, conversation } = yield* host.acquire(toAgentConfig(input));
 
     const missingConversation = (conversationId: ConversationId) =>
       AgentRequestError.make({

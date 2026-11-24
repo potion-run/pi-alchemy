@@ -9,9 +9,16 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import { AgentHost, type AgentConfig, type RunningAgent } from "./AgentHost.ts";
-import { AgentRequestError, AgentStartError } from "./Errors.ts";
-import { PiDurable, type AgentHandle } from "./PiDurable.ts";
+import type { AgentDefinition } from "./Agent.ts";
+import {
+  AgentHost,
+  definitionConflict,
+  type AgentConfig,
+  type AgentDefinitionRef,
+  type RunningAgent,
+} from "./AgentHost.ts";
+import { AgentHostConflict, AgentRequestError, AgentStartError } from "./Errors.ts";
+import { PiDurable, toAgentConfig, type AgentHandle } from "./PiDurable.ts";
 
 // oxlint-disable-next-line effecttsgo/global-date -- a Durable Object's alarm is wall-clock epoch milliseconds, the clock the platform fires on; Effect's `Clock` can be test-controlled and would arm an alarm the object never reaches.
 const wallClock = () => Date.now();
@@ -124,6 +131,8 @@ interface HostMemo {
   readonly lifetime: Scope.Closeable;
   readonly gate: Semaphore.Semaphore;
   readonly running: Ref.Ref<Option.Option<RunningAgent>>;
+  /** The definition the open Harness serves, compared on every later acquire. */
+  readonly hostedDefinition: Ref.Ref<Option.Option<AgentDefinitionRef>>;
   /** A failed `onWake` has no caller to fail; the next alarm reports it. */
   readonly wakeFailure: { value: Option.Option<AgentRequestError> };
   /** Every alarm write for this object runs through this one queue. */
@@ -142,6 +151,7 @@ const memoFor = (state: AgentObjectState): HostMemo => {
     lifetime: Scope.makeUnsafe(),
     gate: Semaphore.makeUnsafe(1),
     running: Ref.makeUnsafe(Option.none<RunningAgent>()),
+    hostedDefinition: Ref.makeUnsafe(Option.none<AgentDefinitionRef>()),
     wakeFailure: { value: Option.none() },
     alarmWrites: { tail: Promise.resolve() },
     closed: false,
@@ -252,7 +262,10 @@ const acquire = (state: AgentObjectState, memo: HostMemo, config: AgentConfig) =
       const existing = yield* Ref.get(memo.running);
 
       if (Option.isSome(existing)) {
-        return existing.value;
+        const hosted = yield* Ref.get(memo.hostedDefinition);
+        const conflict = definitionConflict(hosted, Option.fromNullishOr(config.definition));
+
+        return Option.isSome(conflict) ? yield* conflict.value : existing.value;
       }
 
       const started = yield* Effect.acquireRelease(
@@ -266,6 +279,7 @@ const acquire = (state: AgentObjectState, memo: HostMemo, config: AgentConfig) =
       // then ran the release immediately, so this Harness is already closed.
       if (memo.closed) return yield* closedHostError();
 
+      yield* Ref.set(memo.hostedDefinition, Option.fromNullishOr(config.definition));
       yield* Ref.set(memo.running, Option.some(started));
 
       return started;
@@ -350,7 +364,7 @@ export interface CloudflareAgentSession {
   /** The typed agent handle; one per host, shared by every call. */
   readonly agent: AgentHandle;
   /** Re-arm from the committed wake and resume work a lost instance left. */
-  readonly alarm: Effect.Effect<void, AgentStartError | AgentRequestError>;
+  readonly alarm: Effect.Effect<void, AgentStartError | AgentHostConflict | AgentRequestError>;
   /** Close the Harness; the layer's scope also closes it. */
   readonly close: Effect.Effect<void, AgentRequestError>;
 }
@@ -385,13 +399,18 @@ export interface CloudflareAgentSession {
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the state and config are the resource this helper opens, as `CloudflareHost(state)`; a pipeable form would have no self to pipe.
 export const CloudflareAgentSession = (
   state: CloudflareObjectState,
-  config: AgentConfig,
-): Effect.Effect<CloudflareAgentSession, AgentStartError | AgentRequestError, Scope.Scope> =>
+  config: AgentDefinition | AgentConfig,
+): Effect.Effect<
+  CloudflareAgentSession,
+  AgentStartError | AgentHostConflict | AgentRequestError,
+  Scope.Scope
+> =>
   Effect.gen(function* () {
     const scope = yield* Scope.Scope;
+    const normalized = toAgentConfig(config);
     const context = yield* Layer.buildWithScope(CloudflareHost(state), scope);
-    const agent = yield* PiDurable(config).pipe(Effect.provideContext(context));
-    const alarm = CloudflareAlarm(state, config);
+    const agent = yield* PiDurable(normalized).pipe(Effect.provideContext(context));
+    const alarm = CloudflareAlarm(state, normalized);
 
     // Arm before returning: a call can start work as soon as the agent is
     // reachable, and the host's `onWake` runs after that commit.
@@ -415,8 +434,8 @@ export const CloudflareAgentSession = (
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- `CloudflareAlarm` takes the platform state and the agent config together from a Durable Object's `alarm()`; a pipeable curried form would invent a calling convention the platform does not use.
 export const CloudflareAlarm = (
   input: CloudflareObjectState,
-  config: AgentConfig,
-): Effect.Effect<void, AgentStartError | AgentRequestError> =>
+  config: AgentDefinition | AgentConfig,
+): Effect.Effect<void, AgentStartError | AgentHostConflict | AgentRequestError> =>
   Effect.gen(function* () {
     const state = nativeState(input);
     const memo = hosts.get(state);
@@ -437,7 +456,7 @@ export const CloudflareAlarm = (
       return yield* pending.value;
     }
 
-    const started = yield* acquire(state, memo, config);
+    const started = yield* acquire(state, memo, toAgentConfig(config));
 
     const wake = yield* Effect.try({
       try: () => started.harness.wake(),

@@ -57,8 +57,8 @@ has not run: `pnpm install`.
 ## Layout
 
 - `src/<PascalCase>.ts` — one concern per module, named for the thing it
-  exports (`PiDurable.ts`, `AgentHost.ts`, `AgentApi.ts`). `Protocol.ts` holds
-  the wire schemas `agentHttp` and `AgentApi` share.
+  exports (`PiDurable.ts`, `Agent.ts`, `AgentHost.ts`, `AgentApi.ts`).
+  `Protocol.ts` holds the wire schemas `agentHttp` and `AgentApi` share.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
@@ -85,6 +85,10 @@ has not run: `pnpm install`.
 - **One host, one conversation.** A host is scoped to the conversation it owns,
   and the platform id is the conversation id, so the host opens `root`. Two
   conversations need two hosts.
+- **One definition, one host.** A host opens one Harness, and its registry and
+  settings are Harness-wide. A second, different `AgentDefinition` fails with
+  `AgentHostConflict`, never silently shares the first Harness. Anonymous
+  `PiDurable({ ... })` callers keep the legacy first-wins behavior.
 - **The layer owns the Harness.** `PiDurable` may be called per request;
   `acquire` returns the Harness the host already opened. Construction per
   request breaks the contract.

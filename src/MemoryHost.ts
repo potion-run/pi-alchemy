@@ -7,7 +7,13 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import { AgentHost, type AgentConfig, type RunningAgent } from "./AgentHost.ts";
+import {
+  AgentHost,
+  definitionConflict,
+  type AgentConfig,
+  type AgentDefinitionRef,
+  type RunningAgent,
+} from "./AgentHost.ts";
 import { AgentStartError } from "./Errors.ts";
 
 const toHarnessOptions = (config: AgentConfig) => {
@@ -58,12 +64,16 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Scope.close(lifetime, Exit.void));
   const gate = yield* Semaphore.make(1);
   const running = yield* Ref.make(Option.none<RunningAgent>());
+  const hostedDefinition = yield* Ref.make(Option.none<AgentDefinitionRef>());
 
   const acquire = Effect.fnUntraced(function* (config: AgentConfig) {
     const existing = yield* Ref.get(running);
 
     if (Option.isSome(existing)) {
-      return existing.value;
+      const hosted = yield* Ref.get(hostedDefinition);
+      const conflict = definitionConflict(hosted, Option.fromNullishOr(config.definition));
+
+      return Option.isSome(conflict) ? yield* conflict.value : existing.value;
     }
 
     const started = yield* Effect.acquireRelease(openMemoryAgent(config), (agent) =>
@@ -71,6 +81,7 @@ const make = Effect.gen(function* () {
       Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
     ).pipe(Scope.provide(lifetime));
 
+    yield* Ref.set(hostedDefinition, Option.fromNullishOr(config.definition));
     yield* Ref.set(running, Option.some(started));
 
     return started;

@@ -15,6 +15,22 @@ export class AgentStartError extends Schema.TaggedError<
   cause: Schema.Defect(),
 }) {}
 
+/**
+ * The host already opened a Harness for one agent definition and was asked to
+ * serve a different one.
+ *
+ * A Harness's registry and settings are Harness-wide, so a second definition
+ * cannot share the first one without silently dropping its own configuration.
+ * The caller needs a second host, a second object, or a second actor.
+ */
+export class AgentHostConflict extends Schema.TaggedError<
+  AgentHostConflict,
+  { readonly brand: unique symbol }
+>()("AgentHostConflict", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
 /** A call into an open Harness failed, for example a busy conversation or a failed storage commit. */
 export class AgentRequestError extends Schema.TaggedError<
   AgentRequestError,
@@ -90,6 +106,7 @@ export class AgentWorkerError extends Schema.TaggedError<
 /** Every failure this package can produce. */
 export type AgentError =
   | AgentStartError
+  | AgentHostConflict
   | AgentRequestError
   | SandboxEnvError
   | AgentModelError

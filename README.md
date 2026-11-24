@@ -4,21 +4,34 @@ pi-durable + alchemy: durable agents that survive the deploy that runs them.
 
 Two halves, the same seam alchemy uses for its own integrations:
 
-- **`PiDurable(options)`** — options in, typed handle out. Opens the conversation's
-  Harness and returns `submit`, `submitTo`, `wait`, `entries`, `entriesPage`,
-  `conversations`, `conversation`, `createConversation`, `forkConversation`,
-  `watchConversation`, `watchActivity`, `wake`, `resume`, `close`. Owns no
-  process, no storage, no transport.
+- **`Agent.define(name, options)`** — a named, platform-free definition. Its
+  normalized `config` is what a host serves, and its `definitionId` is how a
+  host proves it is serving the same agent.
+- **`PiDurable(definition | options)`** — options in, typed handle out. Opens the
+  conversation's Harness and returns `submit`, `submitTo`, `wait`, `entries`,
+  `entriesPage`, `conversations`, `conversation`, `createConversation`,
+  `forkConversation`, `watchConversation`, `watchActivity`, `wake`, `resume`,
+  `close`. Owns no process, no storage, no transport.
+- **`Agent.layer(definition)`** — acquires once for the layer's lifetime and
+  exposes the handle as `AgentRuntime`, for code that wants the agent at init
+  time instead of per request.
 - **`AgentHost`** — the platform seam. `MemoryHost()` opens a Harness over
   `MemoryStorage`; `CloudflareHost(state)` opens it on the Durable Object that
   owns the conversation, over that object's SQLite storage, and
-  `CloudflareAlarm(state, config)` arms its single alarm from `onWake`. The
-  Rivet host opens it on an actor the same way when it lands.
+  `CloudflareAlarm(state, definition)` arms its single alarm from `onWake`. The
+  Rivet host opens it on an actor the same way when it lands. Hosts stay a
+  `Layer.provide`, never a `provider` option: the constructor inputs and deploy
+  declarations differ per platform.
 
 ## Status
 
 `0.0.1` carries the seam plus its DX layers, each landing its own test:
 
+- `Agent.define` / `Agent.layer` / `AgentRuntime` — a named definition and its
+  init-time layer. One host serves one definition: a second, different
+  definition fails with `AgentHostConflict` instead of silently sharing the
+  first Harness. Anonymous `PiDurable({ models })` callers keep the legacy
+  first-wins behavior, so existing code is unchanged;
 - `MemoryHost()` and `CloudflareHost(state)` / `CloudflareAlarm(state, config)` —
   the process hosts;
 - `Models.fromSecrets({ providers })` and `Models.validate({ models, settings })` from
@@ -137,14 +150,16 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { AssistantEntry } from "@earendil-works/pi-durable";
-import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { Agent, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 
 const models = createModels();
 models.setProvider(openaiProvider()); // reads OPENAI_API_KEY
 
+const Assistant = Agent.define("Assistant", { models });
+
 const program = Effect.gen(function* () {
-  const agent = yield* PiDurable({ models });
+  const agent = yield* PiDurable(Assistant);
   const submission = yield* agent.submit({
     type: "input",
     content: "What is the capital of France?",
@@ -163,6 +178,11 @@ const program = Effect.gen(function* () {
   return answer === undefined ? "nothing committed" : "answer committed";
 }).pipe(Effect.provide(MemoryHost()));
 ```
+
+`Agent.define` is optional: `PiDurable({ models })` still works. A definition
+earns its place when the agent is hosted by more than one entry point or when a
+host must prove it is serving the same agent. `Agent.layer(Assistant)` acquires
+that definition once for the layer's lifetime and exposes it as `AgentRuntime`.
 
 The submission's answer is a value, not yet an entry; commit it in the same
 place your app records state. `MemoryHost` keeps nothing across a restart —
@@ -412,9 +432,12 @@ An agent is another client of the published language, not a second backend:
   `/CloudflareAgentWorker`, and type `env` as `CloudflareAgentEnv<typeof Chat>`
   (`Cloudflare.InferEnv`). The preset owns the namespace binding, the secret,
   and the one site call; the app writes no `env as never`.
-- Keep composition platform-free: `Agent.model.ts` holds models, registry,
-  extensions, and prompt sections; `Session.ts` owns the host and the alarm;
-  the web imports `AgentApi`, never the Harness.
+- Keep composition platform-free: `Agent.define("Assistant", { ... })` holds
+  models, registry, extensions, and prompt sections; `Session.ts` owns the host
+  and the alarm; the web imports `AgentApi`, never the Harness.
+- One definition, one host. A host opens one Harness, and its registry and
+  settings are Harness-wide, so a second, different definition fails with
+  `AgentHostConflict`. Give it another host, object, or actor instead.
 - One host, one conversation, one alarm owner. A Durable Object that hosts a
   domain model (`makeCallback`) must not also host the agent.
 
