@@ -15,6 +15,17 @@ export interface AgentSession {
   readonly close: Effect.Effect<void, AgentRequestError>;
 }
 
+/** What opening a session may add to the platform's own wiring. */
+export interface AgentSessionOptions {
+  /**
+   * Built once, inside the session's scope, before the Harness opens. Compose
+   * the graph yourself: `bridge.layer.pipe(Layer.provide(Handlers))`. A
+   * toolkit bridge captures its services at build time, so it must be built in
+   * the scope that owns the Harness rather than the caller's.
+   */
+  readonly provide?: Layer.Layer<never>;
+}
+
 /**
  * The whole platform-instance ceremony in one scoped effect: build
  * `agentHostLayer(key, platform)`, acquire the agent, arm the instance's alarm
@@ -30,6 +41,7 @@ export const agentSession = <Key extends object>(
   key: Key,
   platform: AgentHostPlatform,
   input: PiDurableInput,
+  options: AgentSessionOptions = {},
 ): Effect.Effect<
   AgentSession,
   AgentStartError | AgentHostConflict | AgentRequestError,
@@ -38,6 +50,10 @@ export const agentSession = <Key extends object>(
   Effect.gen(function* () {
     const scope = yield* Scope.Scope;
     const config = toAgentConfig(input);
+    const provided = options.provide;
+
+    if (provided !== undefined) yield* Layer.buildWithScope(provided, scope);
+
     const context = yield* Layer.buildWithScope(agentHostLayer(key, platform), scope);
     const agent = yield* PiDurable(config).pipe(Effect.provideContext(context));
     const alarm = agentAlarm(key, platform, config);

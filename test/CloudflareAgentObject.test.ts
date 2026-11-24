@@ -7,9 +7,14 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Str from "effect/String";
 import * as Agent from "../src/Agent.ts";
+import { agentClient } from "../src/AgentApi.ts";
 import {
   CloudflareAgentObject,
   type CloudflareAgentObjectContext,
@@ -179,6 +184,17 @@ const env = () => ({ AGENT_API_KEY: "test-key" });
 
 type ObjectEnv = ReturnType<typeof env>;
 
+/** Routes the typed client's requests into the object's own fetch, so the object's route is what runs. */
+const objectClient = (fetch: (request: Request) => Promise<Response>): HttpClient.HttpClient =>
+  HttpClient.make((request) =>
+    Effect.gen(function* () {
+      const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
+      const response = yield* Effect.promise(() => fetch(web));
+
+      return HttpClientResponse.fromWeb(request, response);
+    }),
+  );
+
 describe("CloudflareAgentObject", () => {
   it.effect("opens the host, exposes the session, and arms the alarm from the constructor", () =>
     Effect.gen(function* () {
@@ -279,6 +295,54 @@ describe("CloudflareAgentObject", () => {
 
       expect(answered.status).toBe(200);
       expect(body).toStrictEqual({ path: "/api", kinds: 1 });
+    }),
+  );
+
+  it.effect("serves the agent's Api and builds `provide` before the session opens", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+      const events: Array<string> = [];
+
+      const bridge = Layer.effectDiscard(
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            events.push("provide");
+          }),
+          () =>
+            Effect.sync(() => {
+              events.push("release");
+            }),
+        ),
+      );
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+        provide: bridge,
+        api: { path: "/api/agent" },
+        fetch: () => Response.json({ source: "app" }),
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+
+      expect(events).toStrictEqual(["provide"]);
+
+      const client = yield* agentClient("http://test/api/agent", {
+        httpClient: Layer.succeed(
+          HttpClient.HttpClient,
+          objectClient((request) => object.fetch(request)),
+        ),
+      });
+
+      const listed = yield* client.Entries.list({ conversationId: session.agent.conversationId });
+
+      expect(listed.items).toStrictEqual([]);
+
+      const app = yield* Effect.promise(() => object.fetch(new Request("https://agent.test/app")));
+
+      const body = yield* Effect.promise(() => app.json());
+
+      expect(body).toStrictEqual({ source: "app" });
     }),
   );
 
