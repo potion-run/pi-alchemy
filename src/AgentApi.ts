@@ -1456,6 +1456,14 @@ const nested = (flat: Flat): AgentClient => ({
 export type AgentRpcClient = Flat;
 
 /**
+ * The shaped `AgentClient` over any flat client. Every transport in this package
+ * returns this shape (`agentClient`, `agentClientInProcess`,
+ * `agentWebSocketClient`), so a caller swaps transports without rewriting its
+ * call sites.
+ */
+export const nestAgentClient = (flat: AgentRpcClient): AgentClient => nested(flat);
+
+/**
  * The flat HTTP client for `AgentApi`. `agentClient` is this shape nested by
  * resource; a `Registry.fromRpcGroup` bridge wants the flat form.
  */
