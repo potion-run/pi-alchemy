@@ -481,13 +481,14 @@ the right tool for a view that is always live. Both snippets were typechecked
 against `@effect/atom-react`, `@earendil-works/chord`, and this package.
 
 For a Durable Object, `CloudflareAgentSession` owns the host ceremony and the
-object's single alarm:
+object's single alarm (`config` is the definition, usually
+`const Assistant = Agent.define("Assistant", { models })`):
 
 ```typescript
 export class Session extends DurableObject<Env> {
   readonly #session = this.ctx.blockConcurrencyWhile(() =>
     Effect.runPromise(
-      CloudflareAgentSession(this.ctx, config).pipe(Scope.provide(Scope.makeUnsafe())),
+      CloudflareAgentSession(this.ctx, Assistant).pipe(Scope.provide(Scope.makeUnsafe())),
     ),
   );
 

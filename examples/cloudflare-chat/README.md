@@ -96,10 +96,11 @@ token ever reaches the browser.
 
 The trace continues on the server. `effect/rpc` sends the browser's trace id and
 span id with each request; the Session's RPC server makes its handler span a
-child of that span, and `src/session.ts` passes `agentTracing(this.env)` to
-`agentApiHandler`, so every server span is exported to the same destination. A
-click and the `Submit` (or read) it causes therefore meet in the collector as
-one trace.
+child of that span, and `src/session.ts` builds the `agentTracing(this.env)`
+tracer once and passes it to both `agentApiHandler` and `agentTelemetry`, so
+every server and durable span is exported to the same destination. A click, the
+`Submit` (or read) it causes, and the durable work it starts therefore meet in
+the collector as one trace.
 
 That is not only the RPC carriage: the agent's durable run, phase, and tool
 spans come from pi-durable's `HarnessOptions.telemetry`. `src/session.ts`
