@@ -6,6 +6,7 @@ allowBuilds:
   workerd: true
   protobufjs: false
   "@google/genai": false
+  cbor-extract: false
 minimumReleaseAgeExclude:
   - "@effect/tsgo-darwin-arm64@0.73.2"
   - "@effect/tsgo-darwin-x64@0.73.2"
