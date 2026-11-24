@@ -1,12 +1,76 @@
+// oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
+import { createModels } from "@earendil-works/pi-ai/models";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Match from "effect/Match";
+import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Records from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as S from "effect/String";
 import { Models as RootModels } from "../src/index.ts";
 import { Models as ModelLockModels } from "../src/ModelLock.ts";
 import { Models } from "../src/Models.ts";
+
+/** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => boolean,
+) =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 200, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+const modelsWithOpenAI = () => {
+  const models = createModels();
+
+  models.setProvider(openaiProvider());
+
+  return models;
+};
+
+/** The first chat model pi-ai ships for `openai`, which the lock must accept. */
+const knownOpenAiId = (): string => {
+  const first = modelsWithOpenAI().getModels("openai")[0];
+
+  if (first === undefined) throw new Error("the openai provider ships no chat models");
+
+  return first.id;
+};
+
+/** How a generated setting reference resolves: shipped, a typo'd id, or an unregistered provider. */
+const referenceKind = Arbitrary.schema(
+  Schema.Literals(["known", "unknown-id", "unknown-provider"]),
+);
+
+const selections = Arbitrary.array(referenceKind, { maxLength: 4 });
+
+const keysFor = (kinds: ReadonlyArray<string>, known: string): ReadonlyArray<string> =>
+  Arr.map(kinds, (kind, index) =>
+    Match.value(kind).pipe(
+      Match.when("known", () => `openai/${known}`),
+      Match.when("unknown-id", () => `openai/not-a-model-${index}`),
+      Match.orElse(() => `not-a-provider-${index}/model`),
+    ),
+  );
+
+const settingsWith = (keys: ReadonlyArray<string>) => ({
+  compaction: { modelOverrides: Records.fromEntries(Arr.map(keys, (key) => [key, {}])) },
+});
+
+const occurrences = (message: string, key: string): number =>
+  S.split(`\`${key}\``)(message).length - 1;
 
 describe("Models.fromSecrets", () => {
   it.effect("registers only the named providers and resolves their secrets", () =>
@@ -57,6 +121,131 @@ describe("Models.fromSecrets", () => {
       expect(failure.message).toContain("OAuth");
     }),
   );
+});
+
+describe("Models.validate", () => {
+  property(
+    "fails exactly when a reference names a model pi-ai does not ship",
+    selections,
+    (kinds) => {
+      const models = modelsWithOpenAI();
+      const keys = keysFor(kinds, knownOpenAiId());
+
+      const exit = Models.validate({ models, settings: settingsWith(keys) }).pipe(
+        Effect.exit,
+        Effect.runSync,
+      );
+
+      const expectedFailure = Arr.some(kinds, (kind) => kind !== "known");
+
+      return Exit.isFailure(exit) === expectedFailure;
+    },
+  );
+
+  property("names each unknown reference once, in sorted order", selections, (kinds) => {
+    const models = modelsWithOpenAI();
+    const keys = keysFor(kinds, knownOpenAiId());
+
+    const exit = Models.validate({ models, settings: settingsWith(keys) }).pipe(
+      Effect.exit,
+      Effect.runSync,
+    );
+
+    if (!Arr.some(kinds, (kind) => kind !== "known")) return Exit.isSuccess(exit);
+
+    if (Exit.isSuccess(exit)) return false;
+
+    const failure = Cause.findErrorOption(exit.cause);
+
+    if (Option.isNone(failure)) return false;
+
+    const message = failure.value.message;
+    const unknown = Arr.filter(keys, (_key, index) => kinds[index] !== "known");
+    const sorted = Arr.sort(unknown, Order.String);
+
+    const positions = Arr.map(sorted, (key) =>
+      Option.getOrUndefined(S.indexOf(`\`${key}\``)(message)),
+    );
+
+    return (
+      Arr.every(unknown, (key) => occurrences(message, key) === 1) &&
+      Arr.every(
+        positions,
+        (position, index) =>
+          position !== undefined && (index === 0 || position > (positions[index - 1] ?? -1)),
+      )
+    );
+  });
+
+  property("lists no reference the catalog ships", selections, (kinds) => {
+    const models = modelsWithOpenAI();
+    const known = knownOpenAiId();
+
+    const exit = Models.validate({ models, settings: settingsWith(keysFor(kinds, known)) }).pipe(
+      Effect.exit,
+      Effect.runSync,
+    );
+
+    if (!Arr.contains(kinds, "known")) return true;
+
+    if (Exit.isSuccess(exit)) return true;
+
+    const failure = Cause.findErrorOption(exit.cause);
+
+    return Option.isNone(failure) || !S.includes(`\`openai/${known}\``)(failure.value.message);
+  });
+
+  property("tells the caller to register a provider pi-ai does not know", selections, (kinds) => {
+    const models = modelsWithOpenAI();
+
+    const exit = Models.validate({
+      models,
+      settings: settingsWith(keysFor(kinds, knownOpenAiId())),
+    }).pipe(Effect.exit, Effect.runSync);
+
+    if (!Arr.contains(kinds, "unknown-provider") || Exit.isSuccess(exit)) return true;
+
+    const failure = Cause.findErrorOption(exit.cause);
+
+    return Option.isNone(failure) || S.includes("fromSecrets")(failure.value.message);
+  });
+
+  property("answers the same for a reader and for the value it returns", selections, (kinds) => {
+    const models = modelsWithOpenAI();
+    const settings = settingsWith(keysFor(kinds, knownOpenAiId()));
+
+    const direct = Models.validate({ models, settings }).pipe(Effect.exit, Effect.runSync);
+
+    const deferred = Models.validate({ models: () => models, settings: () => settings }).pipe(
+      Effect.exit,
+      Effect.runSync,
+    );
+
+    return Exit.isSuccess(direct) === Exit.isSuccess(deferred);
+  });
+
+  it.effect("walks nested tool settings for the models they name", () => {
+    const models = modelsWithOpenAI();
+
+    // SAFETY: `HarnessSettings` does not name a tool's own `settings`/`tools`
+    // members; the lock walks them structurally, so the test passes the shape
+    // the harness stores rather than the narrower public type.
+    const settings = {
+      tools: [
+        {
+          name: "outer",
+          settings: { tools: [{ name: "inner", model: "openai/not-a-nested-model" }] },
+        },
+      ],
+    } as Parameters<typeof Models.validate>[0]["settings"];
+
+    return Effect.gen(function* () {
+      const failure = yield* Models.validate({ models, settings }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentModelError");
+      expect(failure.message).toContain("openai/not-a-nested-model");
+    });
+  });
 });
 
 describe("Models surface", () => {

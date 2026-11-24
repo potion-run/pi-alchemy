@@ -1,16 +1,22 @@
 /// <reference types="@cloudflare/workers-types" />
 
+// oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { describe, expect, it } from "@effect/vitest";
 import { type ActionLike, Stack } from "alchemy";
 import * as Output from "alchemy/Output";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Order from "effect/Order";
+import * as Predicate from "effect/Predicate";
 import * as Records from "effect/Record";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as S from "effect/String";
 import { expectTypeOf } from "vitest";
 import {
   AGENT_WORKER_COMPATIBILITY_DATE,
@@ -374,6 +380,208 @@ describe("CloudflareAgentWorker", () => {
     expectTypeOf<ChatEnv["SESSIONS"]>().toEqualTypeOf<DurableObjectNamespace<Session>>();
     expectTypeOf<ChatEnv["OPENAI_API_KEY"]>().toEqualTypeOf<string>();
   });
+});
+
+const classFirst = Arbitrary.schema(Schema.Literals(["A", "z", "_", "$"]));
+
+const classRest = Arbitrary.schema(Schema.Literals(["A", "z", "0", "9", "_", "$"]));
+
+const bindingFirst = Arbitrary.schema(Schema.Literals(["A", "Z", "z"]));
+
+const bindingRest = Arbitrary.schema(Schema.Literals(["A", "z", "0", "9", "_"]));
+
+/** A string that starts with a legal identifier character, so the pattern's first-class rule holds by construction. */
+const identifier = (first: Arbitrary.Arbitrary<string>, rest: Arbitrary.Arbitrary<string>) =>
+  first.pipe(
+    Arbitrary.flatMap((head) =>
+      Arbitrary.array(rest, { maxLength: 4 }).pipe(
+        Arbitrary.map((tail) => `${head}${Arr.join(tail, "")}`),
+      ),
+    ),
+  );
+
+const className = identifier(classFirst, classRest);
+
+const binding = identifier(bindingFirst, bindingRest);
+
+/** A secret name that can neither be the namespace binding nor a reserved binding. */
+const secretName = Arbitrary.array(Arbitrary.schema(Schema.Literals(["A", "z", "0", "9", "_"])), {
+  maxLength: 4,
+}).pipe(Arbitrary.map((tail) => `S${Arr.join(tail, "")}`));
+
+const blankMain = Arbitrary.array(Arbitrary.schema(Schema.Literals(["", " ", "\t", "\n", "\r"])), {
+  minLength: 1,
+  maxLength: 4,
+}).pipe(Arbitrary.map((parts) => Arr.join(parts, "")));
+
+describe("AgentWorker name validation", () => {
+  it.effect("accepts every class name that is a JavaScript identifier", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        className,
+        (name) =>
+          Effect.gen(function* () {
+            const { stack } = fakeStack();
+
+            const exit = yield* AgentWorker("Agent", {
+              main: "./src/worker.ts",
+              className: name,
+              validateModels: false,
+              declare: declared,
+            }).pipe(Effect.provideService(Stack, stack), Effect.exit);
+
+            return Exit.isSuccess(exit);
+          }),
+        { runs: 50, seed: "worker class name" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+  it.effect("names the class name it refuses", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        className,
+        (name) =>
+          Effect.gen(function* () {
+            const { stack } = fakeStack();
+            const invalid = `1${name}`;
+
+            const failure = yield* AgentWorker("Agent", {
+              main: "./src/worker.ts",
+              className: invalid,
+              validateModels: false,
+              declare: declared,
+            }).pipe(Effect.provideService(Stack, stack), Effect.flip);
+
+            return (
+              Predicate.isTagged(failure, "AgentWorkerError") &&
+              S.includes(invalid)(failure.message)
+            );
+          }),
+        { runs: 50, seed: "worker refused class name" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+  it.effect("files the namespace under the binding it was given", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        binding,
+        (name) =>
+          Effect.gen(function* () {
+            const { stack } = fakeStack();
+
+            const props = yield* AgentWorker("Agent", {
+              main: "./src/worker.ts",
+              className: "AgentObject",
+              binding: name,
+              validateModels: false,
+              declare: declared,
+            }).pipe(Effect.provideService(Stack, stack));
+
+            return props.env[name] !== undefined && Records.keys(props.env).length === 1;
+          }),
+        { runs: 50, seed: "worker binding name" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+  it.effect("binds every generated secret under its own name", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        Arbitrary.array(secretName, { maxLength: 3 }).pipe(Arbitrary.map(Arr.dedupe)),
+        (names) =>
+          Effect.gen(function* () {
+            const { stack } = fakeStack();
+
+            const secrets = Records.fromEntries(
+              Arr.map(names, (name) => [name, { value: `v-${name}` }]),
+            );
+
+            const props = yield* AgentWorker("Agent", {
+              main: "./src/worker.ts",
+              className: "AgentObject",
+              secrets,
+              validateModels: false,
+              declare: declared,
+            }).pipe(Effect.provideService(Stack, stack));
+
+            const bound = Arr.every(names, (name) => {
+              const value = props.env[name];
+
+              return (
+                value !== undefined &&
+                Redacted.isRedacted(value) &&
+                Redacted.value(value) === `v-${name}`
+              );
+            });
+
+            return bound && Records.keys(props.env).length === names.length + 1;
+          }),
+        { runs: 50, seed: "worker secret names" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+  it.effect("refuses a secret that would take the namespace's name", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        binding,
+        (name) =>
+          Effect.gen(function* () {
+            const { stack } = fakeStack();
+
+            const failure = yield* AgentWorker("Agent", {
+              main: "./src/worker.ts",
+              className: "AgentObject",
+              binding: name,
+              secrets: { [name]: { value: "not-a-namespace" } },
+              validateModels: false,
+              declare: declared,
+            }).pipe(Effect.provideService(Stack, stack), Effect.flip);
+
+            return (
+              Predicate.isTagged(failure, "AgentWorkerError") && S.includes(name)(failure.message)
+            );
+          }),
+        { runs: 50, seed: "worker reserved secret" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+  it.effect("refuses an entry module that is only whitespace", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        blankMain,
+        (main) =>
+          Effect.gen(function* () {
+            const { stack } = fakeStack();
+
+            const failure = yield* AgentWorker("Agent", {
+              main,
+              className: "AgentObject",
+              validateModels: false,
+              declare: declared,
+            }).pipe(Effect.provideService(Stack, stack), Effect.flip);
+
+            return Predicate.isTagged(failure, "AgentWorkerError");
+          }),
+        { runs: 50, seed: "worker blank main" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
 });
 
 describe("root barrel", () => {

@@ -1,9 +1,11 @@
+// oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { DurableObjectSqliteStorage } from "@earendil-works/chord/sqlite/cloudflare";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -12,6 +14,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import { AgentHost } from "../src/AgentHost.ts";
@@ -633,4 +636,57 @@ describe("CloudflareHost", () => {
       expect(stored).toBe(secondAt);
     }).pipe(Effect.provide(CloudflareHost(fake.state)));
   });
+});
+
+/** `setAlarm` deadlines, in the order the host wrote them. */
+const setTimes = (calls: ReadonlyArray<AlarmCall>): ReadonlyArray<number> =>
+  Arr.flatMap(calls, (call) => (call.kind === "set" ? [call.at] : []));
+
+/** A sleep no sooner than the recovery heartbeat, so the fallback can never be the earliest deadline. */
+const sleepOffsets = Arbitrary.schema(
+  Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 60_000, maximum: 604_800_000 }))),
+);
+
+describe("CloudflareHost alarm deadlines", () => {
+  it.effect("arms every committed sleep and never books a deadline in the past", () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(
+        sleepOffsets,
+        (offset) => {
+          const fake = makeState();
+          // oxlint-disable-next-line effecttsgo/global-date -- the alarm is a platform wall-clock deadline, so the property reads the clock the host and the Harness read.
+          const now = Date.now();
+          const at = now + offset;
+
+          return Effect.scoped(
+            Effect.gen(function* () {
+              const agent = yield* PiDurable({ models, registry: makeRegistry() });
+
+              const conversation = yield* Effect.promise(() =>
+                agent.harness.root(BACKGROUND_CONTEXT),
+              );
+
+              yield* Effect.promise(() =>
+                conversation.commit(
+                  (tx) => tx.createTask(Sleep, { at }, { ownership: { kind: "conversation" } }),
+                  BACKGROUND_CONTEXT,
+                ),
+              );
+              yield* agent.resume;
+
+              const written = setTimes(fake.calls);
+
+              return (
+                Arr.some(written, (deadline) => deadline <= at) &&
+                Arr.every(written, (deadline) => deadline > now)
+              );
+            }).pipe(Effect.provide(CloudflareHost(fake.state))),
+          );
+        },
+        { runs: 8, seed: "alarm writes the committed sleep" },
+      );
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
 });

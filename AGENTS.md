@@ -145,6 +145,9 @@ assertions on our own internals.
   shared `conversationId`) and on the seam's behaviour (typed failures, a
   closed Harness). A test that only proves a function was called is not a test.
 - A fix earns a test only when it closes a real behavioural gap.
+- `pnpm test:e2e` drives the sandbox adapters against real E2B and Daytona
+  sandboxes. It is opt-in (`E2B_API_KEY`, `DAYTONA_API_KEY`), skipped without a
+  key, and excluded from `pnpm test`; neither provider has an emulator.
 
 ## Publishing
 

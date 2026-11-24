@@ -6,7 +6,8 @@ export default defineConfig({
     include: ["test/**/*.test.ts"],
     // The workerd suite needs `cloudflare:test`, which only loads under
     // `vitest.cloudflare.config.ts`; `pnpm test:cloudflare` runs it.
-    exclude: [...configDefaults.exclude, "test/Cloudflare.runtime.test.ts"],
+    // The live sandbox suites need real API keys; `pnpm test:e2e` runs them.
+    exclude: [...configDefaults.exclude, "test/Cloudflare.runtime.test.ts", "test/e2e/**"],
     testTimeout: 30_000,
     hookTimeout: 30_000,
   },
