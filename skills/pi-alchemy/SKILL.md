@@ -15,13 +15,13 @@ Do not open a second `Harness` beside the host's. One host, one conversation, on
 
 ## Choose the host
 
-| Where the agent runs        | Host                                                                                                              |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| A test or local script      | `MemoryHost()`                                                                                                    |
-| A Cloudflare Durable Object | `CloudflareAgentSession(ctx, Assistant)` (preferred) or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
-| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                 |
+| Where the agent runs        | Host                                                                                                                                                                         |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A test or local script      | `MemoryHost()`                                                                                                                                                               |
+| A Cloudflare Durable Object | `CloudflareAgentObject(Assistant, { config, fetch })` (preferred), or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
+| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                            |
 
-`CloudflareAgentSession` opens the host, acquires the agent, and arms the object's alarm once. Keep its scope for the object's lifetime.
+`CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies only `config(env)` and `fetch`. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
 
 ```ts
 const Assistant = Agent.define("Assistant", { models });
@@ -119,6 +119,19 @@ submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft }, hea
 
 For a view that is always live, prefer `agentClient` + `resumableConversation` in an Effect fiber (`Stream.mapAccum` the frames) over a pull atom. Provide the client or atoms once, at module scope or in the app's root layer. Do not create one per render.
 
+## CLI and MCP
+
+Publish only calls that return once:
+
+```ts
+const cli = agentCli(url, { expose: ["Submit", "Submission.wait", "Entries.list"], headers });
+const mcp = agentMcp(agent, { expose: ["Submit", "Submission.status", "Entries.list"] });
+```
+
+Both reject a stream tag at construction with a message naming the one-shot calls. CLI prints JSON; MCP returns an encoded error result rather than throwing. Do not add a second agent protocol for a terminal or an MCP host.
+
+For a non-Effect client, `agentHttpApi(group, { agent, expose })` from `/AgentHttpApi` maps the same one-shot calls to POST JSON endpoints and returns `{ handler, document, dispose }`, where `document` is the OpenAPI spec. It runs through the same in-process handlers, so `authorize` sees the HTTP headers. Streams stay on `AgentApi`.
+
 ## Give the agent tools
 
 Pick the bridge that matches where the domain lives:
@@ -170,7 +183,18 @@ export type AgentEnv = CloudflareAgentEnv<typeof Chat>;
 
 `CloudflareAgentWorker` is curried so the class and the `binding`/`secrets` keys are both inferred. It imports `@alchemy.run/cloudflare` at runtime, so it ships from `/CloudflareAgentWorker`, outside the barrel, and that peer is optional for everyone else. `env` is alchemy's `Cloudflare.InferEnv` (`CloudflareAgentEnv<typeof Chat>`): `env.SESSIONS` is a `DurableObjectNamespace<Session>`, and the app writes no `env as never`.
 
+## Test controls
+
+Use `MemoryHost({ now, setTimer, readOnly })` for deterministic sleeps and viewer tests. The default `MemoryHost()` behavior is unchanged; never reach into Harness internals to drive a clock.
+
 ## Verify
+
+Before a deploy, run the model lock over the definition; it needs no host:
+
+```ts
+const problems = yield * Agent.verify(Assistant);
+if (problems.length > 0) throw new Error(problems.map((p) => p.message).join("\n"));
+```
 
 ```sh
 pnpm check     # lint, format, typecheck, typed diagnostics

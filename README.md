@@ -31,9 +31,12 @@ Two halves, the same seam alchemy uses for its own integrations:
   init-time layer. One host serves one definition: a second, different
   definition fails with `AgentHostConflict` instead of silently sharing the
   first Harness. Anonymous `PiDurable({ models })` callers keep the legacy
-  first-wins behavior, so existing code is unchanged;
+  first-wins behavior, so existing code is unchanged. `Agent.verify(Assistant)`
+  runs the deploy-time model lock over a definition and returns every problem
+  as a typed `AgentError[]`; it opens no host;
 - `MemoryHost()` and `CloudflareHost(state)` / `CloudflareAlarm(state, config)` —
-  the process hosts;
+  the process hosts. `MemoryHost({ now, setTimer, readOnly })` adds deterministic
+  clock/timer controls and a read-only viewer without changing the default;
 - `Models.fromSecrets({ providers })` and `Models.validate({ models, settings })` from
   `/Models` (re-exported by `/ModelLock`; the root barrel exposes the same
   `Models`) — pi-ai models from the secrets alchemy provisioned (an unknown or
@@ -81,8 +84,21 @@ Two halves, the same seam alchemy uses for its own integrations:
   `env` through `CloudflareAgentEnv<typeof Chat>` (`Cloudflare.InferEnv`), so
   the app writes no `env as never`. The subpath carries the optional
   `@alchemy.run/cloudflare` peer;
-- `CloudflareAgentSession(state, config)` from `/Cloudflare` — opens the host,
+- `CloudflareAgentSession(state, definition)` from `/Cloudflare` — opens the host,
   acquires the agent, and arms the object's single alarm in one scoped effect;
+- `CloudflareAgentObject(Assistant, options)` from `/CloudflareAgentObject` — the
+  Durable Object class itself: config from `env`, `CloudflareAgentSession` inside
+  `blockConcurrencyWhile`, the scope and alarm kept for the object's lifetime,
+  and a failed Harness resetting the object by default. The app supplies only
+  `fetch`;
+- `agentCli(url, { expose })` from `/AgentCli` and `agentMcp(agent | url,
+  { expose })` from `/AgentMcp` — one-shot calls as a terminal and as MCP tools.
+  Stream tags are rejected at construction; CLI and MCP never publish a call
+  that cannot return once;
+- `agentHttpApi(group, { agent, expose })` from `/AgentHttpApi` — the same
+  one-shot calls as a REST/OpenAPI facade over plain HTTP JSON, with typed
+  status mapping and `authorize` preserved. Streams are rejected at
+  construction;
 - `Registry.fromRpcGroup({ apiName, group, client, expose })` from `/Domain` —
   tools for an Api reached over a network client, for an agent that runs in its
   own Worker (where `DomainAi.toToolkit`'s in-process client does not apply);
@@ -99,6 +115,13 @@ through, and the example leaves it unset because it ships no adapter.
 Rivet actors are the remaining host follow-up. The Cloudflare host also has a
 real-Workerd runtime test (`pnpm test:cloudflare`) and a Quint model of its
 seam (`pnpm verify:seam`).
+
+## Test controls
+
+`MemoryHost({ now, setTimer, readOnly })` makes sleep, scheduling, and viewer
+tests deterministic: pass a fake clock and timer, or open the Harness read-only
+and assert that a write fails while reads still work. With no options the host
+behaves exactly as before.
 
 ## Testing
 
@@ -449,6 +472,46 @@ export class Session extends DurableObject<Env> {
     await Effect.runPromise((await this.#session).alarm);
   }
 }
+```
+
+## Objects, CLI, MCP
+
+The Durable Object ceremony is one class factory; the app writes only the HTTP
+surface and the env-derived config:
+
+```typescript
+import { CloudflareAgentObject } from "@potion.run/pi-alchemy/CloudflareAgentObject";
+
+export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, {
+  config: (env) =>
+    Effect.map(Models.fromSecrets({ providers: { openai: env.OPENAI_API_KEY } }), (models) => ({
+      ...Assistant.config,
+      models,
+    })),
+  fetch: async (request, { session }) => (await handlerFor(session.agent)).handler(request),
+}) {}
+```
+
+The constructor opens the host and arms the object's single alarm; `alarm()`
+delegates to the session, and a failed Harness calls `ctx.abort` unless
+`onHarnessClosed` replaces it.
+
+Publish the same one-shot surface to a terminal or an MCP client. Nothing is
+exposed by default, and a stream tag fails construction instead of being
+silently dropped:
+
+```typescript
+import { agentCli } from "@potion.run/pi-alchemy/AgentCli";
+import { agentMcp } from "@potion.run/pi-alchemy/AgentMcp";
+
+const cli = agentCli("https://app.example/api/agent", {
+  expose: ["Submit", "Submission.wait", "Entries.list", "Conversations.list"],
+  headers: { authorization: `Bearer ${token}` },
+});
+
+const mcp = agentMcp(agent, {
+  expose: ["Submit", "Submission.status", "Entries.list"],
+});
 ```
 
 ## Agent convention

@@ -59,6 +59,8 @@ has not run: `pnpm install`.
 - `src/<PascalCase>.ts` — one concern per module, named for the thing it
   exports (`PiDurable.ts`, `Agent.ts`, `AgentHost.ts`, `AgentApi.ts`).
   `Protocol.ts` holds the wire schemas `agentHttp` and `AgentApi` share.
+  Platform surfaces stay out of the barrel and ship from subpaths:
+  `CloudflareAgentObject.ts`, `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so

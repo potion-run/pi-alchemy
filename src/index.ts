@@ -71,7 +71,7 @@ export {
 
 export { agentHttp } from "./Http.ts";
 
-export { MemoryHost } from "./MemoryHost.ts";
+export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
 
 export { Models, type ModelLockOptions } from "./ModelLock.ts";
 

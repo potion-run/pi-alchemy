@@ -1,6 +1,9 @@
 # Agent definition plan (handover)
 
-Status: proposed. No implementation has started; this file is the handover artifact.
+Status: core (Phases 1–3) and DX-1–DX-7 plus DX-10 are implemented and green.
+DX-8 (telemetry preset) and DX-9 (WebSocket live reads) remain open; Phase 4
+(Rivet) still needs the owner sign-off AGENTS.md requires. This file remains the
+handover artifact.
 
 Audience: the next coding agent. Read `AGENTS.md` first — it is the repository law and this plan assumes it. Then read `README.md`, `src/AgentHost.ts`, `src/PiDurable.ts`, `src/MemoryHost.ts`, `src/Cloudflare.ts`, and the tests named below.
 
@@ -760,6 +763,10 @@ const problems = yield * Agent.verify(Assistant);
 
 ### 16.8 DX-8: Telemetry preset
 
+Status: open. `AgentConfig.telemetry` and `onReport` already flow through every
+host, so an app can supply an adapter today; this item is the deploy-time preset
+and a recording-adapter test, and any new Axiom/OTLP peer needs owner sign-off.
+
 **Goal:** give the deployed agent the same observability story Domain's spans/metrics give a model: submissions, runs, tasks, failures, and correlation by the client's `commandId`.
 
 ```ts
@@ -782,6 +789,9 @@ CloudflareAgentWorker(..., {
 **Gate:** `pnpm check && pnpm test && pnpm build`. Any new Axiom/OTLP peer or exact pin needs owner sign-off under `AGENTS.md`.
 
 ### 16.9 DX-9: WebSocket live reads
+
+Status: open. The typed HTTP client, in-process client, and resumable watch are
+in place; the WebSocket transport and the Cloudflare upgrade path are not.
 
 **Goal:** copy `Domain.protocolWebSocket`: calls over HTTP, each live read over a WebSocket, so a Cloudflare object can hibernate between pushes and a client can resume from a cursor.
 
