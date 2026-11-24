@@ -61,18 +61,16 @@ describe("AgentApi.clientInProcess", () => {
           const client = yield* Api.clientInProcess(agent).pipe(Effect.provide(SessionLive));
 
           const failure = yield* client
-            .Submit({
-              conversationId: agent.conversationId,
-              draft: {
-                type: "write",
-                entry: { kind: "app.note", data: { text: "never" } },
-              },
+            .conversation(agent.conversationId)
+            .submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text: "never" } },
             })
             .pipe(Effect.flip);
 
           expect(failure._tag).toBe("Unauthorized");
 
-          const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+          const page = yield* client.conversation(agent.conversationId).entries();
           expect(page.items).toStrictEqual([]);
         }),
       ),
@@ -87,15 +85,12 @@ describe("AgentApi.clientInProcess", () => {
             const writer = yield* AgentApi.Client;
             const reader = yield* AgentApi.Client;
 
-            yield* writer.Submit({
-              conversationId: agent.conversationId,
-              draft: {
-                type: "write",
-                entry: { kind: "app.note", data: { text: "shared" } },
-              },
+            yield* writer.conversation(agent.conversationId).submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text: "shared" } },
             });
 
-            const page = yield* reader.Entries.list({ conversationId: agent.conversationId });
+            const page = yield* reader.conversation(agent.conversationId).entries();
             expect(page.items[0]?.data).toStrictEqual({ text: "shared" });
           }).pipe(Effect.provide(AgentApi.layerClientInProcess(agent)));
         }),

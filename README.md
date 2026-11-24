@@ -82,10 +82,11 @@ Two halves, the same seam alchemy uses for its own integrations:
   `Conversation.configure`, `Conversation.watch`/`Conversations.watch`, the
   live task graph, and paged entries. `AgentApi.client` takes any protocol
   (`agentProtocolHttp(url)`, `agentProtocolInProcess(agent)`), and
-  `clientHttp`/`clientInProcess`/`layerClient*` provide one; the client is
-  callable by tag (for a tool bridge) and grouped by resource
-  (`client.Submission.wait`), with `client.conversation(id)` binding a
-  conversation. `CreateConversation`/`ForkConversation` take a `commandId`, so
+  `clientHttp`/`clientInProcess`/`layerClient*` provide one. Host-wide calls
+  sit on the client (`client.Conversations.list`, `client.CreateConversation`),
+  a conversation's calls hang off `client.conversation(id)` (there is no
+  payload repeating its id), and the root signature `client("Submit", payload)`
+  is the flat form atoms and a tool bridge consume. `CreateConversation`/`ForkConversation` take a `commandId`, so
   a retry returns the first result instead of a second conversation;
   `resumableConversation(bound, {}, options)` reconnects a dropped watch from
   the newest entry it has seen; `makeAgentAtoms(api, protocol)` is the same

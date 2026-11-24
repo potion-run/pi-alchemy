@@ -168,10 +168,9 @@ export function usePiSession(
               Effect.provide(FetchHttpClient.layer),
             );
 
-            return yield* client.Entries.list(
-              { conversationId, ...query, take: limit },
-              callOptions,
-            );
+            return yield* client
+              .conversation(conversationId)
+              .entries({ ...query, take: limit }, callOptions);
           }),
         ),
       ),
@@ -443,7 +442,7 @@ export function usePiSession(
               Effect.provide(FetchHttpClient.layer),
             );
 
-            return yield* client.Submission.wait({ conversationId, submissionId }, callOptions);
+            return yield* client.conversation(conversationId).wait(submissionId, callOptions);
           }),
         ),
       ),

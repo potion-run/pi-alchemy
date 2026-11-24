@@ -62,7 +62,7 @@ describe("AgentApi.make", () => {
           expect(found).toBe("found:a");
 
           // The agent's own calls are still there: one client, one surface.
-          const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+          const page = yield* client.conversation(agent.conversationId).entries();
 
           expect(page.items).toStrictEqual([]);
         }),

@@ -350,9 +350,7 @@ describe("agentObject", () => {
           Effect.provideService(HttpClient.HttpClient, objectClient(core.fetch)),
         );
 
-        const listed = yield* client.Entries.list({
-          conversationId: core.session.agent.conversationId,
-        });
+        const listed = yield* client.conversation(core.session.agent.conversationId).entries();
 
         expect(listed.items).toStrictEqual([]);
 

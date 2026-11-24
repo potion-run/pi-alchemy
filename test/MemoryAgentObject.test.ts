@@ -56,9 +56,7 @@ describe("MemoryAgentObject", () => {
             Effect.provideService(HttpClient.HttpClient, objectClient(core.fetch)),
           );
 
-          const listed = yield* client.Entries.list({
-            conversationId: core.session.agent.conversationId,
-          });
+          const listed = yield* client.conversation(core.session.agent.conversationId).entries();
 
           expect(listed.items).toStrictEqual([]);
 
@@ -97,9 +95,10 @@ describe("MemoryAgentObject", () => {
           webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => pair.client),
         });
 
-        const first = yield* client.Conversation.watch({
-          conversationId: core.session.agent.conversationId,
-        }).pipe(Stream.take(1), Stream.runHead);
+        const first = yield* client
+          .conversation(core.session.agent.conversationId)
+          .watch()
+          .pipe(Stream.take(1), Stream.runHead);
 
         expect(Option.isSome(first)).toBe(true);
         expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");

@@ -95,18 +95,17 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const accepted = yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "test-write-1",
-          draft: {
+        const accepted = yield* client.conversation(agent.conversationId).submit(
+          {
             type: "write",
             entry: { kind: "app.note", data: { text: "hello from the client" } },
           },
-        });
+          { commandId: "test-write-1" },
+        );
 
         expect(accepted.conversationId).toBe(agent.conversationId);
 
-        const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+        const page = yield* client.conversation(agent.conversationId).entries();
 
         expect(page.items[0]?.kind).toBe("app.note");
         expect(page.items[0]?.data).toStrictEqual({ text: "hello from the client" });
@@ -119,9 +118,10 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const first = yield* client.Conversation.watch({
-          conversationId: agent.conversationId,
-        }).pipe(Stream.take(1), Stream.runHead);
+        const first = yield* client
+          .conversation(agent.conversationId)
+          .watch()
+          .pipe(Stream.take(1), Stream.runHead);
 
         expect(Option.isSome(first)).toBe(true);
         expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
@@ -190,7 +190,7 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const failure = yield* client.Entries.list({ conversationId: 999_999 }).pipe(Effect.flip);
+        const failure = yield* client.conversation(999_999).entries().pipe(Effect.flip);
 
         expect(failure._tag).toBe("AgentApiError");
         expect("message" in failure ? failure.message : "").toContain("Fix:");
@@ -220,32 +220,30 @@ describe("AgentApi", () => {
 
         const authorized = { headers: { "x-actor": "alice" } };
 
-        const accepted = yield* client.Submit(
-          {
-            conversationId: agent.conversationId,
-            commandId: "authorized-write",
-            draft: { type: "write", entry: { kind: "app.note", data: { text: "authorized" } } },
-          },
-          authorized,
-        );
+        const accepted = yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "authorized" } } },
+            { ...authorized, commandId: "authorized-write" },
+          );
 
         expect(accepted.conversationId).toBe(agent.conversationId);
         expect(seen).toContain("Submit:alice");
 
         const refused = yield* client
-          .Submit({
-            conversationId: agent.conversationId,
-            commandId: "refused-write",
-            draft: { type: "write", entry: { kind: "app.note", data: { text: "refused" } } },
-          })
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "refused" } } },
+            { commandId: "refused-write" },
+          )
           .pipe(Effect.flip);
 
         expect(refused._tag).toBe("Unauthorized");
 
-        const watch = yield* client.Conversation.watch(
-          { conversationId: agent.conversationId },
-          authorized,
-        ).pipe(Stream.take(1), Stream.runHead);
+        const watch = yield* client
+          .conversation(agent.conversationId)
+          .watch({}, authorized)
+          .pipe(Stream.take(1), Stream.runHead);
 
         expect(Option.isSome(watch) ? watch.value.kind : undefined).toBe("snapshot");
 
@@ -264,16 +262,14 @@ describe("AgentApi", () => {
         expect(seen).toContain("Activity.watch:alice");
         expect(seen).toContain("Conversations.list:alice");
 
-        const refusedWatch = yield* client.Conversation.watch({
-          conversationId: agent.conversationId,
-        }).pipe(Stream.runDrain, Effect.flip);
+        const refusedWatch = yield* client
+          .conversation(agent.conversationId)
+          .watch()
+          .pipe(Stream.runDrain, Effect.flip);
 
         expect(refusedWatch._tag).toBe("Unauthorized");
 
-        const page = yield* client.Entries.list(
-          { conversationId: agent.conversationId },
-          authorized,
-        );
+        const page = yield* client.conversation(agent.conversationId).entries({}, authorized);
 
         expect(page.items[0]?.kind).toBe("app.note");
       }),
@@ -290,16 +286,13 @@ describe("AgentApi", () => {
           entry: { kind: "app.note", data: { text: "acknowledged" } },
         };
 
-        const accepted = yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "acknowledge-1",
-          draft,
-        });
+        const accepted = yield* client
+          .conversation(agent.conversationId)
+          .submit(draft, { commandId: "acknowledge-1" });
 
-        const status = yield* client.Submission.status({
-          conversationId: agent.conversationId,
-          submissionId: accepted.submissionId,
-        });
+        const status = yield* client
+          .conversation(agent.conversationId)
+          .status(accepted.submissionId);
 
         expect(status.id).toBe(accepted.submissionId);
         expect(status.conversationId).toBe(agent.conversationId);
@@ -307,36 +300,33 @@ describe("AgentApi", () => {
         expect(status.status).toBe("done");
         expect(status.entry).toBeDefined();
 
-        const settled = yield* client.Submission.wait({
-          conversationId: agent.conversationId,
-          submissionId: accepted.submissionId,
-        });
+        const settled = yield* client
+          .conversation(agent.conversationId)
+          .wait(accepted.submissionId);
 
         expect(settled.status).toBe("done");
         expect(settled.entry).toBe(status.entry);
 
-        const retried = yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "acknowledge-1",
-          draft,
-        });
+        const retried = yield* client
+          .conversation(agent.conversationId)
+          .submit(draft, { commandId: "acknowledge-1" });
 
         expect(retried.submissionId).toBe(accepted.submissionId);
 
-        const missing = yield* client.Submission.wait({
-          conversationId: agent.conversationId,
-          submissionId: 999_999,
-        }).pipe(Effect.flip);
+        const missing = yield* client
+          .conversation(agent.conversationId)
+          .wait(999_999)
+          .pipe(Effect.flip);
 
         expect(missing._tag).toBe("AgentApiError");
         expect(missing.message).toContain("Fix:");
 
         const elsewhere = yield* client.CreateConversation({ commandId: "acknowledge-elsewhere" });
 
-        const foreign = yield* client.Submission.status({
-          conversationId: elsewhere.conversationId,
-          submissionId: accepted.submissionId,
-        }).pipe(Effect.flip);
+        const foreign = yield* client
+          .conversation(elsewhere.conversationId)
+          .status(accepted.submissionId)
+          .pipe(Effect.flip);
 
         expect(foreign._tag).toBe("AgentApiError");
       }),
@@ -358,18 +348,20 @@ describe("AgentApi", () => {
 
         expect(distinctA.conversationId).not.toBe(distinctB.conversationId);
 
-        yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "fork-entry-1",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "one" } } },
-        });
-        yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "fork-entry-2",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "two" } } },
-        });
+        yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "one" } } },
+            { commandId: "fork-entry-1" },
+          );
+        yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "two" } } },
+            { commandId: "fork-entry-2" },
+          );
 
-        const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+        const page = yield* client.conversation(agent.conversationId).entries();
         const firstEntry = page.items[0]?.id;
         const secondEntry = page.items[1]?.id;
 
@@ -430,10 +422,8 @@ describe("AgentApi", () => {
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
         const failure = yield* client
-          .Submit({
-            conversationId: agent.conversationId,
-            draft: { type: "write", entry: { kind: "app.note", data: { text: "never" } } },
-          })
+          .conversation(agent.conversationId)
+          .submit({ type: "write", entry: { kind: "app.note", data: { text: "never" } } })
           .pipe(Effect.exit);
 
         expect(Exit.isFailure(failure)).toBe(true);
@@ -464,11 +454,12 @@ describe("AgentApi", () => {
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "traced-submit",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "traced" } } },
-        });
+        yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "traced" } } },
+            { commandId: "traced-submit" },
+          );
 
         expect(Arr.some(spans, (name) => S.includes("submit")(S.toLowerCase(name)))).toBe(true);
       }),
@@ -496,46 +487,41 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const initial = yield* client.Agent.get({ conversationId: agent.conversationId });
+        const initial = yield* client.conversation(agent.conversationId).get();
 
         expect(initial.model).toBeUndefined();
         expect(initial.thinkingLevel).toBe("off");
         expect(initial.tools).toStrictEqual(["Lookup"]);
 
-        const configured = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          model: { provider: "test", modelId: "test-model" },
-          thinkingLevel: "high",
-        });
+        const configured = yield* client
+          .conversation(agent.conversationId)
+          .configure({ model: { provider: "test", modelId: "test-model" }, thinkingLevel: "high" });
 
         expect(configured.model).toStrictEqual({ provider: "test", modelId: "test-model" });
         expect(configured.thinkingLevel).toBe("high");
 
-        const read = yield* client.Agent.get({ conversationId: agent.conversationId });
+        const read = yield* client.conversation(agent.conversationId).get();
 
         expect(read.model).toStrictEqual({ provider: "test", modelId: "test-model" });
         expect(read.thinkingLevel).toBe("high");
 
-        const partial = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          thinkingLevel: "low",
-        });
+        const partial = yield* client
+          .conversation(agent.conversationId)
+          .configure({ thinkingLevel: "low" });
 
         expect(partial.model).toStrictEqual({ provider: "test", modelId: "test-model" });
         expect(partial.thinkingLevel).toBe("low");
 
-        const clearedModel = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          model: null,
-        });
+        const clearedModel = yield* client
+          .conversation(agent.conversationId)
+          .configure({ model: null });
 
         expect(clearedModel.model).toBeUndefined();
         expect(clearedModel.thinkingLevel).toBe("low");
 
-        const clearedLevel = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          thinkingLevel: null,
-        });
+        const clearedLevel = yield* client
+          .conversation(agent.conversationId)
+          .configure({ thinkingLevel: null });
 
         expect(clearedLevel.thinkingLevel).toBe("off");
       }),

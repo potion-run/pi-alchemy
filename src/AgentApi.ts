@@ -479,7 +479,19 @@ type UnionToIntersection<U> = (U extends unknown ? (u: U) => void : never) exten
   ? I
   : never;
 
-/** One branch of a nested client: `"Submission.wait"` becomes `{ Submission: { wait } }`. */
+/**
+ * The calls that belong to one conversation. They live on
+ * `client.conversation(id)`, never on the bare client, so there is exactly one
+ * way to reach a conversation and no payload repeats its id.
+ */
+type ConversationScopedTag =
+  | "Submit"
+  | `Submission.${string}`
+  | `Agent.${string}`
+  | `Conversation.${string}`
+  | `Entries.${string}`;
+
+/** One branch of a nested client: `"Conversation.watch"` becomes `{ Conversation: { watch } }`. */
 type NestTag<Tag extends string, Call> = Tag extends `${infer Head}.${infer Rest}`
   ? { readonly [K in Head]: NestTag<Rest, Call> }
   : { readonly [K in Tag]: Call };
@@ -489,9 +501,17 @@ type CallOf<R extends Rpc.Any> = RpcClientTypes.RpcClient.From<
   RpcClientError.RpcClientError
 >[R["_tag"]];
 
-/** The calls grouped by the thing they read, as alchemy's `ApiClient` groups a domain Api. */
+/**
+ * The calls grouped by the thing they read, as alchemy's `ApiClient` groups a
+ * domain Api. A conversation's own calls are not here: they hang off
+ * `conversation(id)`.
+ */
 type NestedClient<Rpcs extends Rpc.Any> = UnionToIntersection<
-  Rpcs extends infer R extends Rpc.Any ? NestTag<R["_tag"], CallOf<R>> : never
+  Rpcs extends infer R extends Rpc.Any
+    ? R["_tag"] extends ConversationScopedTag
+      ? never
+      : NestTag<R["_tag"], CallOf<R>>
+    : never
 >;
 
 /** The flat, callable shape of an agent client: every call by tag, at the root. */
@@ -501,9 +521,10 @@ type FlatClient<Rpcs extends Rpc.Any> = RpcClientTypes.RpcClient.Flat<
 >;
 
 /**
- * The typed client of an agent Api: every call by tag (the flat form a tool
- * bridge consumes), the same calls grouped by resource (`client.Submission.wait`),
- * and `conversation(id)` for a client bound to one conversation.
+ * The typed client of an agent Api: the host-wide calls grouped by resource
+ * (`client.Conversations.list`, `client.CreateConversation`), `conversation(id)`
+ * for one conversation's calls, and every call by tag as the root signature
+ * (`client("Submit", payload)`) — the flat form atoms and a tool bridge consume.
  */
 export type AgentClient<Rpcs extends Rpc.Any = AgentRpcs> = FlatClient<Rpcs> &
   NestedClient<Rpcs> &
@@ -535,6 +556,12 @@ interface VoidCallOverrides {
   };
 }
 
+/** What `submit` accepts: per-call headers plus the retry key. */
+export interface AgentSubmitOptions extends AgentCallOptions {
+  /** Becomes the submission's durable `requestId`, so a retry is idempotent. */
+  readonly commandId?: string;
+}
+
 /** What one conversation needs: the same calls, without a `conversationId` in any payload. */
 export interface AgentConversation {
   /** The conversation every call on this client targets. */
@@ -542,7 +569,7 @@ export interface AgentConversation {
   /** Admit one submission. `commandId` becomes the durable `requestId`, so a retry is idempotent. */
   readonly submit: (
     draft: SubmissionDraft,
-    options?: AgentCallOptions,
+    options?: AgentSubmitOptions,
   ) => Effect.Effect<Accepted, AgentClientFailure>;
   /** Read the durable record of one submission. */
   readonly status: (
@@ -694,13 +721,16 @@ type TaggedCalls<Rpcs extends Rpc.Any> = RpcClientTypes.RpcClient<
   RpcClientError.RpcClientError
 >;
 
-/**
- * Attach `conversation(id)` and the resource-nested calls to the two clients
- * `RpcClient.make` gives: the callable flat client, and the record keyed by tag.
- */
+/** The conversation-scoped tags, read at runtime from the group's own keys. */
+const SCOPED_TAG = /^(Submit$|Submission\.|Agent\.|Conversation\.|Entries\.)/;
+
 /** The calls whose payload is optional or absent, and therefore never a value the caller passes. */
 const VOID_CALLS = new Set(["Activity.watch", "Conversations.list", "Conversations.watch"]);
 
+/**
+ * Attach `conversation(id)` and the host-wide calls to the two clients
+ * `RpcClient.make` gives: the callable flat client, and the record keyed by tag.
+ */
 const clientFromCalls = <Rpcs extends Rpc.Any>(
   flat: FlatCall<Rpcs>,
   calls: TaggedCalls<Rpcs>,
@@ -709,6 +739,10 @@ const clientFromCalls = <Rpcs extends Rpc.Any>(
   const tree: Record<string, unknown> = {};
 
   for (const tag of tags) {
+    // A conversation's calls hang off `conversation(id)`; the root signature
+    // still routes them by tag.
+    if (SCOPED_TAG.test(tag)) continue;
+
     const segments = Str.split(tag, ".");
 
     let branch = tree;
@@ -755,30 +789,38 @@ const clientFromCalls = <Rpcs extends Rpc.Any>(
 
 const conversationOf = (client: AgentClient, id: number): AgentConversation => ({
   id,
-  submit: (draft, options) => client.Submit({ conversationId: id, draft }, options),
+  submit: (draft, options) =>
+    options?.commandId === undefined
+      ? client("Submit", { conversationId: id, draft }, options)
+      : client(
+          "Submit",
+          { conversationId: id, draft, commandId: options.commandId },
+          { headers: options.headers },
+        ),
   status: (submissionId, options) =>
-    client.Submission.status({ conversationId: id, submissionId }, options),
+    client("Submission.status", { conversationId: id, submissionId }, options),
   wait: (submissionId, options) =>
-    client.Submission.wait({ conversationId: id, submissionId }, options),
+    client("Submission.wait", { conversationId: id, submissionId }, options),
   ask: (content, options) =>
-    client
-      .Submit({ conversationId: id, draft: { type: "input", content } }, options)
-      .pipe(
-        Effect.flatMap((accepted) =>
-          client.Submission.wait(
-            { conversationId: id, submissionId: accepted.submissionId },
-            options,
-          ),
+    client("Submit", { conversationId: id, draft: { type: "input", content } }, options).pipe(
+      Effect.flatMap((accepted) =>
+        client(
+          "Submission.wait",
+          { conversationId: id, submissionId: accepted.submissionId },
+          options,
         ),
       ),
-  entries: (query = {}, options) => client.Entries.list({ conversationId: id, ...query }, options),
+    ),
+  entries: (query = {}, options) =>
+    client("Entries.list", { conversationId: id, ...query }, options),
   watch: (window = {}, options) =>
-    client.Conversation.watch({ conversationId: id, ...window }, options),
-  get: (options) => client.Agent.get({ conversationId: id }, options),
+    client("Conversation.watch", { conversationId: id, ...window }, options),
+  get: (options) => client("Agent.get", { conversationId: id }, options),
   configure: (change, options) =>
-    client.Conversation.configure({ conversationId: id, ...change }, options),
+    client("Conversation.configure", { conversationId: id, ...change }, options),
   fork: (entryId, commandId, options) =>
-    client.ForkConversation(
+    client(
+      "ForkConversation",
       commandId === undefined
         ? { conversationId: id, entryId }
         : { conversationId: id, entryId, commandId },

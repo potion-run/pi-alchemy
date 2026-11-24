@@ -334,7 +334,7 @@ describe("CloudflareAgentObject", () => {
         ),
       );
 
-      const listed = yield* client.Entries.list({ conversationId: session.agent.conversationId });
+      const listed = yield* client.conversation(session.agent.conversationId).entries();
 
       expect(listed.items).toStrictEqual([]);
 

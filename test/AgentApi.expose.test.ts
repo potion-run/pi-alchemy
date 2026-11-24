@@ -79,7 +79,7 @@ describe("AgentApi.subset", () => {
         const { client, dispose } = yield* openClient(agent, BrowserApi.group, browserConnect);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+        const page = yield* client.conversation(agent.conversationId).entries();
         expect(page.items).toStrictEqual([]);
 
         // A call outside the subset is not on the client at all: the published

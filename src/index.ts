@@ -23,6 +23,7 @@ export {
   type AgentClientFailure,
   type AgentConnect,
   type AgentConversation,
+  type AgentSubmitOptions,
   type Accepted,
   type ClientKey,
   type ConfigureConversationPayload,
