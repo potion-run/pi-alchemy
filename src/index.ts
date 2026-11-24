@@ -37,6 +37,8 @@ export {
   type WebHandler,
 } from "./AgentApi.ts";
 
+export { ConversationViewSchema } from "./Protocol.ts";
+
 export type {
   AgentInfo,
   ConversationFrame,

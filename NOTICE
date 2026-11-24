@@ -16,5 +16,6 @@ transport in src/CloudflareAgentLive.ts, and the Api/middleware shape in
 src/AgentApi.ts and src/Middleware.ts are adapted from alchemy
 (https://github.com/alchemy-run/alchemy), licensed under the Apache License,
 Version 2.0. Upstream paths: packages/domain/src/Api.ts (client, protocols,
-`Client` service), packages/domain/src/Middleware.ts, and
+`Client` service), packages/domain/src/Middleware.ts,
+packages/domain/src/Foldkit.ts (Commands, `Failure`, watches), and
 packages/domain/src/Cloudflare/index.ts (`layerDurableObjects`).

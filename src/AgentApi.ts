@@ -51,6 +51,7 @@ import { AgentApiConfigError, AgentRequestError, AgentStartError } from "./Error
 import * as Middleware from "./Middleware.ts";
 import type { AgentHandle } from "./PiDurable.ts";
 import {
+  AcceptedSchema,
   AgentInfoSchema,
   CommandId,
   ConversationFrameSchema,
@@ -63,11 +64,14 @@ import {
   SubmissionSnapshotSchema,
   TaskGraphSchema,
   ThinkingLevelSchema,
+  type Accepted,
   type AgentInfo,
   type ConversationFrame,
   type ConversationListFrame,
   type SubmissionSnapshot,
 } from "./Protocol.ts";
+
+export type { Accepted };
 
 // ------------------------------------------------------------------ errors
 
@@ -143,11 +147,6 @@ const commit = <A>(
 
 const Id = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
 
-const Accepted = Schema.Struct({
-  submissionId: Id,
-  conversationId: Id,
-});
-
 const ConversationIdPayload = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
 
 const SubmissionPayload = {
@@ -162,7 +161,7 @@ const Submit = Rpc.make("Submit", {
     draft: SubmissionDraftBody,
     commandId: Schema.optionalKey(CommandId),
   },
-  success: Accepted,
+  success: AcceptedSchema,
   error: AgentApiError,
 });
 
@@ -406,11 +405,6 @@ export interface ForkConversationPayload {
 export interface SubmissionPayload {
   readonly conversationId: number;
   readonly submissionId: number;
-}
-
-export interface Accepted {
-  readonly submissionId: number;
-  readonly conversationId: number;
 }
 
 export interface ConversationWatchPayload {

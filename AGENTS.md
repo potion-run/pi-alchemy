@@ -73,14 +73,14 @@ has not run: `pnpm install`.
   Platform surfaces stay out of the barrel and ship from subpaths:
   `Cloudflare.ts`, `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`,
   `Rivet.ts`, `RivetAgentObject.ts`, `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
-  `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`. The shared object core is neutral and stays
+  `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`, `AgentFoldkit.ts`. The shared object core is neutral and stays
   in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
   `AgentLive.ts`, `MemoryAgentObject.ts`. `AgentStory.ts` and `Transcript.ts`
   are the test vocabulary every example uses, so they ride in the barrel too.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
-  and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
-  runtime-only consumers never need that peer.
+  and Daytona sandbox envs, foldkit) stay out of the barrel and ship from
+  subpaths, so runtime-only consumers never need that peer.
 - `examples/hello-agent/` — the minimal credential-free example: one
   `Agent.define`, `MemoryHost`, `PiDurable`, and the in-process `AgentApi`
   client. It has its own install, typecheck, and Vitest suite; the root gate

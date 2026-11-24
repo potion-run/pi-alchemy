@@ -1,0 +1,170 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this suite declares an effect/rpc middleware and names the group types it guards; effect is pinned exactly. */
+/* oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the assertions read the message's public `_tag`, as an app's `Message.match` does; they do not construct a tagged value. */
+import { createModels } from "@earendil-works/pi-ai/models";
+import { describe, expect, it } from "@effect/vitest";
+import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { AgentApi } from "../src/AgentApi.ts";
+import { CommandIds, agentFoldkit, next } from "../src/AgentFoldkit.ts";
+import { AgentApiConfigError } from "../src/Errors.ts";
+import { MemoryHost } from "../src/MemoryHost.ts";
+import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
+import { ConversationViewSchema } from "../src/Protocol.ts";
+
+const models = createModels();
+
+const Agent = agentFoldkit(AgentApi);
+
+const ViewMessage = Schema.TaggedStruct("View", { view: ConversationViewSchema });
+
+const FailedMessage = Schema.TaggedStruct("Failed", { reason: Schema.String });
+
+const WatchMessage = Schema.Union([ViewMessage, FailedMessage]);
+
+type WatchMessage = typeof WatchMessage.Type;
+
+/** The client layer the Foldkit Commands and Subscriptions require. */
+const clientOf = (agent: AgentHandle) => AgentApi.layerClientInProcess(agent);
+
+/** A write draft the Harness accepts as a passive entry. */
+const note = { type: "write", entry: { kind: "app.note", data: { text: "live" } } } as const;
+
+describe("AgentFoldkit", () => {
+  it.layer(MemoryHost(), { buildPerTest: true })((it) => {
+    it("allocates command ids without changing the prior state", () => {
+      const ids = CommandIds.make({ session: "page", sent: 0 });
+
+      expect(next(ids)).toStrictEqual({
+        commandId: "page:0",
+        commandIds: { session: "page", sent: 1 },
+      });
+      expect(ids.sent).toBe(0);
+    });
+
+    it.effect("submits a write as a Succeeded message", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+
+          const result = yield* Agent.Submit({
+            conversationId: agent.conversationId,
+            draft: note,
+            commandId: "page:0",
+          }).effect.pipe(Effect.provide(clientOf(agent)));
+
+          expect(result).toMatchObject({
+            _tag: "SucceededSubmit",
+            commandId: "page:0",
+            accepted: { conversationId: agent.conversationId },
+          });
+        }),
+      ),
+    );
+
+    it.effect("folds the conversation watch into views", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+          const queue = yield* Queue.unbounded<WatchMessage>();
+
+          const subscription = Agent.Conversation.watch<number, WatchMessage>({
+            conversationId: () => agent.conversationId,
+            onView: (view) => {
+              const message = ViewMessage.make({ view });
+              Queue.offerUnsafe(queue, message);
+
+              return message;
+            },
+            onFailed: (reason) => FailedMessage.make({ reason }),
+            onFailure: (error) => FailedMessage.make({ reason: error._tag }),
+            onDefect: () => FailedMessage.make({ reason: "watch defect" }),
+          });
+
+          const fiber = yield* subscription
+            .dependenciesToStream({ conversationId: agent.conversationId, isEnabled: true })
+            .pipe(Stream.runDrain, Effect.provide(clientOf(agent)), Effect.forkChild);
+
+          const first = yield* Queue.take(queue);
+
+          expect(Predicate.isTagged(first, "View")).toBe(true);
+
+          const result = yield* Agent.Submit({
+            conversationId: agent.conversationId,
+            draft: note,
+            commandId: "page:1",
+          }).effect.pipe(Effect.provide(clientOf(agent)));
+
+          expect(Predicate.isTagged(result, "SucceededSubmit")).toBe(true);
+
+          const second = yield* Queue.take(queue).pipe(Effect.timeout("5 seconds"));
+
+          const view = Schema.decodeUnknownOption(ViewMessage)(second);
+
+          expect(
+            Option.match(view, {
+              onNone: () => false,
+              onSome: (message) =>
+                Arr.some(message.view.entries, (entry) => entry.kind === "app.note"),
+            }),
+          ).toBe(true);
+
+          yield* Fiber.interrupt(fiber);
+        }),
+      ),
+    );
+
+    it.effect("classifies a middleware refusal as Denied", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+
+          const result = yield* Refused.Submit({
+            conversationId: agent.conversationId,
+            draft: note,
+            commandId: "page:2",
+          }).effect.pipe(Effect.provide(refusedLayer(agent)));
+
+          expect(result).toMatchObject({
+            _tag: "FailedSubmit",
+            commandId: "page:2",
+            failure: { _tag: "Denied", error: { _tag: "Unauthorized" } },
+          });
+        }),
+      ),
+    );
+
+    it("refuses an Api that does not publish every adapted call", () => {
+      expect(() => agentFoldkit(AgentApi.subset({ expose: ["Submit"] }))).toThrow(
+        AgentApiConfigError,
+      );
+    });
+  });
+});
+
+/** A caller the middleware refuses. */
+class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
+  "Unauthorized",
+  {},
+) {}
+
+/** The middleware the Api declares: every call is refused. */
+class Session extends RpcMiddleware.Service<Session>()("test/FoldkitSession", {
+  error: Unauthorized,
+}) {}
+
+const RefusedApi = AgentApi.make("RefusedApi", { middleware: [Session] });
+
+const Refused = agentFoldkit(RefusedApi);
+
+const refusedLayer = (agent: AgentHandle) =>
+  RefusedApi.layerClientInProcess(agent, {
+    provide: Layer.succeed(Session, () => Effect.fail(Unauthorized.make())),
+  });

@@ -189,6 +189,16 @@ export const EntryPageSchema: Schema.Codec<
   }),
 );
 
+/** The reply to a submit: the admitted submission and its conversation. */
+export interface Accepted {
+  readonly submissionId: number;
+  readonly conversationId: number;
+}
+
+export const AcceptedSchema: Schema.Codec<Accepted, Accepted, never, never> = typed(
+  Schema.Struct({ submissionId: Id, conversationId: Id }),
+);
+
 export const OpSchema: Schema.Codec<readonly Op[], readonly Op[], never, never> = typed(
   Schema.Unknown.pipe(Schema.Array),
 );

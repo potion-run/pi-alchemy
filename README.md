@@ -195,6 +195,7 @@ when you use the subpath:
 ```sh
 pnpm add @alchemy.run/cloudflare
 pnpm add @alchemy.run/rivet
+pnpm add foldkit        # /AgentFoldkit, for a Foldkit frontend
 ```
 
 ## Agent skills
@@ -519,6 +520,70 @@ The pull atom is the right tool for a view read on demand; the client stream is
 the right tool for a view that is always live. Both snippets were typechecked
 against `@effect/atom-react`, `@earendil-works/chord`, and this package.
 
+### Foldkit
+
+`@potion.run/pi-alchemy/AgentFoldkit` is the agent's `@alchemy.run/domain/Foldkit`:
+`agentFoldkit(api)` turns the published calls into Foldkit Commands and
+Subscriptions. Failures keep domain's shape: `Rejected` carries the host's typed
+`AgentApiError`, `Denied` carries the Api's middleware refusal, and `Unknown` is a
+lost reply or a defect (retry it with the same `commandId`). `foldkit` is an
+optional peer, so the barrel never loads it.
+
+```typescript
+import { AgentApi } from "@potion.run/pi-alchemy";
+import { agentFoldkit, next } from "@potion.run/pi-alchemy/AgentFoldkit";
+import { Command } from "foldkit";
+import { defineMessageUnion } from "foldkit/message";
+
+const Chat = agentFoldkit(ChatApi);
+
+const Message = defineMessageUnion({
+  ReceivedAgent: { result: Chat.Message },
+  ReceivedConversation: { view: ConversationViewSchema },
+  FailedConversation: { reason: Schema.String },
+});
+
+// update: allocate the write id from the page's `commandIds` in Flags.
+const { commandId, commandIds } = next(model.commandIds);
+commands: [
+  Command.mapMessage(
+    Chat.Submit({
+      conversationId: model.conversationId,
+      draft: { type: "input", content },
+      commandId,
+    }),
+    (result) => Message.ReceivedAgent({ result }),
+  ),
+];
+
+// subscriptions: the watch emits a full view, not frames.
+Chat.Conversation.watch({
+  conversationId: (model) => model.conversationId,
+  isEnabled: (model) => model.online,
+  onView: (view) => Message.ReceivedConversation({ view }),
+  onFailed: (reason) => Message.FailedConversation({ reason }),
+  onFailure: (error) => Message.FailedConversation({ reason: error._tag }),
+  onDefect: () => Message.FailedConversation({ reason: "watch defect" }),
+});
+```
+
+Provide `ChatApi.layerClient` (over `agentProtocolHttp` or
+`agentProtocolInProcess`) in `Runtime.makeApplication({ resources })`.
+`next(model.commandIds)` allocates the `commandId` that `Chat.Submit` carries; it becomes the submission's `requestId`;
+`Chat.Agent.get`, `Chat.Entries.list`, `Chat.Submission.status/wait`,
+`Chat.Conversations.list`, and `Chat.Conversation.configure` take a `requestId`
+so a stale reply can be dropped. `Chat.Activity.watch` and
+`Chat.Conversations.watch` follow the graph and the list.
+
+The conversation subscription folds the snapshot and every Chord `ops` frame
+into a `ConversationView`, so `update` assigns a view rather than replaying
+frames. A `failed` frame is `onFailed` (the watch recovered); a stream failure
+is `onFailure` and ends the read, as domain's `watch` does. Restart by changing
+a dependency (for example a `restart` counter); the adapter does not retry.
+`AgentHeaders` mirrors `CommandHeaders` when calls need per-call headers.
+`agentFoldkit` refuses `AgentApi.subset`: a Foldkit app drives every live read
+and every one-shot call, and a missing one is never silently dropped.
+
 For a Durable Object, `CloudflareAgentSession` owns the host ceremony and the
 object's single alarm (`config` is the definition, usually
 `const Assistant = Agent.define("Assistant", { models })`):
@@ -673,9 +738,9 @@ pnpm --dir examples/rivet-object test
 The root entry carries no optional peer. Modules that reach a platform ship
 from subpaths (`@potion.run/pi-alchemy/Cloudflare`, `/CloudflareAgentObject`,
 `/CloudflareAgentWorker`, `/Rivet`, `/RivetAgentObject`, `/RivetAgentWorker`, `/AgentWorker`,
-`/E2B`, `/Daytona`, `/Domain`), so an Effect test that only needs `MemoryHost`
-never installs alchemy, and alchemy never installs into a runtime-only
-consumer. `AgentObject` and `AgentLive` carry no peer, so the shared seam stays
+`/E2B`, `/Daytona`, `/Domain`, `/AgentFoldkit`), so an Effect test that only
+needs `MemoryHost` never installs alchemy or foldkit, and neither installs into
+a runtime-only consumer. `AgentObject` and `AgentLive` carry no peer, so the shared seam stays
 in the barrel. Same doctrine as alchemy's own optional-peer drivers.
 
 ## License

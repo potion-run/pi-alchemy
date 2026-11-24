@@ -151,6 +151,17 @@ submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft }, hea
 
 For a view that is always live, prefer the typed client + `resumableConversation` in an Effect fiber (`Stream.mapAccum` the frames) over a pull atom. Provide the client or atoms once, at module scope or in the app's root layer. Do not create one per render.
 
+## Foldkit frontend
+
+`@potion.run/pi-alchemy/AgentFoldkit` is the agent's `@alchemy.run/domain/Foldkit`. `agentFoldkit(ChatApi)` gives one Command per one-shot call and one Subscription per live read; `Chat.Message` nests in the app's union as `{ result: Chat.Message }`, and `next(model.commandIds)` allocates the write id from a per-page `session` in Flags. Provide `ChatApi.layerClient` in `Runtime.makeApplication({ resources })`.
+
+- A handler failure is `Failed*.failure: { _tag: "Rejected", rejection: AgentApiError }`; a middleware refusal is `Denied` with its typed error; transport or a defect is `Unknown`, which is safe to retry with the same `commandId`.
+- `Chat.Conversation.watch` folds the snapshot and every Chord `ops` frame into a full `ConversationView`. `onView` gets the view; `onFailed` is a recovered watch failure; `onFailure` ends the read. There is no automatic retry: restart by changing a dependency, as domain's `watch` does.
+- `Chat.Activity.watch` and `Chat.Conversations.watch` follow the task graph and the conversation list. All three take `isEnabled`.
+- `AgentHeaders` is `CommandHeaders`: provide it alongside the client when calls carry per-call identity.
+- `agentFoldkit` refuses `AgentApi.subset`; a Foldkit app needs every live read and one-shot call, and a missing one is a typed construction failure, not a silent drop.
+- `foldkit` is an optional peer. Do not import `/AgentFoldkit` from a browser module that never installs it.
+
 ## Live reads over a WebSocket
 
 Calls stay on `agentApiHandler`. For a live view that should not hold an HTTP response open, use the JSON socket transport:
