@@ -48,6 +48,8 @@ export * as Agent from "./Agent.ts";
 
 export { AgentRuntime, type AgentDefinition } from "./Agent.ts";
 
+export { agentTelemetry, type AgentTelemetryOptions } from "./AgentTelemetry.ts";
+
 export {
   AgentHost,
   type AgentConfig,

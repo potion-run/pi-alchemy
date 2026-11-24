@@ -764,9 +764,10 @@ const problems = yield * Agent.verify(Assistant);
 
 ### 16.8 DX-8: Telemetry preset
 
-Status: open. `AgentConfig.telemetry` and `onReport` already flow through every
-host, so an app can supply an adapter today; this item is the deploy-time preset
-and a recording-adapter test, and any new Axiom/OTLP peer needs owner sign-off.
+Status: delivered as `agentTelemetry({ tracer, serviceName })` plus tests: the
+adapter bridges an Effect/alchemy tracer to `HarnessOptions.telemetry` and joins
+the caller's `traceparent`. A hosted Axiom/OTLP preset remains an app/deploy
+choice; no new peer was added.
 
 **Goal:** give the deployed agent the same observability story Domain's spans/metrics give a model: submissions, runs, tasks, failures, and correlation by the client's `commandId`.
 

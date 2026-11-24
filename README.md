@@ -73,6 +73,10 @@ Two halves, the same seam alchemy uses for its own integrations:
   `agentRpcClient(url)` and `agentRpcClientInProcess(agent)` are the flat
   `(tag, payload)` clients a `Registry.fromRpcGroup` bridge consumes, so one
   agent can call another through the published `AgentApi`;
+- `agentTelemetry({ tracer, serviceName })` — a `HarnessOptions.telemetry`
+  adapter over an Effect tracer, so alchemy's `Cloudflare.Telemetry()` or
+  `Axiom.Telemetry()` sees `pi.durable.*` spans in the same waterfall as the
+  request that submitted them. `propagation` uses W3C `traceparent`;
 - `AgentApi.subset({ expose })` — publish only the named calls. An unknown tag
   fails at construction with `AgentApiConfigError` naming the valid tags;
   `agentApiHandler(agent, { group })` serves the subset, and a call outside it
@@ -105,12 +109,12 @@ Two halves, the same seam alchemy uses for its own integrations:
 - `skills/pi-alchemy/SKILL.md` — the agent-facing convention, shipped in the
   tarball and linked for a consumer by `skills-npm` (see below).
 
-Telemetry is example-level, not a package primitive. `agentApiHandler` accepts
-an optional `tracing` layer that installs the ambient tracer for the RPC server
-and its handlers. The Harness's durable run and tool spans additionally need
-pi-durable's `HarnessOptions.telemetry` adapter (a `TelemetryContext` with
-propagation); `PiDurable({ telemetry })`/`AgentConfig.telemetry` passes it
-through, and the example leaves it unset because it ships no adapter.
+`agentApiHandler` accepts an optional `tracing` layer that installs the ambient
+tracer for the RPC server and its handlers. `agentTelemetry({ tracer })` turns
+that tracer into the `HarnessOptions.telemetry` adapter the Harness needs, so
+durable admissions, phases, tools, and reports join the caller's trace;
+`PiDurable({ telemetry })`/`AgentConfig.telemetry` passes it through. The
+example still leaves it unset because it ships no adapter.
 
 Rivet actors are the remaining host follow-up. The Cloudflare host also has a
 real-Workerd runtime test (`pnpm test:cloudflare`) and a Quint model of its

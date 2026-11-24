@@ -183,6 +183,10 @@ export type AgentEnv = CloudflareAgentEnv<typeof Chat>;
 
 `CloudflareAgentWorker` is curried so the class and the `binding`/`secrets` keys are both inferred. It imports `@alchemy.run/cloudflare` at runtime, so it ships from `/CloudflareAgentWorker`, outside the barrel, and that peer is optional for everyone else. `env` is alchemy's `Cloudflare.InferEnv` (`CloudflareAgentEnv<typeof Chat>`): `env.SESSIONS` is a `DurableObjectNamespace<Session>`, and the app writes no `env as never`.
 
+## Telemetry
+
+The RPC surface and the durable Harness trace separately by default. `agentApiHandler({ tracing })` installs the ambient tracer for the request; `agentTelemetry({ tracer, serviceName })` adapts that same Effect tracer to the Harness, so `pi.durable.submit`/`phase`/tool spans join the request's waterfall. Provide the tracer from alchemy's telemetry layer (`Cloudflare.Telemetry()`, `Axiom.Telemetry()`); do not build a second exporter in the agent.
+
 ## Test controls
 
 Use `MemoryHost({ now, setTimer, readOnly })` for deterministic sleeps and viewer tests. The default `MemoryHost()` behavior is unchanged; never reach into Harness internals to drive a clock.
