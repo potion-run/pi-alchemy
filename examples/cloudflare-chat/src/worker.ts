@@ -80,8 +80,8 @@ export default {
 
     if (sessionMatch !== null) {
       // Demo-only surface: authenticate, authorize, and rate limit before
-      // exposing model-backed sessions publicly. `Session.authorize` checks the
-      // display name, not a credential.
+      // exposing model-backed sessions publicly. `ChatApi`'s `Session`
+      // middleware checks the display name, not a credential.
       if (sessionMatch[2] === "presence") {
         if (request.method !== "GET") {
           return json({ error: "Method not allowed" }, 405, { Allow: "GET" });

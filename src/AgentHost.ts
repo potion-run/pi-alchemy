@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   Harness,
+  type AgentChange,
   type Conversation,
   type HarnessOptions,
   type Storage,
@@ -39,6 +40,13 @@ export interface AgentConfig {
   readonly env?: HarnessOptions["env"];
   /** Runs in every commit that creates or forks a conversation. */
   readonly conversationCreated?: HarnessOptions["conversationCreated"];
+  /**
+   * The agent change a new conversation starts with, such as its model. It is
+   * a per-conversation option of `Harness.root`, `createConversation`, and
+   * `fork`, never a Harness-wide option, so it stays out of
+   * `agentHarnessOptions`.
+   */
+  readonly agent?: AgentChange;
   /** Receives failures that do not fail the calling operation. */
   readonly onReport?: HarnessOptions["onReport"];
   /** Host-owned admission, phase, and tool telemetry; its propagation context joins the caller's trace. */
@@ -333,7 +341,11 @@ const openAgent = (memo: HostMemo, platform: AgentHostPlatform, config: AgentCon
     });
 
     const conversation = yield* Effect.tryPromise({
-      try: () => harness.root(BACKGROUND_CONTEXT),
+      try: () =>
+        harness.root(
+          BACKGROUND_CONTEXT,
+          config.agent === undefined ? undefined : { agent: config.agent },
+        ),
       catch: (cause) => platform.errors.start("could not create its root conversation", cause),
     });
 

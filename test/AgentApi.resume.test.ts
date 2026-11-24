@@ -4,13 +4,12 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as S from "effect/String";
-import { agentApiHandler, agentClient, resumableConversation } from "../src/AgentApi.ts";
+import { AgentApi, agentApiHandler, resumableConversation } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
@@ -113,16 +112,13 @@ describe("resumableConversation", () => {
 
         const watchPayloads: Array<{ readonly from?: number }> = [];
 
-        const client = yield* agentClient("http://test/api/agent", {
-          httpClient: Layer.succeed(
-            HttpClient.HttpClient,
-            droppingWatchClient(handler, watchPayloads),
-          ),
-        });
+        const client = yield* AgentApi.clientHttp("http://test/api/agent").pipe(
+          Effect.provideService(HttpClient.HttpClient, droppingWatchClient(handler, watchPayloads)),
+        );
 
         const frames = yield* resumableConversation(
-          client,
-          { conversationId: agent.conversationId },
+          client.conversation(agent.conversationId),
+          {},
           { retry: Schedule.recurs(2) },
         ).pipe(Stream.take(2), Stream.runCollect);
 

@@ -1,3 +1,4 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this suite declares an effect/rpc middleware and names the group types it guards; effect is pinned exactly. */
 import { createModels } from "@earendil-works/pi-ai/models";
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "@effect/vitest";
@@ -11,14 +12,39 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
-import { agentApiHandler, type AgentApiOptions } from "../src/AgentApi.ts";
+import { AgentApi, agentApiHandler } from "../src/AgentApi.ts";
 import { agentCli } from "../src/AgentCli.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
 
 const models = createModels();
+
+/** A CLI call with no credentials. */
+class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
+  "Unauthorized",
+  {},
+) {}
+
+/** Authentication before every call: the CLI's headers reach this middleware. */
+class Session extends RpcMiddleware.Service<Session>()("test/CliSession", {
+  error: Unauthorized,
+}) {}
+
+/** Records each call's `Authorization` header and refuses a call without one. */
+const seenHeaders: Array<string> = [];
+
+const SessionLive = Layer.succeed(Session, (effect, { headers }) => {
+  const authorization = headers.authorization ?? "";
+
+  seenHeaders.push(authorization);
+
+  return authorization === "" ? Effect.fail(Unauthorized.make()) : effect;
+});
+
+const CliApi = AgentApi.make("CliApi", { middleware: [Session] });
 
 /** Routes the RPC client's HTTP requests into the in-process `agentApiHandler`. */
 const handlerClient = (handler: (request: Request) => Promise<Response>): HttpClient.HttpClient =>
@@ -72,30 +98,30 @@ const lastJson = (lines: ReadonlyArray<string>) =>
     Arr.last(lines).pipe(Option.getOrElse(() => "{}")),
   ).pipe(Effect.runSync);
 
-const open = (agent: AgentHandle, options: AgentApiOptions = {}) => agentApiHandler(agent, options);
+const open = (agent: AgentHandle) =>
+  agentApiHandler(agent, { group: CliApi.group, provide: SessionLive });
 
 describe("agentCli", () => {
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {
     it.effect("submits a write and lists entries as JSON", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });
-        const seen: Array<string> = [];
+        seenHeaders.length = 0;
 
-        const { handler, dispose } = open(agent, {
-          authorize: ({ headers }) => {
-            seen.push(headers.authorization ?? "");
-
-            return Effect.void;
-          },
-        });
+        const { handler, dispose } = open(agent);
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const cli = agentCli("http://test/api/agent", {
-          expose: ["Submit", "Entries.list"],
-          headers: { authorization: "Bearer cli-token" },
-          httpClient: Layer.succeed(HttpClient.HttpClient, handlerClient(handler)),
-        });
+        const cli = agentCli(
+          // SAFETY: the connect effect types its requirements at the edge; the CLI runs it inside the test's own runtime.
+          CliApi.clientHttp("http://test/api/agent").pipe(
+            Effect.provide(Layer.succeed(HttpClient.HttpClient, handlerClient(handler))),
+          ) as never,
+          {
+            expose: ["Submit", "Entries.list"],
+            headers: { authorization: "Bearer cli-token" },
+          },
+        );
 
         const draftJson = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
           type: "write",
@@ -130,17 +156,20 @@ describe("agentCli", () => {
 
         expect(page.items[0]?.kind).toBe("app.note");
         expect(page.items[0]?.data).toStrictEqual({ text: "through the cli" });
-        expect(seen).toStrictEqual(["Bearer cli-token", "Bearer cli-token"]);
+        expect(seenHeaders).toStrictEqual(["Bearer cli-token", "Bearer cli-token"]);
       }),
     );
   });
 
   it("rejects a stream tag at construction and names the one-shot calls", () => {
-    expect(() => agentCli("http://test/api/agent", { expose: ["Conversation.watch"] })).toThrow(
+    // SAFETY: `agentCli` only reads `expose` at construction; the connect effect is never run by this test.
+    const connect = AgentApi.clientHttp("http://test/api/agent") as never;
+
+    expect(() => agentCli(connect, { expose: ["Conversation.watch"] })).toThrow(
       AgentApiConfigError,
     );
 
-    expect(() => agentCli("http://test/api/agent", { expose: ["Conversation.watch"] })).toThrow(
+    expect(() => agentCli(connect, { expose: ["Conversation.watch"] })).toThrow(
       /"Submit".*"Entries.list"/,
     );
   });

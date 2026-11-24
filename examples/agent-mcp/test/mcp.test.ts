@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { AgentApi } from "@potion.run/pi-alchemy";
 import { agentMcp } from "@potion.run/pi-alchemy/AgentMcp";
 import * as McpProtocol from "effect/ai/McpProtocol";
 import * as McpTest from "effect/ai/McpTest";
@@ -13,9 +14,12 @@ describe("agent MCP", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const agent = yield* PiDurable(Assistant);
-          const client = yield* McpTest.makeClient(agentMcp(agent, { expose }), {
-            protocols: [McpProtocol.v2025_11_25],
-          });
+          const client = yield* McpTest.makeClient(
+            agentMcp(AgentApi.clientInProcess(agent), { expose }),
+            {
+              protocols: [McpProtocol.v2025_11_25],
+            },
+          );
 
           const listed = yield* client.listTools();
 

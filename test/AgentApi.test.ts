@@ -1,3 +1,5 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this suite declares an effect/rpc middleware and names the group types it guards; effect is pinned exactly. */
+/* oxlint-disable anti-slop/no-unknown-parameters -- this suite opens several Api classes through one helper; each erased slot is rebound to the class the suite passed. */
 import assert from "node:assert/strict";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
@@ -5,20 +7,24 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as S from "effect/String";
 import * as Tracer from "effect/Tracer";
 import {
-  AgentApiError,
+  AgentApi,
   agentApiHandler,
-  agentClient,
-  type AgentApiOptions,
+  type AgentApiGroup,
+  type AgentClient,
 } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
@@ -36,16 +42,50 @@ const handlerClient = (handler: (request: Request) => Promise<Response>): HttpCl
     }),
   );
 
-const openClient = (agent: AgentHandle, options: AgentApiOptions = {}) =>
-  Effect.gen(function* () {
-    const { handler, dispose } = agentApiHandler(agent, options);
+interface OpenOptions<R = never> {
+  readonly group?: unknown;
+  readonly provide?: Layer.Layer<R>;
+  readonly tracing?: Layer.Layer<never, never, never>;
+}
 
-    const client = yield* agentClient("http://test/api/agent", {
-      httpClient: Layer.succeed(HttpClient.HttpClient, handlerClient(handler)),
+const openClient = <R = never>(
+  agent: AgentHandle,
+  options: OpenOptions<R> = {},
+  api: unknown = AgentApi,
+) =>
+  Effect.gen(function* () {
+    // SAFETY: the suites below pass the Api that matches `connect`; this helper only reads its group and its HTTP client.
+    const chosen = api as {
+      readonly group: unknown;
+      readonly clientHttp: (
+        url: string,
+      ) => Effect.Effect<AgentClient, never, Scope.Scope | HttpClient.HttpClient>;
+    };
+
+    const { handler, dispose } = agentApiHandler(agent, {
+      ...options,
+      // SAFETY: the option is the structurally-read group; the handler dispatches only its own tags.
+      group: (options.group ?? chosen.group) as AgentApiGroup,
     });
+
+    const client = yield* chosen
+      .clientHttp("http://test/api/agent")
+      .pipe(Effect.provide(Layer.succeed(HttpClient.HttpClient, handlerClient(handler))));
 
     return { client, dispose };
   });
+
+/** A refusal the middleware reports instead of running the handler. */
+class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
+  "Unauthorized",
+  {},
+) {}
+
+/** Authentication before every call, the way an app declares it. */
+class Session extends RpcMiddleware.Service<Session>()("test/Session", { error: Unauthorized }) {}
+
+/** The Api every call in this suite that needs a guard uses. */
+const GuardedApi = AgentApi.make("GuardedApi", { middleware: [Session] });
 
 describe("AgentApi", () => {
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {
@@ -55,18 +95,17 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const accepted = yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "test-write-1",
-          draft: {
+        const accepted = yield* client.conversation(agent.conversationId).submit(
+          {
             type: "write",
             entry: { kind: "app.note", data: { text: "hello from the client" } },
           },
-        });
+          { commandId: "test-write-1" },
+        );
 
         expect(accepted.conversationId).toBe(agent.conversationId);
 
-        const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+        const page = yield* client.conversation(agent.conversationId).entries();
 
         expect(page.items[0]?.kind).toBe("app.note");
         expect(page.items[0]?.data).toStrictEqual({ text: "hello from the client" });
@@ -79,9 +118,10 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const first = yield* client.Conversation.watch({
-          conversationId: agent.conversationId,
-        }).pipe(Stream.take(1), Stream.runHead);
+        const first = yield* client
+          .conversation(agent.conversationId)
+          .watch()
+          .pipe(Stream.take(1), Stream.runHead);
 
         expect(Option.isSome(first)).toBe(true);
         expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
@@ -150,66 +190,60 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const failure = yield* client.Entries.list({ conversationId: 999_999 }).pipe(Effect.flip);
+        const failure = yield* client.conversation(999_999).entries().pipe(Effect.flip);
 
         expect(failure._tag).toBe("AgentApiError");
         expect("message" in failure ? failure.message : "").toContain("Fix:");
       }),
     );
 
-    it.effect("carries per-call headers into authorize, for calls and streams", () =>
+    it.effect("carries per-call headers into middleware, for calls and streams", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });
         const seen: Array<string> = [];
 
-        const { client, dispose } = yield* openClient(agent, {
-          authorize: ({ tag, headers }) => {
-            const actor = headers["x-actor"];
+        const guard = Layer.succeed(Session, (effect, { rpc, headers }) => {
+          const actor = headers["x-actor"];
 
-            seen.push(`${tag}:${actor ?? "none"}`);
+          seen.push(`${rpc._tag}:${actor ?? "none"}`);
 
-            return actor === "alice"
-              ? Effect.void
-              : Effect.fail(
-                  AgentApiError.make({
-                    reason: "Unauthorized",
-                    message:
-                      "The caller sent no actor header. Fix: send `x-actor` on every `AgentClient` call.",
-                  }),
-                );
-          },
+          return actor === "alice" ? effect : Effect.fail(Unauthorized.make());
         });
+
+        const { client, dispose } = yield* openClient(
+          agent,
+          { group: GuardedApi.group, provide: guard },
+          GuardedApi,
+        );
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
         const authorized = { headers: { "x-actor": "alice" } };
 
-        const accepted = yield* client.Submit(
-          {
-            conversationId: agent.conversationId,
-            commandId: "authorized-write",
-            draft: { type: "write", entry: { kind: "app.note", data: { text: "authorized" } } },
-          },
-          authorized,
-        );
+        const accepted = yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "authorized" } } },
+            { ...authorized, commandId: "authorized-write" },
+          );
 
         expect(accepted.conversationId).toBe(agent.conversationId);
         expect(seen).toContain("Submit:alice");
 
         const refused = yield* client
-          .Submit({
-            conversationId: agent.conversationId,
-            commandId: "refused-write",
-            draft: { type: "write", entry: { kind: "app.note", data: { text: "refused" } } },
-          })
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "refused" } } },
+            { commandId: "refused-write" },
+          )
           .pipe(Effect.flip);
 
-        expect(refused._tag).toBe("AgentApiError");
+        expect(refused._tag).toBe("Unauthorized");
 
-        const watch = yield* client.Conversation.watch(
-          { conversationId: agent.conversationId },
-          authorized,
-        ).pipe(Stream.take(1), Stream.runHead);
+        const watch = yield* client
+          .conversation(agent.conversationId)
+          .watch({}, authorized)
+          .pipe(Stream.take(1), Stream.runHead);
 
         expect(Option.isSome(watch) ? watch.value.kind : undefined).toBe("snapshot");
 
@@ -228,16 +262,14 @@ describe("AgentApi", () => {
         expect(seen).toContain("Activity.watch:alice");
         expect(seen).toContain("Conversations.list:alice");
 
-        const refusedWatch = yield* client.Conversation.watch({
-          conversationId: agent.conversationId,
-        }).pipe(Stream.runDrain, Effect.flip);
+        const refusedWatch = yield* client
+          .conversation(agent.conversationId)
+          .watch()
+          .pipe(Stream.runDrain, Effect.flip);
 
-        expect(refusedWatch._tag).toBe("AgentApiError");
+        expect(refusedWatch._tag).toBe("Unauthorized");
 
-        const page = yield* client.Entries.list(
-          { conversationId: agent.conversationId },
-          authorized,
-        );
+        const page = yield* client.conversation(agent.conversationId).entries({}, authorized);
 
         expect(page.items[0]?.kind).toBe("app.note");
       }),
@@ -254,16 +286,13 @@ describe("AgentApi", () => {
           entry: { kind: "app.note", data: { text: "acknowledged" } },
         };
 
-        const accepted = yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "acknowledge-1",
-          draft,
-        });
+        const accepted = yield* client
+          .conversation(agent.conversationId)
+          .submit(draft, { commandId: "acknowledge-1" });
 
-        const status = yield* client.Submission.status({
-          conversationId: agent.conversationId,
-          submissionId: accepted.submissionId,
-        });
+        const status = yield* client
+          .conversation(agent.conversationId)
+          .status(accepted.submissionId);
 
         expect(status.id).toBe(accepted.submissionId);
         expect(status.conversationId).toBe(agent.conversationId);
@@ -271,36 +300,33 @@ describe("AgentApi", () => {
         expect(status.status).toBe("done");
         expect(status.entry).toBeDefined();
 
-        const settled = yield* client.Submission.wait({
-          conversationId: agent.conversationId,
-          submissionId: accepted.submissionId,
-        });
+        const settled = yield* client
+          .conversation(agent.conversationId)
+          .wait(accepted.submissionId);
 
         expect(settled.status).toBe("done");
         expect(settled.entry).toBe(status.entry);
 
-        const retried = yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "acknowledge-1",
-          draft,
-        });
+        const retried = yield* client
+          .conversation(agent.conversationId)
+          .submit(draft, { commandId: "acknowledge-1" });
 
         expect(retried.submissionId).toBe(accepted.submissionId);
 
-        const missing = yield* client.Submission.wait({
-          conversationId: agent.conversationId,
-          submissionId: 999_999,
-        }).pipe(Effect.flip);
+        const missing = yield* client
+          .conversation(agent.conversationId)
+          .wait(999_999)
+          .pipe(Effect.flip);
 
         expect(missing._tag).toBe("AgentApiError");
         expect(missing.message).toContain("Fix:");
 
         const elsewhere = yield* client.CreateConversation({ commandId: "acknowledge-elsewhere" });
 
-        const foreign = yield* client.Submission.status({
-          conversationId: elsewhere.conversationId,
-          submissionId: accepted.submissionId,
-        }).pipe(Effect.flip);
+        const foreign = yield* client
+          .conversation(elsewhere.conversationId)
+          .status(accepted.submissionId)
+          .pipe(Effect.flip);
 
         expect(foreign._tag).toBe("AgentApiError");
       }),
@@ -322,18 +348,20 @@ describe("AgentApi", () => {
 
         expect(distinctA.conversationId).not.toBe(distinctB.conversationId);
 
-        yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "fork-entry-1",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "one" } } },
-        });
-        yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "fork-entry-2",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "two" } } },
-        });
+        yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "one" } } },
+            { commandId: "fork-entry-1" },
+          );
+        yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "two" } } },
+            { commandId: "fork-entry-2" },
+          );
 
-        const page = yield* client.Entries.list({ conversationId: agent.conversationId });
+        const page = yield* client.conversation(agent.conversationId).entries();
         const firstEntry = page.items[0]?.id;
         const secondEntry = page.items[1]?.id;
 
@@ -378,32 +406,31 @@ describe("AgentApi", () => {
       }),
     );
 
-    it.effect("maps an authorize defect to a typed AgentApiError", () =>
+    it.effect("fails the call when the middleware itself defects", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });
 
-        const { client, dispose } = yield* openClient(agent, {
-          authorize: () => Effect.die(new Error("boom")),
-        });
+        const { client, dispose } = yield* openClient(
+          agent,
+          {
+            group: GuardedApi.group,
+            provide: Layer.succeed(Session, () => Effect.die(new Error("boom"))),
+          },
+          GuardedApi,
+        );
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
         const failure = yield* client
-          .Submit({
-            conversationId: agent.conversationId,
-            draft: { type: "write", entry: { kind: "app.note", data: { text: "never" } } },
-          })
-          .pipe(Effect.flip);
+          .conversation(agent.conversationId)
+          .submit({ type: "write", entry: { kind: "app.note", data: { text: "never" } } })
+          .pipe(Effect.exit);
 
-        expect(failure._tag).toBe("AgentApiError");
-        expect(failure.reason).toBe("AgentApiDefect");
-        expect(failure.message).toContain("boom");
-        expect(failure.message).toContain("Fix:");
+        expect(Exit.isFailure(failure)).toBe(true);
 
-        const streamFailure = yield* client.Activity.watch().pipe(Stream.runDrain, Effect.flip);
+        const streamFailure = yield* client.Activity.watch().pipe(Stream.runDrain, Effect.exit);
 
-        expect(streamFailure._tag).toBe("AgentApiError");
-        expect(streamFailure.reason).toBe("AgentApiDefect");
+        expect(Exit.isFailure(streamFailure)).toBe(true);
       }),
     );
 
@@ -427,11 +454,12 @@ describe("AgentApi", () => {
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        yield* client.Submit({
-          conversationId: agent.conversationId,
-          commandId: "traced-submit",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "traced" } } },
-        });
+        yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "traced" } } },
+            { commandId: "traced-submit" },
+          );
 
         expect(Arr.some(spans, (name) => S.includes("submit")(S.toLowerCase(name)))).toBe(true);
       }),
@@ -459,46 +487,41 @@ describe("AgentApi", () => {
         const { client, dispose } = yield* openClient(agent);
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const initial = yield* client.Agent.get({ conversationId: agent.conversationId });
+        const initial = yield* client.conversation(agent.conversationId).get();
 
         expect(initial.model).toBeUndefined();
         expect(initial.thinkingLevel).toBe("off");
         expect(initial.tools).toStrictEqual(["Lookup"]);
 
-        const configured = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          model: { provider: "test", modelId: "test-model" },
-          thinkingLevel: "high",
-        });
+        const configured = yield* client
+          .conversation(agent.conversationId)
+          .configure({ model: { provider: "test", modelId: "test-model" }, thinkingLevel: "high" });
 
         expect(configured.model).toStrictEqual({ provider: "test", modelId: "test-model" });
         expect(configured.thinkingLevel).toBe("high");
 
-        const read = yield* client.Agent.get({ conversationId: agent.conversationId });
+        const read = yield* client.conversation(agent.conversationId).get();
 
         expect(read.model).toStrictEqual({ provider: "test", modelId: "test-model" });
         expect(read.thinkingLevel).toBe("high");
 
-        const partial = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          thinkingLevel: "low",
-        });
+        const partial = yield* client
+          .conversation(agent.conversationId)
+          .configure({ thinkingLevel: "low" });
 
         expect(partial.model).toStrictEqual({ provider: "test", modelId: "test-model" });
         expect(partial.thinkingLevel).toBe("low");
 
-        const clearedModel = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          model: null,
-        });
+        const clearedModel = yield* client
+          .conversation(agent.conversationId)
+          .configure({ model: null });
 
         expect(clearedModel.model).toBeUndefined();
         expect(clearedModel.thinkingLevel).toBe("low");
 
-        const clearedLevel = yield* client.Conversation.configure({
-          conversationId: agent.conversationId,
-          thinkingLevel: null,
-        });
+        const clearedLevel = yield* client
+          .conversation(agent.conversationId)
+          .configure({ thinkingLevel: null });
 
         expect(clearedLevel.thinkingLevel).toBe("off");
       }),

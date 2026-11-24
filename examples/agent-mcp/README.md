@@ -71,11 +71,12 @@ stay the same.
 
 ## What this proves
 
-- `agentMcp(agent, { expose })` publishes exactly the named one-shot calls, with
-  the `AgentApi` descriptions and schemas. `agentCli(url, { expose })` generates
-  one subcommand per call.
+- `agentMcp(AgentApi.clientInProcess(agent), { expose })` publishes exactly the
+  named one-shot calls, with the `AgentApi` descriptions and schemas.
+  `agentCli(AgentApi.clientHttp(url), { expose })` generates one subcommand per
+  call.
 - Both surfaces call the same handlers. A write through MCP is the same durable
-  entry a write through the CLI or `agentClient` would produce.
+  entry a write through the CLI or `AgentApi.clientHttp` would produce.
 - `commandId` is the submission's durable `requestId`, so a retried MCP call or
   CLI command is the same submission, not a second entry.
 - An `AgentApiError` comes back as an MCP tool error and a CLI failure, never as

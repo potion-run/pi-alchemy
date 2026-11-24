@@ -1,5 +1,5 @@
 import { NodeServices } from "@effect/platform-node";
-import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { AgentApi, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
 import { agentMcp } from "@potion.run/pi-alchemy/AgentMcp";
 import * as McpProtocol from "effect/ai/McpProtocol";
 import * as McpServer from "effect/ai/McpServer";
@@ -16,7 +16,7 @@ import { Assistant, expose } from "./agent.ts";
 const program = Effect.gen(function* () {
   const agent = yield* PiDurable(Assistant);
 
-  const server = agentMcp(agent, {
+  const server = agentMcp(AgentApi.clientInProcess(agent), {
     expose,
     name: "Agent",
   }).pipe(

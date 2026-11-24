@@ -1,3 +1,4 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   createModels,
   fauxAssistantMessage,
@@ -76,6 +77,51 @@ describe("Agent.define", () => {
 
         expect(second.conversationId).toBe(first.conversationId);
       }).pipe(Effect.provide(Agent.layer(Assistant))),
+    );
+
+    it.effect("starts the root conversation with the definition's agent change", () =>
+      Effect.gen(function* () {
+        const Configured = Agent.define("Configured", {
+          models: Agent.script([fauxAssistantMessage([fauxText("configured")])]),
+          agent: { model: { provider: "faux", modelId: "faux-1" } },
+        });
+
+        const agent = yield* PiDurable(Configured);
+        const conversation = yield* agent.conversation(agent.conversationId);
+        const resolved = yield* Effect.promise(() => conversation.agent(BACKGROUND_CONTEXT));
+
+        expect(resolved.model).toStrictEqual({ provider: "faux", modelId: "faux-1" });
+      }),
+    );
+
+    it.effect("starts created and forked conversations with the definition's agent change", () =>
+      Effect.gen(function* () {
+        const Configured = Agent.define("ConfiguredChildren", {
+          models: Agent.script([]),
+          agent: { model: { provider: "faux", modelId: "faux-1" } },
+        });
+
+        const agent = yield* PiDurable(Configured);
+        const created = yield* agent.createConversation;
+        const createdAgent = yield* Effect.promise(() => created.agent(BACKGROUND_CONTEXT));
+
+        expect(createdAgent.model).toStrictEqual({ provider: "faux", modelId: "faux-1" });
+
+        yield* agent.submit({
+          type: "write",
+          entry: { kind: "app.note", data: { text: "fork me" } },
+        });
+
+        const page = yield* agent.entriesPage(agent.conversationId, {}, 10);
+        const entry = page.items[0];
+
+        if (entry === undefined) throw new Error("the submitted entry is missing");
+
+        const forked = yield* agent.forkConversation(agent.conversationId, entry.id);
+        const forkedAgent = yield* Effect.promise(() => forked.agent(BACKGROUND_CONTEXT));
+
+        expect(forkedAgent.model).toStrictEqual({ provider: "faux", modelId: "faux-1" });
+      }),
     );
 
     it.effect("keeps plain options working without a definition", () =>

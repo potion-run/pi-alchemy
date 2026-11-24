@@ -61,34 +61,56 @@ Two halves, the same seam alchemy uses for its own integrations:
 - `Registry.fromToolkit(toolkit)` from `/Domain` — a `@alchemy.run/domain` Api
   (or any `effect/ai` toolkit) as the agent's tools, exposing only what the
   caller listed;
-- `agentHttp(agent)` — submit, wait, and read over `effect/http`, failures
-  mapped to `400`/`503` with the tag and its fix sentence;
-- `AgentApi` / `agentApiHandler(agent)` / `agentClient(url)` /
-  `makeAgentAtoms(url)` — the conversation's published language: `Submit`,
-  `Submission.status`/`Submission.wait`, `Agent.get`/`Conversation.configure`,
-  `Conversation.watch`/`Conversations.watch`, the live task graph, and paged
-  entries, over NDJSON HTTP with per-call headers on every call and stream.
-  `CreateConversation`/`ForkConversation` take a `commandId`, so a retry
-  returns the first result instead of a second conversation; a defect in a
-  handler or `authorize` reaches the client as `AgentApiError`
-  (`reason: "AgentApiDefect"`), never as a raw defect;
-  `resumableConversation(client, ...)` reconnects a dropped watch from the
-  newest entry it has seen. Atoms are provided by `effect/reactivity`, so React
-  uses `@effect/atom-react` without this package depending on React;
-- `agentClientInProcess(agent)` / `agentClientInProcessLayer(agent)` — the same
-  typed client without an HTTP round trip, for a webhook, cron job, test, or the
-  Worker's own `fetch`. `AgentClientService` is the long-lived service form.
-  `agentRpcClient(url)` and `agentRpcClientInProcess(agent)` are the flat
-  `(tag, payload)` clients a `Registry.fromRpcGroup` bridge consumes, so one
-  agent can call another through the published `AgentApi`;
+- `Agent.define(name, options)` — a named, platform-free definition. `agent`
+  sets the conversation's default model and thinking level (the host passes it
+  to `harness.root`), so a definition no longer needs a `conversationCreated`
+  hook to configure itself. `Agent.script(responses)` builds a scripted model
+  catalog for tests and demos, so no example hand-writes a faux provider;
+- `PiDurable(definition)`: `submit`, `submitTo`, `wait`, `ask`/`askTo` (submit
+  user input, wait, and return the answer entry), `entries`, `entriesPage`,
+  `conversations`, `conversation`, `createConversation`, `forkConversation`,
+  `watchConversation`, `watchActivity`, `wake`, `resume`, `close`, and
+  `harness` as the unwrapped escape hatch;
+- `AgentStory` — alchemy's Story vocabulary for an agent: `AgentStory.make(
+  Assistant)` then `AgentStory.given/when/replied/toolCalled/toolReplied/
+  rejected`, with `steps.then` for a custom assertion. Each run opens a fresh
+  in-process host, so a story needs no `it.layer`. `Transcript.textOf`,
+  `toolResultOf`, and `toolTextOf` are the transcript helpers every example
+  used to copy;
+- `AgentApi` — the conversation's published language, as an alchemy `Api`
+  class: `Submit`, `Submission.status`/`Submission.wait`, `Agent.get`/
+  `Conversation.configure`, `Conversation.watch`/`Conversations.watch`, the
+  live task graph, and paged entries. `AgentApi.client` takes any protocol
+  (`agentProtocolHttp(url)`, `agentProtocolInProcess(agent)`), and
+  `clientHttp`/`clientInProcess`/`layerClient*` provide one. Host-wide calls
+  sit on the client (`client.Conversations.list`, `client.CreateConversation`),
+  a conversation's calls hang off `client.conversation(id)` (there is no
+  payload repeating its id), and the root signature `client("Submit", payload)`
+  is the flat form atoms and a tool bridge consume. `CreateConversation`/`ForkConversation` take a `commandId`, so
+  a retry returns the first result instead of a second conversation;
+  `resumableConversation(bound, {}, options)` reconnects a dropped watch from
+  the newest entry it has seen; `makeAgentAtoms(api, protocol)` is the same
+  surface for `effect/reactivity`, so React uses `@effect/atom-react` without
+  this package depending on React;
+- `AgentApi.make(name, { serve, middleware })` — publish another Api's group
+  (for example a domain's `BankApi.group`) on the same surface, so one URL and
+  one typed client reach both; `agentApiHandler(agent, { group, serve })`
+  forwards each merged tag to the client that serves it.
+  `AgentApi.subset({ expose })` publishes only the named calls, and an unknown
+  tag fails at construction with `AgentApiConfigError`;
+- `Middleware` — authentication as an `RpcMiddleware.Service`, copied from
+  `@alchemy.run/domain`: `AgentApi.make("ChatApi", { middleware: [Session] })`
+  refuses a call (typed, on both the client and the server) before its handler
+  runs, and `agentApiHandler(agent, { group, provide: SessionLive })` builds
+  the server with it. A defect still reaches the client as `AgentApiError`
+  with `reason: "AgentApiDefect"`;
 - `agentTelemetry({ tracer, serviceName })` — a `HarnessOptions.telemetry`
   adapter over an Effect tracer, so alchemy's `Cloudflare.Telemetry()` or
   `Axiom.Telemetry()` sees `pi.durable.*` spans in the same waterfall as the
   request that submitted them. `propagation` uses W3C `traceparent`;
-- `AgentApi.subset({ expose })` — publish only the named calls. An unknown tag
-  fails at construction with `AgentApiConfigError` naming the valid tags;
-  `agentApiHandler(agent, { group })` serves the subset, and a call outside it
-  is rejected instead of reaching a handler;
+- `MemoryAgentObject` / `memoryAgentSockets` — the object ceremony over
+  `MemoryHost`, with fake sockets, so `fetch`/`api`/`live`/failed-Harness
+  behaviour is a normal test instead of a Workerd-only one;
 - `CloudflareAgentWorker<Session>()("Chat", options)` from
   `/CloudflareAgentWorker` — the Cloudflare deployment preset. It is curried so
   the Durable Object class and the `binding`/`secrets` literal keys are both
@@ -98,45 +120,6 @@ Two halves, the same seam alchemy uses for its own integrations:
   classes in one Worker, with one namespace binding per class and one
   `new_sqlite_classes` migration naming all of them. The subpath carries the
   optional `@alchemy.run/cloudflare` peer;
-- `CloudflareAgentSession(state, definition)` from `/Cloudflare` — opens the host,
-  acquires the agent, and arms the object's single alarm in one scoped effect;
-- `CloudflareAgentObject(Assistant, options)` from `/CloudflareAgentObject` — the
-  Durable Object class itself: config from `env`, the shared `agentObject`
-  inside `blockConcurrencyWhile`, the scope and alarm kept for the object's
-  lifetime, and a failed Harness resetting the object by default. The app
-  supplies only `fetch`. `live: { path, authorizeUpgrade? }` adds hibernating
-  WebSocket live reads: `authorizeUpgrade(request)` refuses the handshake before
-  a socket exists, the object accepts with `ctx.acceptWebSocket`, restores
-  sockets from attachments after a wake, and reopens the Harness only when it
-  has work;
-- `agentWebSocketHandler(agent)` / `agentWebSocketClient(url)` /
-  `serveAgentWebSocket(agent, socket)` from `/AgentWebSocket` — the stream
-  surface over a WebSocket: `Conversation.watch`, `Activity.watch`, and
-  `Conversations.watch` push instead of holding an HTTP response open. Calls
-  stay on `agentApiHandler`; `resumableConversation` works over the socket
-  client. The socket uses JSON serialization, matching alchemy's hibernating
-  RPC transport. A host that owns its sockets calls `serveAgentWebSocket` from
-  `fetch` after accepting the pair; `CloudflareAgentObject` is the hibernating
-  Cloudflare path;
-- `agentCli(url, { expose })` from `/AgentCli` and `agentMcp(agent | url,
-  { expose })` from `/AgentMcp` — one-shot calls as a terminal and as MCP tools.
-  Stream tags are rejected at construction; CLI and MCP never publish a call
-  that cannot return once;
-- `RivetHost` / `RivetAgentSession(definition)` / `RivetAlarm(definition)` from
-  `/Rivet` — the actor host: the Harness opens over the actor's SQLite storage,
-  one memoized Harness per activation, one serialized alarm writer, and the
-  same resume order as `CloudflareAlarm`. It ships from the subpath because
-  `@alchemy.run/rivet` is an optional peer;
-- `RivetAgentObject(Assistant, options)` from `/RivetAgentObject` — the actor
-  record for `Rivet.DurableObject(id, props, RivetAgentObject(Assistant))`, with
-  the app's `methods`, `fetch`, and `live` path. It runs the same shared
-  `agentObject` as `CloudflareAgentObject`; the Rivet adapter accepts live reads
-  through the control plane's gateway and has no instance reset, so an app that
-  recovers a failed Harness supplies `onHarnessClosed`;
-- `agentHttpApi(group, { agent, expose })` from `/AgentHttpApi` — the same
-  one-shot calls as a REST/OpenAPI facade over plain HTTP JSON, with typed
-  status mapping and `authorize` preserved. Streams are rejected at
-  construction;
 - `Registry.fromRpcGroup({ apiName, group, client, expose })` from `/Domain` —
   tools for an Api reached over a network client, for an agent that runs in its
   own Worker (where `DomainAi.toToolkit`'s in-process client does not apply);
@@ -221,123 +204,144 @@ the consumer owns the one-time `setup`.
 ## Quick start
 
 ```typescript
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { AssistantEntry } from "@earendil-works/pi-durable";
-import { Agent, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { Agent, MemoryHost, PiDurable, Transcript } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 
 const models = createModels();
 models.setProvider(openaiProvider()); // reads OPENAI_API_KEY
 
-const Assistant = Agent.define("Assistant", { models });
+const Assistant = Agent.define("Assistant", {
+  models,
+  // Every conversation this host opens starts on this model.
+  agent: { model: { provider: "openai", modelId: "gpt-6-luna" } },
+});
 
 const program = Effect.gen(function* () {
   const agent = yield* PiDurable(Assistant);
-  const submission = yield* agent.submit({
-    type: "input",
-    content: "What is the capital of France?",
-  });
-  const settled = yield* agent.wait(submission);
+  const answer = yield* agent.ask("What is the capital of France?");
 
-  if (settled.status !== "done" || settled.type !== "input") {
-    return "no answer";
-  }
-
-  const answer = yield* agent.harness.commit(
-    (tx) => tx.entry(AssistantEntry, settled.answer),
-    BACKGROUND_CONTEXT,
-  );
-
-  return answer === undefined ? "nothing committed" : "answer committed";
+  return Transcript.textOf(answer) ?? "no answer";
 }).pipe(Effect.provide(MemoryHost()));
 ```
 
-`Agent.define` is optional: `PiDurable({ models })` still works. A definition
-earns its place when the agent is hosted by more than one entry point or when a
-host must prove it is serving the same agent. `Agent.layer(Assistant)` acquires
-that definition once for the layer's lifetime and exposes it as `AgentRuntime`.
+`Agent.define` is optional: `PiDurable({ models })` still works, and a
+conversation without a default is configured with `Conversation.configure` or
+the `conversationCreated` hook. A definition earns its place when the agent is
+hosted by more than one entry point, when a host must prove it is serving the
+same agent, or when the conversation's defaults belong with the agent.
+`Agent.layer(Assistant)` acquires that definition once for the layer's lifetime
+and exposes it as `AgentRuntime`.
 
-The submission's answer is a value, not yet an entry; commit it in the same
-place your app records state. `MemoryHost` keeps nothing across a restart —
-swap it for `CloudflareHost` on a Durable Object, and the agent code above
-stays the same. A runnable, credential-free version is
-[`examples/hello-agent`](./examples/hello-agent).
+`MemoryHost` keeps nothing across a restart — swap it for the Cloudflare object
+or the Rivet actor, and the agent code above stays the same. A runnable,
+credential-free version is [`examples/hello-agent`](./examples/hello-agent).
 
 ## Publish the conversation
 
 The Harness is the source of truth; `AgentApi` is how a frontend reaches it.
-It mirrors `@alchemy.run/domain`'s Api conventions rather than inventing a
-transport: commands take a `commandId` for idempotent retries, live reads are
-streams, entries are a paged read, and every failure is one typed error.
-Identity travels in per-call headers and is verified by `authorize` before any
-handler runs.
+It is an alchemy `Api`: one typed client over any protocol, one server, and
+middleware in front of both. Commands take a `commandId` for idempotent
+retries, live reads are streams, entries are a paged read, and every failure
+is one typed error.
+
+Authentication is an `RpcMiddleware.Service`, the same way a domain declares
+it. It runs before every handler, including every stream before it opens,
+and its typed refusal is what the client sees:
 
 ```typescript
-import { agentApiHandler } from "@potion.run/pi-alchemy";
+import { AgentApi, AgentApiError, agentApiHandler } from "@potion.run/pi-alchemy";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+
+class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", {
+  message: Schema.String,
+}) {}
+
+class Session extends RpcMiddleware.Service<Session>()("Chat/Session", {
+  error: Unauthorized,
+}) {}
+
+// Reads the caller's header; refuses a call without one.
+const SessionLive = Layer.succeed(Session, (effect, { headers }) =>
+  headers.authorization === undefined
+    ? Effect.fail(
+        Unauthorized.make({
+          message: "The caller sent no token. Fix: send `authorization` on every call.",
+        }),
+      )
+    : effect,
+);
+
+export const ChatApi = AgentApi.make("ChatApi", { middleware: [Session] });
 
 const { handler } = agentApiHandler(agent, {
   path: "/api/agent",
-  // Runs before every handler and every stream; the handler never sees a call
-  // that fails it.
-  authorize: ({ tag, headers }) => verifyCaller(tag, headers),
+  group: ChatApi.group,
+  provide: SessionLive,
   // Optional: the ambient tracer for the RPC server and its handlers.
   tracing: agentTracing(env),
 });
 return { fetch: handler };
 ```
 
-A defect thrown by a handler or by `authorize` is returned as `AgentApiError`
+A defect thrown by a handler or by middleware is returned as `AgentApiError`
 with `reason: "AgentApiDefect"`, so a client only ever matches the declared
 error type.
 
 The same surface in Effect code, with per-call headers:
 
 ```typescript
-const client = yield * agentClient("https://app.example/api/agent");
+const client = yield * ChatApi.clientHttp("https://app.example/api/agent");
+
 const call = { headers: { authorization: `Bearer ${token}` } };
 const draft = { type: "write", entry: { kind: "app.note", data: { text: "hello" } } };
 
+// Bind the conversation once; every call below leaves the id out.
+const chat = client.conversation(conversationId);
+
 // `commandId` becomes the submission's durable `requestId`: the same id is the
 // same submission, not a second note.
-const commandId = crypto.randomUUID();
-const accepted = yield * client.Submit({ conversationId, commandId, draft }, call);
+const accepted = yield * chat.submit({ commandId: crypto.randomUUID(), draft }, call);
 
 // The first frame is the whole view; every later frame is Chord operations.
-const frames = client.Conversation.watch({ conversationId }, call);
+const frames = chat.watch({}, call);
 const first = yield * frames.pipe(Stream.take(1), Stream.runHead);
 const view = Option.isSome(first) && first.value.kind === "snapshot" ? first.value.view : undefined;
 
 // Resolves from the durable record, so a reopen does not lose the answer.
-const submission = { conversationId, submissionId: accepted.submissionId };
-const settled = yield * client.Submission.wait(submission, call);
+const settled = yield * chat.wait(accepted.submissionId, call);
+
+// One turn: submit and wait.
+const answered = yield * chat.ask("hello", call);
 
 // Create and fork are retry-safe with a `commandId`; without one, each call
 // creates a new conversation.
 const created = yield * client.CreateConversation({ commandId: crypto.randomUUID() }, call);
-const fork = { conversationId, entryId, commandId: crypto.randomUUID() };
-const forked = yield * client.ForkConversation(fork, call);
+const forked =
+  yield *
+  client.ForkConversation({ conversationId, entryId, commandId: crypto.randomUUID() }, call);
 
-const info = yield * client.Agent.get({ conversationId }, call);
+const info = yield * chat.get(call);
 // `null` clears a field; an absent field leaves it as it is.
-const change = { conversationId, thinkingLevel: "high" };
-const configured = yield * client.Conversation.configure(change, call);
+const configured = yield * chat.configure({ thinkingLevel: "high" }, call);
 ```
 
 The same client in process, and an agent as another agent's tool:
 
 ```typescript
-// No socket: the client writes straight into agentApiHandler's protocol.
-const inProcess = yield * agentClientInProcess(agent);
-const page = yield * inProcess.Entries.list({ conversationId });
+// No socket: the client writes straight into the Api's in-process server.
+const inProcess = yield * AgentApi.clientInProcess(agent);
+const page = yield * inProcess.conversation(conversationId).entries();
 
 // One agent's published Api as another agent's tools.
 import { Registry } from "@potion.run/pi-alchemy/Domain";
 const bridge = Registry.fromRpcGroup({
   apiName: "Agent",
-  group: AgentApi,
-  client: agentRpcClientInProcess(subAgent),
+  group: AgentApi.group,
+  client: AgentApi.clientInProcess(subAgent),
   expose: ["Submit", "Submission.status", "Entries.list"],
 });
 // Provide bridge.layer where the supervisor runs.
@@ -349,30 +353,30 @@ A browser surface can publish less than the full group:
 const BrowserApi = AgentApi.subset({
   expose: ["Conversation.watch", "Conversation.configure", "Entries.list", "Conversations.list"],
 });
-const { handler } = agentApiHandler(agent, { path: "/api/agent", group: BrowserApi });
+const { handler } = agentApiHandler(agent, { path: "/api/agent", group: BrowserApi.group });
 ```
 
 `client.Conversations.watch(call)` opens with a
 `{ kind: "snapshot", conversations }` frame, then emits one
 `{ kind: "changed", conversation }` per commit.
-`resumableConversation(client, { conversationId }, { call })` re-subscribes a
-dropped watch from the newest entry id it saw in a snapshot; a new snapshot
-after a reconnect is authoritative.
+`resumableConversation(chat, {}, { call })` re-subscribes a dropped watch from
+the newest entry id it saw in a snapshot; a new snapshot after a reconnect is
+authoritative.
 
-Headers are the actor contract. `authorize` sees the RPC tag and the request's
-headers, and it validates only: it cannot rewrite the payload. AgentApi does not
-persist an actor into conversation config, because pi-durable's
-`SubmissionDraft` has no actor field; an inferred actor would be a durable
-record the Harness never agreed to. Durable attribution is the app's own layer:
-commit your own entry or document, keyed by the `commandId` you sent.
+Middleware is the actor contract. It sees the RPC's tag, headers, and payload,
+and it can refuse but not rewrite. AgentApi does not persist an actor into
+conversation config, because pi-durable's `SubmissionDraft` has no actor field;
+an inferred actor would be a durable record the Harness never agreed to.
+Durable attribution is the app's own layer: commit your own entry or document,
+keyed by the `commandId` you sent.
 
 React reads the same group through `effect/reactivity` atoms:
 
 ```tsx
 // src/agent.ts — once per origin, at module scope
-import { makeAgentAtoms } from "@potion.run/pi-alchemy";
+import { AgentApi, agentProtocolHttp, makeAgentAtoms } from "@potion.run/pi-alchemy";
 
-export const Agent = makeAgentAtoms("/api/agent");
+export const Agent = makeAgentAtoms(ChatApi, agentProtocolHttp("/api/agent"));
 ```
 
 ```tsx
@@ -418,7 +422,7 @@ export function Chat({ conversationId }: { readonly conversationId: number }) {
 
     // The pull's next frame arrives only when the server publishes one, so this
     // loop — and nothing else — keeps the view live. Drop it for an
-    // on-demand view, or use `agentClient` in an Effect fiber instead (below).
+    // on-demand view, or use the typed client in an Effect fiber instead (below).
     if (!chunk.value.done) pull();
   }, [chunk, pull]);
 
@@ -479,12 +483,13 @@ delivers every frame without a write per frame and without accumulating frame
 history. Fold it with the same function:
 
 ```typescript
-import { agentClient } from "@potion.run/pi-alchemy";
+import { AgentApi, agentProtocolHttp } from "@potion.run/pi-alchemy";
 import * as Stream from "effect/Stream";
 
-const client = yield * agentClient("/api/agent");
+const client = yield * AgentApi.client(agentProtocolHttp("/api/agent"));
+const chat = client.conversation(conversationId);
 
-const views = client.Conversation.watch({ conversationId }).pipe(
+const views = chat.watch().pipe(
   Stream.mapAccum(
     (): ConversationView | undefined => undefined,
     (view, frame) => {
@@ -532,7 +537,7 @@ export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, 
       ...Assistant.config,
       models,
     })),
-  fetch: async (request, { session }) => (await handlerFor(session.agent)).handler(request),
+  api: { path: "/api/agent" },
   // Optional: hibernating live reads, authorized before the socket is accepted.
   live: {
     path: "/api/agent/live",
@@ -553,12 +558,12 @@ silently dropped:
 import { agentCli } from "@potion.run/pi-alchemy/AgentCli";
 import { agentMcp } from "@potion.run/pi-alchemy/AgentMcp";
 
-const cli = agentCli("https://app.example/api/agent", {
+const cli = agentCli(AgentApi.clientHttp("https://app.example/api/agent"), {
   expose: ["Submit", "Submission.wait", "Entries.list", "Conversations.list"],
   headers: { authorization: `Bearer ${token}` },
 });
 
-const mcp = agentMcp(agent, {
+const mcp = agentMcp(AgentApi.clientInProcess(agent), {
   expose: ["Submit", "Submission.status", "Entries.list"],
 });
 ```
@@ -572,7 +577,7 @@ An agent is another client of the published language, not a second backend:
   `Registry.fromRpcGroup(...)` when the agent reaches it over a network client.
   Expose only the calls the agent needs; the domain's middleware, `decide`, and
   `validate` still run.
-- Identity travels in per-call headers and is verified by `authorize`. An agent
+- Identity travels in per-call headers and is verified by middleware. An agent
   turn has no `HttpServerRequest`, and AgentApi does not persist an actor into
   conversation config because pi-durable's `SubmissionDraft` has no actor
   field. Durable attribution is the app's own commit, keyed by the `commandId`
@@ -593,9 +598,9 @@ An agent is another client of the published language, not a second backend:
 ## Examples
 
 [`examples/hello-agent`](./examples/hello-agent) is the smallest rung: one
-`Agent.define`, `MemoryHost`, `PiDurable`, and one submit/wait/read. It runs
-without an API key because the model is scripted, and its test covers the same
-API plus `agentClientInProcess`.
+`Agent.define`, `MemoryHost`, and `agent.ask`. It runs without an API key
+because `Agent.script` scripts the model, and its test is one `AgentStory`
+line plus a `Transcript.textOf` assertion.
 
 [`examples/domain-tools`](./examples/domain-tools) gives the agent a domain
 `effect/ai` toolkit as its tools through `Registry.fromToolkit`, and keeps the
@@ -606,7 +611,7 @@ over stdio and as a generated CLI, both over the same one-shot `AgentApi` calls.
 
 [`examples/agent-of-agents`](./examples/agent-of-agents) is a supervisor whose
 tools are another agent's published `AgentApi`, through
-`Registry.fromRpcGroup` and `agentRpcClientInProcess`.
+`Registry.fromRpcGroup` and `AgentApi.clientInProcess`.
 
 [`examples/cloudflare-object`](./examples/cloudflare-object) is the minimal
 Cloudflare deployment: `CloudflareAgentObject` for the Durable Object ceremony
@@ -625,7 +630,7 @@ types its `env`, `CloudflareAgentSession` opens the host and the alarm, and
 `agentApiHandler` serves the published surface from `Session.fetch`.
 `effect/http-api` still owns `POST /api/sessions`, and an `AtomHttpApi` mutation
 creates a session from the React client. The browser reads through
-`agentClient` (`Conversations.watch`, `resumableConversation`,
+`AgentApi` (`Conversations.watch`, `resumableConversation`,
 `Activity.watch`, `Entries.list`), writes through `makeAgentAtoms` (`Submit`,
 `CreateConversation`, `ForkConversation`), and keeps one ephemeral presence
 WebSocket for typing: the conversation itself is `AgentApi` over NDJSON.
@@ -653,7 +658,7 @@ pnpm --dir examples/rivet-object test
 
 The root entry carries no optional peer. Modules that reach a platform ship
 from subpaths (`@potion.run/pi-alchemy/Cloudflare`, `/CloudflareAgentObject`,
-`/CloudflareAgentWorker`, `/Rivet`, `/RivetAgentObject`, `/AgentWorker`,
+`/CloudflareAgentWorker`, `/Rivet`, `/RivetAgentObject`, `/RivetAgentWorker`, `/AgentWorker`,
 `/E2B`, `/Daytona`, `/Domain`), so an Effect test that only needs `MemoryHost`
 never installs alchemy, and alchemy never installs into a runtime-only
 consumer. `AgentObject` and `AgentLive` carry no peer, so the shared seam stays

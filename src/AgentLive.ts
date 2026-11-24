@@ -95,7 +95,7 @@ export interface HibernatingAgentLiveOptions extends Omit<AgentApiOptions, "path
   /**
    * Refuse the upgrade before a socket is accepted. A browser cannot set
    * custom handshake headers, so check the origin cookie or a signed query
-   * token here; `authorize` still guards every RPC once connected.
+   * token here; the Api's middleware still guards every RPC once connected.
    */
   readonly authorizeUpgrade?: (request: Request) => Effect.Effect<void, AgentApiError>;
 }
@@ -508,7 +508,7 @@ export const hibernatingAgentLive = (
     const serialization = yield* Effect.provideContext(RpcSerialization.RpcSerialization, context);
     const transport = yield* makeTransport(sockets, serialization);
 
-    const group: RpcGroup.RpcGroup<AgentRpcs> = AgentApi;
+    const group: RpcGroup.RpcGroup<AgentRpcs> = AgentApi.group;
 
     const server = RpcServer.make(group).pipe(
       Effect.provide(agentApiLayer(agent, apiOptions)),

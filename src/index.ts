@@ -1,31 +1,29 @@
 export {
   AgentApi,
   AgentApiError,
-  AgentClientService,
-  agentApi,
+  AgentApiDescriptions,
   agentApiHandler,
   agentApiLayer,
-  agentClient,
-  agentClientInProcess,
-  agentClientInProcessLayer,
-  agentProtocol,
-  agentRpcClient,
-  agentRpcClientInProcess,
+  agentProtocolHttp,
+  agentProtocolInProcess,
+  makeAgentApi,
   makeAgentAtoms,
   resumableConversation,
-  type Accepted,
+  type AgentApiClass,
+  type AgentApiMakeOptions,
   type AgentApiOptions,
-  type AgentApiRequest,
-  type AgentApiSubset,
+  type AgentApiServed,
   type AgentApiSubsetOptions,
   type AgentApiTag,
-  type AgentRpcClient,
   type AgentAtoms,
   type AgentAtomsOptions,
   type AgentCallOptions,
   type AgentClient,
   type AgentClientFailure,
-  type AgentClientOptions,
+  type AgentConversation,
+  type AgentSubmitOptions,
+  type Accepted,
+  type ClientKey,
   type ConfigureConversationPayload,
   type ConversationWatchPayload,
   type CreateConversationPayload,
@@ -35,6 +33,8 @@ export {
   type ResumableConversationOptions,
   type SubmissionPayload,
   type SubmitPayload,
+  type UserInput,
+  type WebHandler,
 } from "./AgentApi.ts";
 
 export type {
@@ -45,6 +45,12 @@ export type {
 } from "./Protocol.ts";
 
 export * as Agent from "./Agent.ts";
+
+export * as AgentStory from "./AgentStory.ts";
+
+export * as Middleware from "./Middleware.ts";
+
+export * as Transcript from "./Transcript.ts";
 
 export { AgentRuntime, type AgentDefinition } from "./Agent.ts";
 
@@ -75,8 +81,6 @@ export {
   type AgentError,
 } from "./Errors.ts";
 
-export { agentHttp } from "./Http.ts";
-
 export {
   agentObject,
   type AgentObjectCore,
@@ -96,6 +100,15 @@ export {
 export { agentSession, type AgentSession } from "./AgentSession.ts";
 
 export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
+
+export {
+  MemoryAgentObject,
+  memoryAgentSockets,
+  type MemoryAgentObjectOptions,
+  type MemoryAgentSocketHandlers,
+  type MemoryAgentSocketPair,
+  type MemoryAgentSockets,
+} from "./MemoryAgentObject.ts";
 
 export { Models, type ModelLockOptions } from "./ModelLock.ts";
 

@@ -16,7 +16,7 @@ import type {
 import * as Schema from "effect/Schema";
 
 /**
- * The wire values shared by `agentHttp` and `AgentApi`.
+ * The wire values `AgentApi` publishes and decodes.
  *
  * pi-durable's records carry branded ids and pi-ai messages that have no
  * exported Schema at this pin. Each schema below validates the structural

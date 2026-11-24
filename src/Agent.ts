@@ -1,3 +1,5 @@
+import { createModels, fauxProvider, type AssistantMessage } from "@earendil-works/pi-ai";
+import type { HarnessOptions } from "@earendil-works/pi-durable";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -53,6 +55,28 @@ export const define = <const Name extends string>(
     definitionId,
     config: { ...toAgentConfig(options), definition },
   };
+};
+
+/**
+ * A model catalog whose provider answers from a fixed script, one response
+ * per model turn. The definition's `agent` change names the faux model, so a
+ * new conversation starts on it without a `conversationCreated` hook.
+ *
+ * ```typescript
+ * const Assistant = Agent.define("Assistant", {
+ *   models: Agent.script([fauxAssistantMessage([fauxText("Hi.")])]),
+ *   agent: { model: { provider: "faux", modelId: "faux-1" } },
+ * });
+ * ```
+ */
+export const script = (responses: ReadonlyArray<AssistantMessage>): HarnessOptions["models"] => {
+  const faux = fauxProvider();
+  faux.setResponses([...responses]);
+
+  const models = createModels();
+  models.setProvider(faux.provider);
+
+  return models;
 };
 
 /**

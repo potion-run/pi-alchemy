@@ -20,7 +20,7 @@ export const TELEMETRY_RELAY_PATH = "/api/telemetry";
  * no token ever reaches the browser. With no destination configured the relay
  * accepts the batch and drops it, so the demo works without a collector.
  *
- * `authorize` is unset because this demo has no credential: `x-chat-user` is a
+ * No middleware guards this relay because the demo has no credential: `x-chat-user` is a
  * display name, not a session. A real deployment should gate this public
  * endpoint (a session cookie or a signed client token).
  */

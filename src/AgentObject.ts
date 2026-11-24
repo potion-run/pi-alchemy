@@ -1,7 +1,11 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
+import type * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import * as S from "effect/String";
+import { agentApiHandler, type AgentApiGroup } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   hibernatingAgentLive,
@@ -49,6 +53,18 @@ export interface AgentObjectRuntime<R = never> {
   readonly alarm?: (config: AgentConfig) => Effect.Effect<void, AgentObjectError, R>;
 }
 
+/** The route an object serves `AgentApi` at. */
+export interface AgentObjectApiOptions {
+  /** The route the agent's published Api is served at. Default: `/api/agent`. */
+  readonly path?: HttpRouter.PathInput;
+  /**
+   * The Api to publish. Default: `AgentApi`. A guarded Api (`AgentApi.make`
+   * with middleware) needs the middleware services at handler build time, so
+   * an object that serves one supplies its own `fetch` with `agentApiHandler`.
+   */
+  readonly group?: AgentApiGroup;
+}
+
 /** What an app may add to an object. */
 export interface AgentObjectOptions {
   /** The app's HTTP surface. Omitted, every request answers 404. */
@@ -57,6 +73,19 @@ export interface AgentObjectOptions {
   onHarnessClosed?: (end: SessionEnd, session: AgentSession) => void;
   /** Serve the agent's live reads over a WebSocket at this path. */
   live?: HibernatingAgentLiveOptions;
+  /**
+   * Built once, inside the object's scope, before the session opens. Compose
+   * the graph yourself: `bridge.layer.pipe(Layer.provide(Handlers))`. A
+   * toolkit bridge captures its services at build time, so building it in the
+   * caller's scope would hand the Harness a bridge over services that scope
+   * closes.
+   */
+  provide?: Layer.Layer<never>;
+  /**
+   * Serve the agent's published `AgentApi` at this path (default
+   * `/api/agent`). The app's `fetch` still owns every other route.
+   */
+  api?: AgentObjectApiOptions;
 }
 
 /** The handlers a platform constructor forwards to. */
@@ -84,6 +113,41 @@ const liveUnavailable = () =>
     cause: new Error("No AgentLiveSockets for this host"),
   });
 
+/** The served `AgentApi`: its route and its handler. */
+interface AgentApiRoute {
+  readonly path: HttpRouter.PathInput;
+  readonly handler: (request: Request) => Promise<Response>;
+}
+
+/** A route with or without its trailing slash is one route. */
+const routePath = (path: string): string =>
+  path !== "/" && S.endsWith("/")(path) ? S.slice(0, -1)(path) : path;
+
+/** Whether a request's pathname belongs to the served Api. */
+const servesPath = (route: AgentApiRoute, pathname: string): boolean =>
+  route.path === "*" || routePath(route.path) === routePath(pathname);
+
+/** Build the Api's handler and hand its dispose to the object's scope. */
+const serveApi = (
+  agent: AgentSession["agent"],
+  options: AgentObjectApiOptions,
+): Effect.Effect<AgentApiRoute, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const path = options.path ?? "/api/agent";
+
+    const served =
+      options.group === undefined
+        ? agentApiHandler(agent, { path })
+        : agentApiHandler(agent, { path, group: options.group });
+
+    yield* Effect.addFinalizer(() =>
+      // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the handler's dispose is a settled promise; a rejection is a defect with no caller to recover it, and the finalizer must stay infallible.
+      Effect.promise(() => served.dispose()).pipe(Effect.ignoreCause),
+    );
+
+    return { path, handler: served.handler };
+  });
+
 /**
  * The whole object ceremony, independent of the platform's constructor shape:
  * resolve the config, open the session, restore live sockets, route the
@@ -98,6 +162,10 @@ export const agentObject = <R = never>(
   runtime: AgentObjectRuntime<R>,
 ): Effect.Effect<AgentObjectCore<R>, AgentObjectError, Scope.Scope | R> =>
   Effect.gen(function* () {
+    const provided = options.provide;
+
+    if (provided !== undefined) yield* Layer.build(provided);
+
     const session = yield* runtime.open(config);
 
     let live: Option.Option<HibernatingAgentLive> = Option.none();
@@ -141,6 +209,13 @@ export const agentObject = <R = never>(
 
     const current = Option.getOrUndefined(live);
     const alarm = runtime.alarm?.(config) ?? session.alarm;
+    const api = options.api;
+
+    // Built once per session: the handler closes over this one open agent.
+    const serveRequested =
+      api === undefined ? Effect.succeedNone : serveApi(session.agent, api).pipe(Effect.asSome);
+
+    const servedApi = yield* serveRequested;
 
     return {
       session,
@@ -148,9 +223,17 @@ export const agentObject = <R = never>(
       fetch: (request) =>
         Effect.gen(function* () {
           const served = Option.getOrUndefined(live);
+          const pathname = new URL(request.url).pathname;
 
-          if (served !== undefined && new URL(request.url).pathname === served.path) {
+          if (served !== undefined && pathname === served.path) {
             return yield* served.accept(request);
+          }
+
+          const route = Option.getOrUndefined(servedApi);
+
+          if (route !== undefined && servesPath(route, pathname)) {
+            // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the Api handler is the platform boundary: a throw is a defect the platform reports, not a typed agent failure.
+            return yield* Effect.promise(() => route.handler(request));
           }
 
           const handler = options.fetch;

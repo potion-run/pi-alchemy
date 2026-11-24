@@ -1,8 +1,6 @@
 import {
-  type AgentApiRequest,
   type AgentDefinition,
   Agent,
-  AgentApiError,
   agentApiHandler,
   agentTelemetry,
   Models,
@@ -15,9 +13,9 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Tracer from "effect/Tracer";
+import { ChatApi, SessionLive } from "./auth.ts";
 import { createChatHarnessOptions } from "./chat.ts";
 import type { AgentEnv } from "./env.ts";
-import { normalizeUsername } from "./identity.ts";
 import { PresenceHub } from "./presence.ts";
 import { agentTracing } from "./telemetry.ts";
 
@@ -71,24 +69,6 @@ async function sessionConfig(
   });
 }
 
-/**
- * The demo's caller identity. `AgentApi` validates every call and stream before
- * a handler runs; the username itself is never taken from the RPC payload.
- */
-const authorize = Effect.fn("Session.authorize")(function* (request: AgentApiRequest) {
-  const username = normalizeUsername(request.headers["x-chat-user"] ?? "");
-
-  if (username.length === 0) {
-    return yield* Effect.fail(
-      AgentApiError.make({
-        reason: "Unauthorized",
-        message:
-          "The caller sent no display name. `x-chat-user` is this demo's caller identity. Fix: send the normalized display name in the `x-chat-user` header on every `AgentClient` call and stream.",
-      }),
-    );
-  }
-});
-
 export class Session extends DurableObject<AgentEnv> {
   readonly #presence: PresenceHub;
   #session!: CloudflareAgentSession;
@@ -134,7 +114,8 @@ export class Session extends DurableObject<AgentEnv> {
       // The Worker forwards the original `.../api/sessions/<id>/api/agent` URL,
       // so the router's `:id` segment matches the conversation this host owns.
       path: "/api/sessions/:id/api/agent",
-      authorize,
+      group: ChatApi.group,
+      provide: SessionLive,
       // A Durable Object sees the Worker's env bindings, so the destination the
       // relay forwards to is available here. The same tracer instance the
       // Harness uses keeps the RPC handler and durable spans in one trace.

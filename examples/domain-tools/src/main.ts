@@ -1,7 +1,6 @@
-import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { MemoryHost, PiDurable, Transcript } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import { accountAssistant, accountBridge } from "./agent.ts";
-import { entryText } from "./transcript.ts";
 
 const email = "ada@example.com";
 
@@ -10,22 +9,12 @@ const program = Effect.gen(function* () {
     accountAssistant(email, `${email} is on the pro plan with a balance of 42.`),
   );
 
-  const submission = yield* agent.submit({
-    type: "input",
-    content: `What plan is ${email} on?`,
-  });
-  const settled = yield* agent.wait(submission);
-
-  if (settled.status !== "done" || settled.type !== "input") {
-    return yield* Effect.die(`The submission settled ${settled.status}.`);
-  }
-
+  const answer = yield* agent.ask(`What plan is ${email} on?`);
   const entries = yield* agent.entries();
-  const toolResult = entries.find((entry) => entry.kind === "pi.tool-result");
-  const answerEntry = entries.find((entry) => entry.id === settled.answer);
+  const toolResult = Transcript.toolResultOf(entries, "AccountSummary");
 
-  console.log(`tool: ${entryText(toolResult) ?? "(no tool result)"}`);
-  console.log(`answer: ${entryText(answerEntry) ?? "(no answer text)"}`);
+  console.log(`tool: ${Transcript.toolTextOf(toolResult) ?? "(no tool result)"}`);
+  console.log(`answer: ${Transcript.textOf(answer) ?? "(no answer text)"}`);
 });
 
 Effect.runPromise(

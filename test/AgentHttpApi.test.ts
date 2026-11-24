@@ -1,16 +1,37 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this suite declares an effect/rpc middleware and names the group types it guards; effect is pinned exactly. */
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
-import { AgentApi, AgentApiError, type AgentApiTag } from "../src/AgentApi.ts";
-import { agentHttpApi, type AgentHttpApiSurface } from "../src/AgentHttpApi.ts";
+import { AgentApi, type AgentApiTag } from "../src/AgentApi.ts";
+import {
+  agentHttpApi,
+  type AgentHttpApiOptions,
+  type AgentHttpApiSurface,
+} from "../src/AgentHttpApi.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
 
 const models = createModels();
+
+/** A request with no credentials. */
+class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
+  "Unauthorized",
+  { message: Schema.String },
+) {}
+
+/** Authentication before every call. */
+class Session extends RpcMiddleware.Service<Session>()("test/HttpSession", {
+  error: Unauthorized,
+}) {}
+
+const GuardedApi = AgentApi.make("GuardedHttpApi", { middleware: [Session] });
 
 const Accepted = Schema.Struct({
   conversationId: Schema.Int,
@@ -31,8 +52,13 @@ const Failure = Schema.Struct({
   message: Schema.String,
 });
 
-const open = (agent: AgentHandle, options: Omit<Parameters<typeof agentHttpApi>[1], "agent">) => {
-  const surface = agentHttpApi(AgentApi, { agent, ...options });
+const open = <R = never>(
+  agent: AgentHandle,
+  options: Omit<AgentHttpApiOptions<R>, "agent">,
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- the helper opens whichever Api class the suite passed; the facade reads only its group.
+  api: unknown = AgentApi,
+) => {
+  const surface = agentHttpApi(api, { agent, ...options });
 
   return { surface, dispose: surface.dispose };
 };
@@ -121,23 +147,27 @@ describe("agentHttpApi", () => {
       }).pipe(Effect.scoped),
     );
 
-    it.effect("runs authorize before the handler and maps its refusal to 401", () =>
+    it.effect("runs the middleware before the handler and maps its refusal to 401", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });
 
-        const { surface, dispose } = open(agent, {
-          expose: ["Submit", "Entries.list"],
-          authorize: ({ tag, headers }) =>
-            tag === "Submit" && headers["x-actor"] !== "alice"
-              ? Effect.fail(
-                  AgentApiError.make({
-                    reason: "Unauthorized",
-                    message:
-                      "The caller sent no actor header. Fix: send `x-actor: alice` on the request.",
-                  }),
-                )
-              : Effect.void,
-        });
+        const { surface, dispose } = open(
+          agent,
+          {
+            expose: ["Submit", "Entries.list"],
+            provide: Layer.succeed(Session, (effect, { rpc, headers }) =>
+              Predicate.isTagged(rpc, "Submit") && headers["x-actor"] !== "alice"
+                ? Effect.fail(
+                    Unauthorized.make({
+                      message:
+                        "The caller sent no actor header. Fix: send `x-actor: alice` on the request.",
+                    }),
+                  )
+                : effect,
+            ),
+          },
+          GuardedApi,
+        );
 
         yield* Effect.addFinalizer(() => Effect.promise(dispose).pipe(Effect.ignore));
 

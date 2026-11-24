@@ -1,9 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
-import { MemoryHost, PiDurable } from "../src/index.ts";
+import { Agent, MemoryHost, PiDurable } from "../src/index.ts";
+import { textOf } from "../src/Transcript.ts";
 
 const models = createModels();
 
@@ -31,6 +33,35 @@ describe("PiDurable", () => {
         const entries = yield* reader.entries();
         expect(entries[0]?.kind).toBe("app.note");
         expect(entries[0]?.data).toStrictEqual({ text: "hello" });
+      }),
+    );
+
+    it.effect("asks and returns the committed answer entry", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({
+          models: Agent.script([fauxAssistantMessage([fauxText("the answer")])]),
+          agent: { model: { provider: "faux", modelId: "faux-1" } },
+        });
+
+        const answer = yield* agent.ask("a question");
+
+        expect(answer.kind).toBe("pi.assistant");
+        expect(textOf(answer)).toBe("the answer");
+      }),
+    );
+
+    it.effect("fails ask with the reason when the run leaves the input unanswered", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({
+          models: Agent.script([]),
+          agent: { model: { provider: "faux", modelId: "faux-1" } },
+        });
+
+        const failure = yield* agent.ask("a question").pipe(Effect.flip);
+
+        expect(failure._tag).toBe("AgentRequestError");
+        expect(failure.message).toContain("reason: model_error");
+        expect(failure.message).toContain("Fix:");
       }),
     );
 

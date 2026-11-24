@@ -1,5 +1,5 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { agentClient, type AgentClient, type AgentClientFailure } from "@potion.run/pi-alchemy";
+import { AgentApi, type AgentClient, type AgentClientFailure } from "@potion.run/pi-alchemy";
 import { agentWebSocketClient } from "@potion.run/pi-alchemy/AgentWebSocket";
 import { evictDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
@@ -33,9 +33,9 @@ const withAgent = <A>(
   Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const client = yield* agentClient("https://example.com/api/agent", {
-          httpClient: workerHttpClient(),
-        });
+        const client = yield* AgentApi.clientHttp("https://example.com/api/agent").pipe(
+          Effect.provide(workerHttpClient()),
+        );
 
         return yield* use(client);
       }),
@@ -64,10 +64,7 @@ describe("CloudflareAgentObject", () => {
           webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => socket),
         }).pipe(
           Effect.flatMap((client) =>
-            client.Conversation.watch({ conversationId: ROOT_CONVERSATION_ID }).pipe(
-              Stream.take(1),
-              Stream.runHead,
-            ),
+            client.conversation(ROOT_CONVERSATION_ID).watch().pipe(Stream.take(1), Stream.runHead),
           ),
         ),
       ),
@@ -95,10 +92,7 @@ describe("CloudflareAgentObject", () => {
           webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => reopenedSocket),
         }).pipe(
           Effect.flatMap((client) =>
-            client.Conversation.watch({ conversationId: ROOT_CONVERSATION_ID }).pipe(
-              Stream.take(1),
-              Stream.runHead,
-            ),
+            client.conversation(ROOT_CONVERSATION_ID).watch().pipe(Stream.take(1), Stream.runHead),
           ),
         ),
       ),
@@ -110,22 +104,19 @@ describe("CloudflareAgentObject", () => {
 
   it("serves AgentApi and keeps the transcript across eviction", async () => {
     await withAgent((client) =>
-      client.Submit({
-        conversationId: ROOT_CONVERSATION_ID,
-        commandId: "object-write-1",
-        draft: {
+      client.conversation(ROOT_CONVERSATION_ID).submit(
+        {
           type: "write",
           entry: { kind: "app.note", data: { text: "through the object" } },
         },
-      }),
+        { commandId: "object-write-1" },
+      ),
     );
 
     // Evict the object; the next request must reopen the host from SQLite.
     await evictDurableObject(env.ASSISTANT.getByName("demo"));
 
-    const page = await withAgent((client) =>
-      client.Entries.list({ conversationId: ROOT_CONVERSATION_ID }),
-    );
+    const page = await withAgent((client) => client.conversation(ROOT_CONVERSATION_ID).entries());
 
     expect(page.items[0]?.kind).toBe("app.note");
     expect(page.items[0]?.data).toStrictEqual({ text: "through the object" });

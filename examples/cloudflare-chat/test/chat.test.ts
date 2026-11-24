@@ -16,7 +16,6 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
-  agentClient,
   type AgentClient,
   type AgentClientFailure,
   type ConversationFrame,
@@ -35,6 +34,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
+import { ChatApi } from "../src/auth.ts";
 import { createChatHarnessOptions } from "../src/chat.ts";
 import { queuedInputs } from "../src/client/inbox.ts";
 import { attributedPrompt } from "../src/identity.ts";
@@ -121,10 +121,9 @@ const withAgent = <A, E>(
   Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const client = yield* agentClient(
+        const client = yield* ChatApi.clientHttp(
           `https://example.com/api/sessions/${sessionId}/api/agent`,
-          { httpClient: workerHttpClient() },
-        );
+        ).pipe(Effect.provide(workerHttpClient()));
 
         return yield* use(client);
       }),
@@ -155,7 +154,7 @@ const nextViewWhere = (
   username: string,
   predicate: (view: ConversationView) => boolean,
 ): Effect.Effect<ConversationView, AgentClientFailure> =>
-  views(client.Conversation.watch({ conversationId }, auth(username))).pipe(
+  views(client.conversation(conversationId).watch({}, auth(username))).pipe(
     Stream.filter((view): view is ConversationView => view !== undefined && predicate(view)),
     Stream.take(1),
     Stream.runHead,
@@ -243,14 +242,12 @@ describe("chat application", () => {
               ),
             );
 
-            yield* alice.Submit(
-              {
-                conversationId: root,
-                commandId: "alice-prompt",
-                draft: { type: "input", content: aliceText, whenBusy: "followUp" },
-              },
-              auth("Alice"),
-            );
+            yield* alice
+              .conversation(root)
+              .submit(
+                { type: "input", content: aliceText, whenBusy: "followUp" },
+                { ...auth("Alice"), commandId: "alice-prompt" },
+              );
 
             yield* Fiber.join(aliceSeesAlice);
             yield* Fiber.join(bobSeesAlice);
@@ -264,14 +261,12 @@ describe("chat application", () => {
               ),
             );
 
-            yield* bob.Submit(
-              {
-                conversationId: root,
-                commandId: "bob-prompt",
-                draft: { type: "input", content: bobText, whenBusy: "followUp" },
-              },
-              auth("Bob Assistant"),
-            );
+            yield* bob
+              .conversation(root)
+              .submit(
+                { type: "input", content: bobText, whenBusy: "followUp" },
+                { ...auth("Bob Assistant"), commandId: "bob-prompt" },
+              );
 
             yield* Fiber.join(aliceSeesBob);
             yield* Fiber.join(bobSeesBob);
@@ -288,19 +283,14 @@ describe("chat application", () => {
 
     await withAgent(sessionId, "Alice", (client) =>
       Effect.gen(function* () {
-        const accepted = yield* client.Submit(
-          {
-            conversationId: root,
-            commandId: "heartbeat-prompt",
-            draft: { type: "input", content: "Answer and go idle", whenBusy: "followUp" },
-          },
-          auth("Alice"),
-        );
+        const accepted = yield* client
+          .conversation(root)
+          .submit(
+            { type: "input", content: "Answer and go idle", whenBusy: "followUp" },
+            { ...auth("Alice"), commandId: "heartbeat-prompt" },
+          );
 
-        const settled = yield* client.Submission.wait(
-          { conversationId: root, submissionId: accepted.submissionId },
-          auth("Alice"),
-        );
+        const settled = yield* client.conversation(root).wait(accepted.submissionId, auth("Alice"));
 
         expect(settled.id).toBe(accepted.submissionId);
         expect(["done", "unanswered"]).toContain(settled.status);
@@ -318,22 +308,18 @@ describe("chat application", () => {
 
     const accepted = await withAgent(sessionId, "Alice", (client) =>
       Effect.gen(function* () {
-        const first = yield* client.Submit(
-          {
-            conversationId: root,
-            commandId: "stable-request",
-            draft: { type: "input", content: text, whenBusy: "followUp" },
-          },
-          auth("Alice"),
-        );
-        const retried = yield* client.Submit(
-          {
-            conversationId: root,
-            commandId: "stable-request",
-            draft: { type: "input", content: text, whenBusy: "followUp" },
-          },
-          auth("Alice"),
-        );
+        const first = yield* client
+          .conversation(root)
+          .submit(
+            { type: "input", content: text, whenBusy: "followUp" },
+            { ...auth("Alice"), commandId: "stable-request" },
+          );
+        const retried = yield* client
+          .conversation(root)
+          .submit(
+            { type: "input", content: text, whenBusy: "followUp" },
+            { ...auth("Alice"), commandId: "stable-request" },
+          );
 
         expect(retried.submissionId).toBe(first.submissionId);
 
@@ -351,18 +337,16 @@ describe("chat application", () => {
 
     await withAgent(sessionId, "Alice", (client) =>
       Effect.gen(function* () {
-        const retried = yield* client.Submit(
-          {
-            conversationId: root,
-            commandId: "stable-request",
-            draft: { type: "input", content: text, whenBusy: "followUp" },
-          },
-          auth("Alice"),
-        );
+        const retried = yield* client
+          .conversation(root)
+          .submit(
+            { type: "input", content: text, whenBusy: "followUp" },
+            { ...auth("Alice"), commandId: "stable-request" },
+          );
 
         expect(retried.submissionId).toBe(accepted.submissionId);
 
-        const page = yield* client.Entries.list({ conversationId: root }, auth("Alice"));
+        const page = yield* client.conversation(root).entries({}, auth("Alice"));
         const userTexts = page.items.flatMap(
           (entry) =>
             entry.model?.flatMap((message) =>
@@ -470,10 +454,10 @@ describe("chat application", () => {
 
     await withAgent(sessionId, "Alice", (client) =>
       Effect.gen(function* () {
-        const head = yield* client.Conversation.watch({ conversationId: root }, auth("Alice")).pipe(
-          Stream.take(1),
-          Stream.runHead,
-        );
+        const head = yield* client
+          .conversation(root)
+          .watch({}, auth("Alice"))
+          .pipe(Stream.take(1), Stream.runHead);
 
         expect(Option.isSome(head) ? head.value : undefined).toMatchObject({
           kind: "snapshot",
@@ -515,10 +499,10 @@ describe("chat application", () => {
 
         yield* client.Conversations.list(auth("Alice"));
 
-        const refusedWatch = yield* client.Conversation.watch({ conversationId: root }).pipe(
-          Stream.runDrain,
-          Effect.flip,
-        );
+        const refusedWatch = yield* client
+          .conversation(root)
+          .watch()
+          .pipe(Stream.runDrain, Effect.flip);
 
         expect(refusedWatch._tag).toBe("AgentApiError");
       }),
@@ -570,26 +554,23 @@ describe("chat application", () => {
     await withAgent(sessionId, "Alice", (client) =>
       Effect.gen(function* () {
         // Newest first: the answer, with more before it.
-        const newest = yield* client.Entries.list(
-          { conversationId: root, order: "descending", take: 1 },
-          auth("Alice"),
-        );
+        const newest = yield* client
+          .conversation(root)
+          .entries({ order: "descending", take: 1 }, auth("Alice"));
         expect(newest.items).toHaveLength(1);
         expect(newest.next).toBeDefined();
 
         // Up to the input, the first entry: nothing before it.
-        const first = yield* client.Entries.list(
-          { conversationId: root, maxEntryId: input, order: "descending", take: 1 },
-          auth("Alice"),
-        );
+        const first = yield* client
+          .conversation(root)
+          .entries({ maxEntryId: input, order: "descending", take: 1 }, auth("Alice"));
         expect(first.items.map(({ id }) => id)).toEqual([input]);
         expect(first.next).toBeUndefined();
 
         // From the input forward: the input, then the answer.
-        const forward = yield* client.Entries.list(
-          { conversationId: root, minEntryId: input, order: "ascending", take: 1 },
-          auth("Alice"),
-        );
+        const forward = yield* client
+          .conversation(root)
+          .entries({ minEntryId: input, order: "ascending", take: 1 }, auth("Alice"));
         expect(forward.items.map(({ id }) => id)).toEqual([input]);
       }),
     );
@@ -655,14 +636,13 @@ describe("chat application", () => {
     await withAgent(sessionId, "Alice", () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const watcher = yield* agentClient(
+          const watcher = yield* ChatApi.clientHttp(
             `https://example.com/api/sessions/${sessionId}/api/agent`,
-            { httpClient: flakyWorkerHttpClient() },
-          );
+          ).pipe(Effect.provide(flakyWorkerHttpClient()));
           const attached = yield* Deferred.make<void>();
           const frames = resumableConversation(
-            watcher,
-            { conversationId: root },
+            watcher.conversation(root),
+            {},
             { call: auth("Alice"), retry: Schedule.spaced("50 millis") },
           ).pipe(
             Stream.tap((frame) =>
@@ -685,14 +665,12 @@ describe("chat application", () => {
 
           yield* Effect.promise(() =>
             withAgent(sessionId, "Bob", (writer) =>
-              writer.Submit(
-                {
-                  conversationId: root,
-                  commandId: "after-drop",
-                  draft: { type: "input", content: text, whenBusy: "followUp" },
-                },
-                auth("Bob"),
-              ),
+              writer
+                .conversation(root)
+                .submit(
+                  { type: "input", content: text, whenBusy: "followUp" },
+                  { ...auth("Bob"), commandId: "after-drop" },
+                ),
             ),
           );
 

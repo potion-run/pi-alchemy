@@ -1,9 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
-import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { MemoryHost, PiDurable, Transcript } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { NoteWriter, note, supervisor, supervisorModels, writerBridge } from "../src/agents.ts";
-import { entryText } from "../src/transcript.ts";
 
 const answer = "The worker's transcript now has the note.";
 
@@ -24,24 +23,12 @@ describe("agent of agents", () => {
         yield* Effect.gen(function* () {
           const agent = yield* PiDurable(Supervisor).pipe(Effect.provideContext(supervisorHost));
 
-          const submission = yield* agent.submit({
-            type: "input",
-            content: "Write the note through the worker.",
-          });
-          const settled = yield* agent.wait(submission);
-
-          expect(settled.status).toBe("done");
-
-          if (settled.status !== "done" || settled.type !== "input") {
-            throw new Error("the supervisor was not answered");
-          }
-
+          const answerEntry = yield* agent.ask("Write the note through the worker.");
           const supervisorEntries = yield* agent.entries();
-          const toolResult = supervisorEntries.find((entry) => entry.kind === "pi.tool-result");
-          const answerEntry = supervisorEntries.find((entry) => entry.id === settled.answer);
+          const toolResult = Transcript.toolResultOf(supervisorEntries, "Agent_Submit");
 
-          expect(entryText(toolResult)).toContain("submissionId");
-          expect(entryText(answerEntry)).toBe(answer);
+          expect(Transcript.toolTextOf(toolResult)).toContain("submissionId");
+          expect(Transcript.textOf(answerEntry)).toBe(answer);
         }).pipe(Effect.provide(bridge.layer));
 
         const writerEntries = yield* writer.entries();

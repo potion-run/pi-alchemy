@@ -57,8 +57,9 @@ imports the workspace package through its published export map.
   `env.SESSIONS` is a `DurableObjectNamespace<Session>` and the app never casts.
 - [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It opens
   `CloudflareAgentSession` once, then serves the published `AgentApi` at
-  `/api/sessions/:id/api/agent` through `agentApiHandler`; the `authorize` hook
-  checks the demo's `x-chat-user` header. It builds one OTLP tracer from the
+  `/api/sessions/:id/api/agent` through `agentApiHandler`; `ChatApi` declares a
+  `Session` middleware (`src/auth.ts`) that checks the demo's `x-chat-user`
+  header before any handler runs. It builds one OTLP tracer from the
   deployment's destination and shares it between that handler and
   `agentTelemetry`, so the Harness's durable spans join the request trace. The
   example keeps the hand-written object rather than `CloudflareAgentObject`
@@ -79,7 +80,7 @@ imports the workspace package through its published export map.
   page renders its `AsyncResult` with `useAtom` instead of a hand-written
   loading flag.
 - [`src/client/`](./src/client/) — the React client. `usePiSession` reads through
-  `agentClient` (`Conversations.watch`, `resumableConversation`,
+  `ChatApi.clientHttp` (`Conversations.watch`, `resumableConversation`,
   `Activity.watch`, `Entries.list`), mutates through `makeAgentAtoms`
   (`Submit`, `CreateConversation`, `ForkConversation`), and opens the small
   presence `WebSocket` for typing. It applies view operations with
@@ -87,7 +88,7 @@ imports the workspace package through its published export map.
 
 ## Telemetry
 
-The browser runs one OTLP tracer (`src/client/telemetry.ts`): the `agentClient`
+The browser runs one OTLP tracer (`src/client/telemetry.ts`): the client's
 streams, the one-shot reads, and every atom mutation share it, so a click and
 its `Submit` RPC carry one trace id. Spans export as OTLP/JSON to the app's own
 origin, `POST /api/telemetry/v1/traces`, and `src/worker.ts` relays each batch

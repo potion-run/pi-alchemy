@@ -169,25 +169,25 @@ describe("agentWebSocket", () => {
             webSocketConstructor: constructorOf(clients),
           });
 
-          const accepted = yield* client.Submit({
-            conversationId: agent.conversationId,
-            commandId: "websocket-write",
-            draft: {
+          const accepted = yield* client.conversation(agent.conversationId).submit(
+            {
               type: "write",
               entry: { kind: "app.note", data: { text: "pushed over a socket" } },
             },
-          });
+            { commandId: "websocket-write" },
+          );
 
           expect(accepted.conversationId).toBe(agent.conversationId);
 
-          const first = yield* client.Conversation.watch({
-            conversationId: agent.conversationId,
-          }).pipe(Stream.take(1), Stream.runHead);
+          const first = yield* client
+            .conversation(agent.conversationId)
+            .watch()
+            .pipe(Stream.take(1), Stream.runHead);
 
           expect(Option.isSome(first)).toBe(true);
           expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
 
-          const entries = yield* client.Entries.list({ conversationId: agent.conversationId });
+          const entries = yield* client.conversation(agent.conversationId).entries();
 
           expect(entries.items[0]?.kind).toBe("app.note");
           expect(entries.items[0]?.data).toStrictEqual({ text: "pushed over a socket" });

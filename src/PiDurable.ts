@@ -1,7 +1,9 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   createRegistry,
+  type AgentChange,
   type Conversation,
+  type ConversationCreateOptions,
   type ConversationId,
   type ConversationRecord,
   type ConversationWatch,
@@ -17,6 +19,7 @@ import {
   type Submission,
   type SubmissionDraft,
   type TaskGraphWatch,
+  type UserInput,
   type Wake,
 } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
@@ -34,6 +37,12 @@ export interface PiDurableOptions {
   readonly env?: HarnessOptions["env"];
   /** Runs in every commit that creates or forks a conversation. */
   readonly conversationCreated?: HarnessOptions["conversationCreated"];
+  /**
+   * The agent change a new conversation starts with, such as its model.
+   * Applied by `harness.root`, `createConversation`, and `forkConversation`,
+   * so a definition does not need a `conversationCreated` hook to set it.
+   */
+  readonly agent?: AgentChange;
   /** Receives failures that do not fail the calling operation. */
   readonly onReport?: HarnessOptions["onReport"];
   /**
@@ -62,6 +71,13 @@ export interface AgentHandle {
   ): Effect.Effect<Submission, AgentRequestError>;
   /** Wait until the submission is answered (`done`) or failed (`unanswered`). */
   wait(submission: Submission): Effect.Effect<SettledSubmissionRecord, AgentRequestError>;
+  /** Submit user input, wait for it, and return the entry the agent answered with. */
+  ask(content: UserInput): Effect.Effect<EntryRecord, AgentRequestError>;
+  /** The same against another conversation in this Harness. */
+  askTo(
+    conversationId: ConversationId,
+    content: UserInput,
+  ): Effect.Effect<EntryRecord, AgentRequestError>;
   /** The newest committed entries of the active transcript, newest first. */
   entries(limit?: number): Effect.Effect<ReadonlyArray<EntryRecord>, AgentRequestError>;
   /** One page of a conversation's fork-aware history, for transcript paging. */
@@ -151,8 +167,11 @@ export const toAgentConfig = (input: PiDurableInput): AgentConfig => {
       ? withEnv
       : { ...withEnv, conversationCreated: options.conversationCreated };
 
+  const withAgent =
+    options.agent === undefined ? withCreated : { ...withCreated, agent: options.agent };
+
   const withReport =
-    options.onReport === undefined ? withCreated : { ...withCreated, onReport: options.onReport };
+    options.onReport === undefined ? withAgent : { ...withAgent, onReport: options.onReport };
 
   return options.telemetry === undefined
     ? withReport
@@ -183,7 +202,13 @@ export const PiDurable = (
 ): Effect.Effect<AgentHandle, AgentStartError | AgentHostConflict, AgentHost> =>
   Effect.gen(function* () {
     const host = yield* AgentHost;
-    const { harness, conversation } = yield* host.acquire(toAgentConfig(input));
+    const config = toAgentConfig(input);
+    const { harness, conversation } = yield* host.acquire(config);
+
+    const creationOptions: ConversationCreateOptions =
+      config.agent === undefined
+        ? { ownership: { kind: "ownerless" } }
+        : { ownership: { kind: "ownerless" }, agent: config.agent };
 
     const missingConversation = (conversationId: ConversationId) =>
       AgentRequestError.make({
@@ -250,17 +275,71 @@ export const PiDurable = (
         );
       });
 
+    const wait = (submission: Submission) =>
+      request(
+        "could not wait for the submission",
+        "check that the Harness is still open; reacquire the submission with `harness.submission(id)` after a reopen",
+        () => submission.wait(BACKGROUND_CONTEXT),
+      );
+
+    const unanswered = (settled: SettledSubmissionRecord) =>
+      AgentRequestError.make({
+        message: `The agent's turn ended without an answer (reason: ${settled.reason}). The submission committed no answer entry to return. Fix: retry with \`agent.ask(...)\`, or read the committed transcript with \`Entries.list\` to see what the run reported.`,
+        cause: new Error(`Submission ${settled.id} settled unanswered: ${settled.reason}`),
+      });
+
+    const notAnAnswer = (settled: SettledSubmissionRecord) =>
+      AgentRequestError.make({
+        message: `The agent settled its submission ${settled.id} as a \`${settled.type}\` record, not an input answer. Only a \`done\` input has an answer entry. Fix: read the committed transcript with \`Entries.list\`, or submit input with \`agent.ask(...)\`.`,
+        cause: new Error(`Submission ${settled.id} settled as ${settled.type}`),
+      });
+
+    const readAnswer = (
+      conversationId: ConversationId,
+      answerId: EntryId,
+    ): Effect.Effect<EntryRecord, AgentRequestError> =>
+      Effect.gen(function* () {
+        yield* requireConversation(conversationId);
+
+        const entry = yield* request(
+          "could not read the entry its answer committed",
+          "read the conversation's committed transcript with `agent.entriesPage(...)`; a Harness whose scope closed needs a reopen",
+          () => harness.commit((tx) => tx.entry(answerId), BACKGROUND_CONTEXT),
+        );
+
+        if (entry !== undefined) return entry;
+
+        return yield* AgentRequestError.make({
+          message: `The agent answered with entry ${answerId}, but that entry is not visible from conversation ${conversationId}. The transcript may have been compacted, or the id belongs to another conversation. Fix: read the conversation with \`agent.entriesPage(...)\` or \`Entries.list\`.`,
+          cause: new Error(
+            `Answer entry ${answerId} is not visible from conversation ${conversationId}`,
+          ),
+        });
+      });
+
+    const askTo = (
+      conversationId: ConversationId,
+      content: UserInput,
+    ): Effect.Effect<EntryRecord, AgentRequestError> =>
+      Effect.gen(function* () {
+        const submission = yield* submitTo(conversationId, { type: "input", content });
+        const settled = yield* wait(submission);
+
+        if (settled.status === "unanswered") return yield* unanswered(settled);
+
+        if (settled.type !== "input") return yield* notAnAnswer(settled);
+
+        return yield* readAnswer(conversationId, settled.answer);
+      });
+
     return {
       conversationId: conversation.id,
       harness,
       submit: (draft) => submitTo(conversation.id, draft),
       submitTo,
-      wait: (submission) =>
-        request(
-          "could not wait for the submission",
-          "check that the Harness is still open; reacquire the submission with `harness.submission(id)` after a reopen",
-          () => submission.wait(BACKGROUND_CONTEXT),
-        ),
+      wait,
+      ask: (content) => askTo(conversation.id, content),
+      askTo,
       entries: (limit = 50) =>
         request(
           "could not read the transcript",
@@ -285,7 +364,7 @@ export const PiDurable = (
       createConversation: request(
         "could not create a conversation",
         "check that the Harness is still open and writable; a read-only or closed Harness rejects new conversations",
-        () => harness.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT),
+        () => harness.createConversation(creationOptions, BACKGROUND_CONTEXT),
       ),
       forkConversation: (conversationId, at) =>
         Effect.gen(function* () {
@@ -294,7 +373,7 @@ export const PiDurable = (
           return yield* request(
             "could not fork the conversation",
             "fork at an entry id the conversation can see; `agent.entriesPage` lists them oldest first",
-            () => target.fork(at, { ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT),
+            () => target.fork(at, creationOptions, BACKGROUND_CONTEXT),
           );
         }),
       watchConversation: (conversationId, window) =>

@@ -1,11 +1,4 @@
-import {
-  createModels,
-  fauxAssistantMessage,
-  fauxProvider,
-  fauxText,
-  fauxToolCall,
-} from "@earendil-works/pi-ai";
-import { configure } from "@earendil-works/pi-durable";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { Agent } from "@potion.run/pi-alchemy";
 import { Registry } from "@potion.run/pi-alchemy/Domain";
 import { AccountApi, AccountHandlers } from "./domain.ts";
@@ -21,27 +14,17 @@ export const accountBridge = Registry.fromToolkit({
 });
 
 /**
- * The agent, with a scripted model that calls `AccountSummary` once and then
- * answers from the tool result.
+ * The agent: a scripted model that calls `AccountSummary` once and then answers
+ * from the tool result, and the conversation's default model.
  */
-export const accountAssistant = (email: string, answer: string) => {
-  const faux = fauxProvider();
-  faux.setResponses([
-    fauxAssistantMessage([fauxToolCall("AccountSummary", { email }, { id: "call-1" })], {
-      stopReason: "toolUse",
-    }),
-    fauxAssistantMessage([fauxText(answer)]),
-  ]);
-
-  const models = createModels();
-  models.setProvider(faux.provider);
-
-  return Agent.define("AccountAssistant", {
-    models,
-    registry: accountBridge.registry,
-    conversationCreated: (tx, conversation) =>
-      configure(tx, conversation.id, {
-        model: { provider: "faux", modelId: "faux-1" },
+export const accountAssistant = (email: string, answer: string) =>
+  Agent.define("AccountAssistant", {
+    models: Agent.script([
+      fauxAssistantMessage([fauxToolCall("AccountSummary", { email }, { id: "call-1" })], {
+        stopReason: "toolUse",
       }),
+      fauxAssistantMessage([fauxText(answer)]),
+    ]),
+    agent: { model: { provider: "faux", modelId: "faux-1" } },
+    registry: accountBridge.registry,
   });
-};

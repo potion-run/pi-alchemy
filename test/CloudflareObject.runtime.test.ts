@@ -87,10 +87,7 @@ describe("CloudflareAgentObject on workerd", () => {
           webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => socket),
         }).pipe(
           Effect.flatMap((client) =>
-            client.Conversation.watch({ conversationId: body.conversationId }).pipe(
-              Stream.take(1),
-              Stream.runHead,
-            ),
+            client.conversation(body.conversationId).watch().pipe(Stream.take(1), Stream.runHead),
           ),
         ),
       ),
@@ -134,21 +131,23 @@ describe("CloudflareAgentObject on workerd", () => {
       );
 
       const first = await Effect.runPromise(
-        client.Submit({
-          conversationId: 1,
-          commandId: "before-hibernation",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "before" } } },
-        }),
+        client
+          .conversation(1)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "before" } } },
+            { commandId: "before-hibernation" },
+          ),
       );
 
       await evictDurableObject(stub);
 
       const second = await Effect.runPromise(
-        client.Submit({
-          conversationId: first.conversationId,
-          commandId: "after-hibernation",
-          draft: { type: "write", entry: { kind: "app.note", data: { text: "after" } } },
-        }),
+        client
+          .conversation(first.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "after" } } },
+            { commandId: "after-hibernation" },
+          ),
       );
 
       expect(second.conversationId).toBe(first.conversationId);

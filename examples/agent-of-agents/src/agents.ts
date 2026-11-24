@@ -1,17 +1,13 @@
-import {
-  createModels,
-  fauxAssistantMessage,
-  fauxProvider,
-  fauxText,
-  fauxToolCall,
-} from "@earendil-works/pi-ai";
-import { configure } from "@earendil-works/pi-durable";
-import { Agent, AgentApi, agentRpcClientInProcess, type AgentHandle } from "@potion.run/pi-alchemy";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { Agent, AgentApi, type AgentHandle } from "@potion.run/pi-alchemy";
 import { Registry } from "@potion.run/pi-alchemy/Domain";
 import * as Effect from "effect/Effect";
 
 /** The worker agent. It only accepts a write through its published Api here. */
-export const NoteWriter = Agent.define("NoteWriter", { models: createModels() });
+export const NoteWriter = Agent.define("NoteWriter", {
+  models: Agent.script([]),
+  agent: { model: { provider: "faux", modelId: "faux-1" } },
+});
 
 export const note = "The supervisor wrote this through the worker's AgentApi.";
 
@@ -23,17 +19,16 @@ export const note = "The supervisor wrote this through the worker's AgentApi.";
 export const writerBridge = (writer: AgentHandle) =>
   Registry.fromRpcGroup({
     apiName: "Agent",
-    group: AgentApi,
-    client: agentRpcClientInProcess(writer),
+    group: AgentApi.group,
+    client: AgentApi.clientInProcess(writer),
     expose: ["Submit", "Submission.wait"],
   });
 
 type WriterBridge = ReturnType<typeof writerBridge>;
 
 /** The supervisor's model: call `Agent_Submit` once, then answer. */
-export const supervisorModels = (writerConversationId: number, answer: string) => {
-  const faux = fauxProvider();
-  faux.setResponses([
+export const supervisorModels = (writerConversationId: number, answer: string) =>
+  Agent.script([
     fauxAssistantMessage(
       [
         fauxToolCall(
@@ -54,12 +49,6 @@ export const supervisorModels = (writerConversationId: number, answer: string) =
     fauxAssistantMessage([fauxText(answer)]),
   ]);
 
-  const models = createModels();
-  models.setProvider(faux.provider);
-
-  return models;
-};
-
 export const supervisor = (
   models: ReturnType<typeof supervisorModels>,
   registry: WriterBridge["registry"],
@@ -67,8 +56,5 @@ export const supervisor = (
   Agent.define("Supervisor", {
     models,
     registry,
-    conversationCreated: (tx, conversation) =>
-      configure(tx, conversation.id, {
-        model: { provider: "faux", modelId: "faux-1" },
-      }),
+    agent: { model: { provider: "faux", modelId: "faux-1" } },
   });

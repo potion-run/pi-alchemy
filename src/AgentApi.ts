@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop-effect/require-service-make-layer, anti-slop-effect/no-service-parameters -- this module is the erased RPC adapter: `RpcClient.make` returns a per-tag record, the group's own tag list is the only narrowing evidence, and `Client` is bound to the caller's protocol as alchemy's `Api.layerClient` binds it. Every value crossing the boundary is encoded by the RPC codec. */
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc and effect/reactivity are this module's contract: the agent's published surface is an RPC group, and the typed client/atoms are generated from it. effect is pinned exactly, so the adapter moves with it. */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -23,7 +24,6 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import type * as Headers from "effect/http/Headers";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -46,7 +46,9 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Str from "effect/String";
 import { AgentApiConfigError, AgentRequestError, AgentStartError } from "./Errors.ts";
+import * as Middleware from "./Middleware.ts";
 import type { AgentHandle } from "./PiDurable.ts";
 import {
   AgentInfoSchema,
@@ -91,7 +93,7 @@ const mapErrors = <A>(
 ): Effect.Effect<A, AgentApiError> => effect.pipe(Effect.mapError(apiError));
 
 /**
- * A handler or `authorize` threw instead of failing. The RPC client must see a
+ * A handler or a middleware threw instead of failing. The RPC client must see a
  * typed error, so the defect becomes one; the message keeps the cause because
  * the client cannot read the server's logs.
  */
@@ -272,6 +274,36 @@ const WatchConversations = Rpc.make("Conversations.watch", {
   stream: true,
 });
 
+/** Build a named agent Api, optionally publishing another Api's calls or a middleware list. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the name and its options are the whole input, as `Domain.Api(name, options)` has it; a pipeable form would make the name the `this`.
+export const makeAgentApi = <
+  const Name extends string,
+  const Serve extends AgentApiGroup | ReadonlyArray<AgentApiGroup> = never,
+  const Ms extends Middleware.List = readonly [],
+>(
+  name: Name,
+  options: AgentApiMakeOptions<Serve, Ms> = {},
+): AgentApiClass<Name, Middleware.ApplyAll<AgentRpcs | ServableRpcs<NonNullable<Serve>>, Ms>> => {
+  const served = options.serve;
+
+  const extra =
+    served === undefined
+      ? []
+      : Arr.isArray(served)
+        ? // SAFETY: `Arr.isArray` proved the option is the array form of `Serve`.
+          Arr.flatMap(served as ReadonlyArray<AgentApiGroup>, (group) =>
+            Array.from(group.requests.values()),
+          )
+        : // SAFETY: the option is neither absent nor an array, so it is the single-group form of `Serve`.
+          Array.from((served as AgentApiGroup).requests.values());
+
+  return buildAgentApi<Name, Middleware.ApplyAll<AgentRpcs | ServableRpcs<NonNullable<Serve>>, Ms>>(
+    name,
+    [...agentRequests, ...extra],
+    options.middleware ?? [],
+  );
+};
+
 /**
  * The agent's published language: what a browser, an MCP client, a CLI, or an
  * in-process tool may do with one host's conversation.
@@ -282,7 +314,7 @@ const WatchConversations = Rpc.make("Conversations.watch", {
  * The Harness stays on the server; `AgentHandle.harness` is the in-process
  * escape hatch.
  */
-const FullAgentApi = RpcGroup.make(
+const agentRequests = [
   Submit,
   CreateConversation,
   ForkConversation,
@@ -295,10 +327,15 @@ const FullAgentApi = RpcGroup.make(
   ListEntries,
   ListConversations,
   WatchConversations,
-);
+] as const;
+
+const FullAgentApi = RpcGroup.make(...agentRequests);
+
+/** Every call the full agent language publishes. */
+export type AgentRpcs = RpcGroup.Rpcs<typeof FullAgentApi>;
 
 /** Every tag the full agent language publishes. */
-export type AgentApiTag = RpcGroup.Rpcs<typeof FullAgentApi>["_tag"];
+export type AgentApiTag = AgentRpcs["_tag"];
 
 /**
  * What each call does, for the surfaces that publish only a name: `AgentCli`'s
@@ -327,38 +364,476 @@ export const AgentApiDescriptions: Readonly<Record<AgentApiTag, string>> = {
     "Watch the conversation list: a snapshot, then each committed conversation.",
 };
 
-export interface AgentApiSubsetOptions<Expose extends ReadonlyArray<AgentApiTag>> {
+export interface AgentApiSubsetOptions<Expose extends ReadonlyArray<string>> {
   /** The calls to publish. Nothing is exposed unless it is named. */
   readonly expose: Expose;
 }
 
-type AgentApiRpc<Expose extends ReadonlyArray<AgentApiTag>> =
-  RpcGroup.Rpcs<typeof FullAgentApi> extends infer R
-    ? R extends Rpc.Any
-      ? Rpc.Tag<R> extends Expose[number]
-        ? R
-        : never
+type AgentApiRpc<Expose extends ReadonlyArray<string>> = AgentRpcs extends infer R
+  ? R extends Rpc.Any
+    ? Rpc.Tag<R> extends Expose[number]
+      ? R
       : never
-    : never;
+    : never
+  : never;
 
-/** The typed group `AgentApi.subset` returns: only the named calls. */
-export type AgentApiSubset<Expose extends ReadonlyArray<AgentApiTag>> = RpcGroup.RpcGroup<
-  AgentApiRpc<Expose>
+// ----------------------------------------------------------------- payloads
+
+export interface SubmitPayload {
+  readonly conversationId: number;
+  readonly draft: SubmissionDraft;
+  readonly commandId?: string;
+}
+
+export interface CreateConversationPayload {
+  /**
+   * Retry key: the same id returns the conversation the first call created.
+   * Without one, each call creates a new conversation.
+   */
+  readonly commandId?: string;
+}
+
+export interface ForkConversationPayload {
+  readonly conversationId: number;
+  readonly entryId: number;
+  /**
+   * Retry key: the same id and target return the fork the first call created.
+   * Without one, each call creates a new fork.
+   */
+  readonly commandId?: string;
+}
+
+export interface SubmissionPayload {
+  readonly conversationId: number;
+  readonly submissionId: number;
+}
+
+export interface Accepted {
+  readonly submissionId: number;
+  readonly conversationId: number;
+}
+
+export interface ConversationWatchPayload {
+  readonly conversationId: number;
+  readonly from?: number;
+  readonly min?: number;
+  readonly max?: number;
+}
+
+export interface ConfigureConversationPayload {
+  readonly conversationId: number;
+  /** `null` clears the stored model; an absent field leaves it unchanged. */
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the RPC payload carries `null` for "clear" and an absent key for "unchanged"; `Option` cannot encode both.
+  readonly model?: ModelRef | null;
+  /** `null` clears the stored level; an absent field leaves it unchanged. */
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the RPC payload carries `null` for "clear" and an absent key for "unchanged"; `Option` cannot encode both.
+  readonly thinkingLevel?: ModelThinkingLevel | null;
+}
+
+export interface GetAgentPayload {
+  readonly conversationId: number;
+}
+
+export interface EntriesPayload {
+  readonly conversationId: number;
+  readonly minEntryId?: number;
+  readonly maxEntryId?: number;
+  readonly order?: "ascending" | "descending";
+  readonly take?: number;
+  readonly after?: Cursor;
+}
+
+/**
+ * Per-call request headers, so the caller's identity (an `Authorization`
+ * header, a session cookie) travels with every call, streams included.
+ */
+export interface AgentCallOptions {
+  readonly headers?: Headers.Input;
+}
+
+// ------------------------------------------------------------------ the Api
+
+// The Api class, its protocol clients, and the `Client`/`layerClient` pair are
+// adapted from `@alchemy.run/domain`'s `src/Api.ts`
+// (https://github.com/alchemy-run/alchemy, Apache-2.0); see NOTICE.
+
+/** A published RPC group, read structurally: the calls it holds, by tag. */
+export interface AgentApiGroup {
+  readonly requests: ReadonlyMap<string, Rpc.Any>;
+}
+
+/** Type-level identity of an agent Api's client service, as `Domain.Api.ClientKey` is for a domain. */
+export interface ClientKey<Name extends string> {
+  readonly "~potion/pi-alchemy/AgentApi/Client": Name;
+}
+
+/** One call's transport error, as the RPC client reports it. */
+export type AgentClientFailure = AgentApiError | RpcClientError.RpcClientError;
+
+type UnionToIntersection<U> = (U extends unknown ? (u: U) => void : never) extends (
+  i: infer I,
+) => void
+  ? I
+  : never;
+
+/**
+ * The calls that belong to one conversation. They live on
+ * `client.conversation(id)`, never on the bare client, so there is exactly one
+ * way to reach a conversation and no payload repeats its id.
+ */
+type ConversationScopedTag =
+  | "Submit"
+  | `Submission.${string}`
+  | `Agent.${string}`
+  | `Conversation.${string}`
+  | `Entries.${string}`;
+
+/** One branch of a nested client: `"Conversation.watch"` becomes `{ Conversation: { watch } }`. */
+type NestTag<Tag extends string, Call> = Tag extends `${infer Head}.${infer Rest}`
+  ? { readonly [K in Head]: NestTag<Rest, Call> }
+  : { readonly [K in Tag]: Call };
+
+type CallOf<R extends Rpc.Any> = RpcClientTypes.RpcClient.From<
+  R,
+  RpcClientError.RpcClientError
+>[R["_tag"]];
+
+/**
+ * The calls grouped by the thing they read, as alchemy's `ApiClient` groups a
+ * domain Api. A conversation's own calls are not here: they hang off
+ * `conversation(id)`.
+ */
+type NestedClient<Rpcs extends Rpc.Any> = UnionToIntersection<
+  Rpcs extends infer R extends Rpc.Any
+    ? R["_tag"] extends ConversationScopedTag
+      ? never
+      : NestTag<R["_tag"], CallOf<R>>
+    : never
 >;
 
-const subsetOf = <const Expose extends ReadonlyArray<AgentApiTag>>(
-  group: typeof FullAgentApi,
+/** The flat, callable shape of an agent client: every call by tag, at the root. */
+type FlatClient<Rpcs extends Rpc.Any> = RpcClientTypes.RpcClient.Flat<
+  Rpcs,
+  RpcClientError.RpcClientError
+>;
+
+/**
+ * The typed client of an agent Api: the host-wide calls grouped by resource
+ * (`client.Conversations.list`, `client.CreateConversation`), `conversation(id)`
+ * for one conversation's calls, and every call by tag as the root signature
+ * (`client("Submit", payload)`) — the flat form atoms and a tool bridge consume.
+ */
+export type AgentClient<Rpcs extends Rpc.Any = AgentRpcs> = FlatClient<Rpcs> &
+  NestedClient<Rpcs> &
+  VoidCallOverrides & {
+    /** Bind the conversation id every call of this client needs. */
+    readonly conversation: (conversationId: number) => AgentConversation;
+  };
+
+/**
+ * The calls that take no payload at all: their generated signature still wants
+ * `undefined` as the first argument, and an agent client lets them be called
+ * bare, as `client.Conversations.list()`.
+ */
+interface VoidCallOverrides {
+  readonly CreateConversation: (
+    payload?: CreateConversationPayload,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
+  readonly Activity: {
+    readonly watch: (options?: AgentCallOptions) => Stream.Stream<TaskGraph, AgentClientFailure>;
+  };
+  readonly Conversations: {
+    readonly list: (
+      options?: AgentCallOptions,
+    ) => Effect.Effect<ReadonlyArray<ConversationRecord>, AgentClientFailure>;
+    readonly watch: (
+      options?: AgentCallOptions,
+    ) => Stream.Stream<ConversationListFrame, AgentClientFailure>;
+  };
+}
+
+/** What `submit` accepts: per-call headers plus the retry key. */
+export interface AgentSubmitOptions extends AgentCallOptions {
+  /** Becomes the submission's durable `requestId`, so a retry is idempotent. */
+  readonly commandId?: string;
+}
+
+/** What one conversation needs: the same calls, without a `conversationId` in any payload. */
+export interface AgentConversation {
+  /** The conversation every call on this client targets. */
+  readonly id: number;
+  /** Admit one submission. `commandId` becomes the durable `requestId`, so a retry is idempotent. */
+  readonly submit: (
+    draft: SubmissionDraft,
+    options?: AgentSubmitOptions,
+  ) => Effect.Effect<Accepted, AgentClientFailure>;
+  /** Read the durable record of one submission. */
+  readonly status: (
+    submissionId: number,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
+  /** Wait for one submission to settle, across a host reopen. */
+  readonly wait: (
+    submissionId: number,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
+  /** Submit user input and wait for it: one call for the common turn. */
+  readonly ask: (
+    content: UserInput,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
+  /** One page of this conversation's fork-aware history. */
+  readonly entries: (
+    query?: Omit<EntriesPayload, "conversationId">,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<Page<EntryRecord, Cursor>, AgentClientFailure>;
+  /** This conversation's snapshot, then each committed change. */
+  readonly watch: (
+    window?: Omit<ConversationWatchPayload, "conversationId">,
+    options?: AgentCallOptions,
+  ) => Stream.Stream<ConversationFrame, AgentClientFailure>;
+  /** This conversation's configured model, thinking level, and offered tools. */
+  readonly get: (options?: AgentCallOptions) => Effect.Effect<AgentInfo, AgentClientFailure>;
+  /** Change the stored model and thinking level. */
+  readonly configure: (
+    change: Omit<ConfigureConversationPayload, "conversationId">,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<AgentInfo, AgentClientFailure>;
+  /** Fork at one visible entry. */
+  readonly fork: (
+    entryId: number,
+    commandId?: string,
+    options?: AgentCallOptions,
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
+}
+
+/** The user input a turn carries: `SubmissionDraft`'s `input` content. */
+export type UserInput = Extract<SubmissionDraft, { readonly type: "input" }>["content"];
+
+/**
+ * What an agent Api accepts on the server: an extra group to publish beside
+ * the agent's own calls, and the handlers that serve it.
+ */
+export interface AgentApiServed {
+  /** The group to publish, e.g. a domain's `BankApi.group`. */
+  readonly group: AgentApiGroup;
+  /** The group's client, usually its `clientInProcess`; each call is forwarded to it. */
+  readonly client: FlatClient<Rpc.Any>;
+}
+
+/** Options for `AgentApi.make`: what to publish beside the agent's own calls. */
+export interface AgentApiMakeOptions<
+  Serve extends AgentApiGroup | ReadonlyArray<AgentApiGroup> = never,
+  Ms extends Middleware.List = readonly [],
+> {
+  /** Another Api's group to publish on the same surface, so one client reaches both. */
+  readonly serve?: Serve;
+  /** Authentication, authorization, or attribution middleware, applied to every call in order. */
+  readonly middleware?: Ms;
+}
+
+type ServableRpcs<S> =
+  S extends RpcGroup.RpcGroup<infer R>
+    ? R
+    : S extends ReadonlyArray<RpcGroup.RpcGroup<infer R>>
+      ? R
+      : never;
+
+/**
+ * The agent's published language, as an alchemy `Api` class: one value that
+ * gives a typed client over any protocol, and a handler layer over any host.
+ *
+ * `AgentApi` itself is the default instance (every call, no middleware);
+ * `AgentApi.make(name, { serve, middleware })` builds another.
+ */
+export interface AgentApiClass<Name extends string, Rpcs extends Rpc.Any = AgentRpcs> {
+  readonly kind: "AgentApi";
+  /** The Api's name, the prefix of every published tool name. */
+  readonly apiName: Name;
+  /** The Effect RPC group this Api publishes, middleware included. */
+  readonly group: RpcGroup.RpcGroup<Rpcs>;
+  /** The typed client; provide a protocol, as `Domain.Api.client` does. */
+  readonly client: Effect.Effect<
+    AgentClient<Rpcs>,
+    never,
+    Scope.Scope | RpcClient.Protocol | Rpc.MiddlewareClient<Rpcs>
+  >;
+  /** The client as a service, for code that uses it without owning the connection. */
+  readonly Client: Context.Service<ClientKey<Name>, AgentClient<Rpcs>>;
+  /** Build `Client` for the life of the layer, over the protocol provided to it. */
+  readonly layerClient: Layer.Layer<
+    ClientKey<Name>,
+    never,
+    RpcClient.Protocol | Rpc.MiddlewareClient<Rpcs>
+  >;
+  /** {@link client} over {@link agentProtocolHttp}. */
+  readonly clientHttp: (
+    url: string,
+  ) => Effect.Effect<
+    AgentClient<Rpcs>,
+    never,
+    Scope.Scope | HttpClient.HttpClient | Rpc.MiddlewareClient<Rpcs>
+  >;
+  /** {@link layerClient} over {@link agentProtocolHttp}. */
+  readonly layerClientHttp: (
+    url: string,
+  ) => Layer.Layer<ClientKey<Name>, never, HttpClient.HttpClient | Rpc.MiddlewareClient<Rpcs>>;
+  /** {@link client} over {@link agentProtocolInProcess}: the same calls, no network. */
+  readonly clientInProcess: (
+    agent: AgentHandle,
+    options?: AgentApiOptions,
+  ) => Effect.Effect<AgentClient<Rpcs>, never, Scope.Scope | Rpc.MiddlewareClient<Rpcs>>;
+  /** {@link layerClient} over {@link agentProtocolInProcess}. */
+  readonly layerClientInProcess: (
+    agent: AgentHandle,
+    options?: AgentApiOptions,
+  ) => Layer.Layer<ClientKey<Name>, never, Rpc.MiddlewareClient<Rpcs>>;
+  /** The server side: the Api served for one open agent, at one path. */
+  readonly handler: (agent: AgentHandle, options?: Omit<AgentApiOptions, "group">) => WebHandler;
+  /** Publish only the named calls; an unknown tag fails at construction. */
+  readonly subset: <const Expose extends ReadonlyArray<string>>(
+    options: AgentApiSubsetOptions<Expose>,
+  ) => AgentApiClass<Name, AgentApiRpc<Expose>>;
+}
+
+/** What `agentApiHandler` returns: the platform's fetch handler and its scope. */
+export interface WebHandler {
+  readonly handler: (request: Request) => Promise<Response>;
+  readonly dispose: () => Promise<void>;
+}
+
+const clientKey = <Name extends string>(name: Name) => `potion/pi-alchemy/AgentApi/${name}/Client`;
+
+type FlatCall<Rpcs extends Rpc.Any> = RpcClientTypes.RpcClient.Flat<
+  Rpcs,
+  RpcClientError.RpcClientError
+>;
+
+type TaggedCalls<Rpcs extends Rpc.Any> = RpcClientTypes.RpcClient<
+  Rpcs,
+  RpcClientError.RpcClientError
+>;
+
+/** The conversation-scoped tags, read at runtime from the group's own keys. */
+const SCOPED_TAG = /^(Submit$|Submission\.|Agent\.|Conversation\.|Entries\.)/;
+
+/** The calls whose payload is optional or absent, and therefore never a value the caller passes. */
+const VOID_CALLS = new Set(["Activity.watch", "Conversations.list", "Conversations.watch"]);
+
+/**
+ * Attach `conversation(id)` and the host-wide calls to the two clients
+ * `RpcClient.make` gives: the callable flat client, and the record keyed by tag.
+ */
+const clientFromCalls = <Rpcs extends Rpc.Any>(
+  flat: FlatCall<Rpcs>,
+  calls: TaggedCalls<Rpcs>,
+  tags: Iterable<string>,
+): AgentClient<Rpcs> => {
+  const tree: Record<string, unknown> = {};
+
+  for (const tag of tags) {
+    // A conversation's calls hang off `conversation(id)`; the root signature
+    // still routes them by tag.
+    if (SCOPED_TAG.test(tag)) continue;
+
+    const segments = Str.split(tag, ".");
+
+    let branch = tree;
+
+    for (const segment of segments.slice(0, -1)) {
+      const next = branch[segment];
+
+      if (Predicate.isObject(next)) {
+        branch = next as Record<string, unknown>;
+      } else {
+        const created: Record<string, unknown> = {};
+
+        branch[segment] = created;
+        branch = created;
+      }
+    }
+
+    const leaf = segments[segments.length - 1] as string;
+    const call = flat as unknown as (tag: string, payload: unknown, options?: unknown) => unknown;
+
+    if (tag === "CreateConversation") {
+      // The only payload every caller may omit: the RPC's schema is a struct, so `{}` is the empty call.
+      branch[leaf] = (payload: unknown = {}, options?: unknown) => call(tag, payload, options);
+
+      continue;
+    }
+
+    if (VOID_CALLS.has(tag)) {
+      // A void payload: the caller's first argument is the call's options.
+      branch[leaf] = (options?: unknown) => call(tag, undefined, options);
+
+      continue;
+    }
+
+    branch[leaf] = calls[tag as Rpcs["_tag"]];
+  }
+
+  // SAFETY: `flat` is `FlatClient<Rpcs>`, and `tree` holds one branch per tag in `tags`, which is exactly `NestedClient<Rpcs>`.
+  return Object.assign(flat, tree, {
+    conversation: (conversationId: number) =>
+      conversationOf(flat as unknown as AgentClient<AgentRpcs>, conversationId),
+  }) as unknown as AgentClient<Rpcs>;
+};
+
+const conversationOf = (client: AgentClient, id: number): AgentConversation => ({
+  id,
+  submit: (draft, options) =>
+    options?.commandId === undefined
+      ? client("Submit", { conversationId: id, draft }, options)
+      : client(
+          "Submit",
+          { conversationId: id, draft, commandId: options.commandId },
+          { headers: options.headers },
+        ),
+  status: (submissionId, options) =>
+    client("Submission.status", { conversationId: id, submissionId }, options),
+  wait: (submissionId, options) =>
+    client("Submission.wait", { conversationId: id, submissionId }, options),
+  ask: (content, options) =>
+    client("Submit", { conversationId: id, draft: { type: "input", content } }, options).pipe(
+      Effect.flatMap((accepted) =>
+        client(
+          "Submission.wait",
+          { conversationId: id, submissionId: accepted.submissionId },
+          options,
+        ),
+      ),
+    ),
+  entries: (query = {}, options) =>
+    client("Entries.list", { conversationId: id, ...query }, options),
+  watch: (window = {}, options) =>
+    client("Conversation.watch", { conversationId: id, ...window }, options),
+  get: (options) => client("Agent.get", { conversationId: id }, options),
+  configure: (change, options) =>
+    client("Conversation.configure", { conversationId: id, ...change }, options),
+  fork: (entryId, commandId, options) =>
+    client(
+      "ForkConversation",
+      commandId === undefined
+        ? { conversationId: id, entryId }
+        : { conversationId: id, entryId, commandId },
+      options,
+    ),
+});
+
+const subgroup = <const Expose extends ReadonlyArray<string>>(
+  group: RpcGroup.RpcGroup<Rpc.Any>,
   options: AgentApiSubsetOptions<Expose>,
-): AgentApiSubset<Expose> => {
-  const known = new Set(group.requests.keys());
-  const unknown = Arr.filter(options.expose, (tag) => !known.has(tag));
+): RpcGroup.RpcGroup<AgentApiRpc<Expose>> => {
+  const unknown = Arr.filter(options.expose, (tag) => !group.requests.has(tag));
 
   if (unknown.length > 0) {
     throw AgentApiConfigError.make({
       message: `The agent API cannot expose ${Arr.join(
         Arr.map(unknown, (tag) => `"${tag}"`),
         ", ",
-      )}. ${unknown.length === 1 ? "It is" : "They are"} not a call in AgentApi, and a subset publishes only calls the group holds. Fix: list tags from ${Arr.join(
+      )}. ${unknown.length === 1 ? "It is" : "They are"} not a call in ${group.requests.size === 0 ? "an empty group" : "this Api"}, and a subset publishes only calls the group holds. Fix: list tags from ${Arr.join(
         Arr.map(Array.from(group.requests.keys()), (tag) => `"${tag}"`),
         ", ",
       )}.`,
@@ -366,46 +841,98 @@ const subsetOf = <const Expose extends ReadonlyArray<AgentApiTag>>(
     });
   }
 
-  const exposed = new Set(options.expose);
-
   const selected = Arr.filter(Arr.fromIterable(group.requests.values()), (rpc) =>
-    exposed.has(rpc._tag),
+    options.expose.includes(rpc._tag),
   );
 
   const built: unknown = RpcGroup.make(...selected);
 
   // SAFETY: every selected RPC was read from `group.requests`, and `Expose` is constrained to its tags; `RpcGroup.make` preserves the RPC types.
-  return built as AgentApiSubset<Expose>;
+  return built as RpcGroup.RpcGroup<AgentApiRpc<Expose>>;
+};
+
+// SAFETY: a group's RPC union is invariant; every caller below reads only `requests` and hands the group to RPC APIs that accept any RPC.
+const asAnyGroup = <Rpcs extends Rpc.Any>(
+  group: RpcGroup.RpcGroup<Rpcs>,
+): RpcGroup.RpcGroup<Rpc.Any> => group as unknown as RpcGroup.RpcGroup<Rpc.Any>;
+
+const buildAgentApi = <Name extends string, Rpcs extends Rpc.Any>(
+  name: Name,
+  requests: ReadonlyArray<Rpc.Any>,
+  middleware: Middleware.List,
+): AgentApiClass<Name, Rpcs> => {
+  const applied = Arr.map(requests, (rpc) => Middleware.applyToRpc(rpc, middleware));
+  const built: unknown = RpcGroup.make(...applied);
+  // SAFETY: `Middleware.apply` adds middleware to each RPC without changing its tag, payload, or success schema, so the group is `RpcGroup<Rpcs>` with middleware in the type.
+  const group = built as RpcGroup.RpcGroup<Rpcs>;
+  const tags = Array.from(group.requests.keys());
+
+  const client = Effect.gen(function* () {
+    const flat = yield* RpcClient.make(group, { flatten: true });
+    const calls = yield* RpcClient.make(group);
+
+    return clientFromCalls<Rpcs>(flat, calls, tags);
+  });
+
+  const Client = Context.Service<ClientKey<Name>, AgentClient<Rpcs>>()(clientKey(name));
+
+  const layerClient = Layer.effect(Client, client);
+
+  const clientOver = <R>(protocol: Layer.Layer<RpcClient.Protocol, never, R>) =>
+    Effect.flatMap(Layer.build(protocol), (context) => Effect.provide(client, context));
+
+  const layerOver = <R>(protocol: Layer.Layer<RpcClient.Protocol, never, R>) =>
+    layerClient.pipe(Layer.provide(protocol));
+
+  const api: AgentApiClass<Name, Rpcs> = {
+    kind: "AgentApi",
+    apiName: name,
+    group,
+    client,
+    Client,
+    layerClient,
+    clientHttp: (url) => clientOver(agentProtocolHttp(url)),
+    layerClientHttp: (url) => layerOver(agentProtocolHttp(url)),
+    clientInProcess: (agent, options) =>
+      clientOver(makeProtocolInProcess(asAnyGroup(group), agent, options ?? {})),
+    layerClientInProcess: (agent, options) =>
+      layerOver(makeProtocolInProcess(asAnyGroup(group), agent, options ?? {})),
+    handler: (agent, options) =>
+      agentApiHandler(agent, { ...options, group: group as unknown as RpcGroup.RpcGroup<Rpc.Any> }),
+    subset: (options) =>
+      buildAgentApi<Name, AgentApiRpc<typeof options.expose>>(
+        name,
+        Array.from(
+          subgroup(group as unknown as RpcGroup.RpcGroup<Rpc.Any>, options).requests.values(),
+        ),
+        [],
+      ),
+  };
+
+  return api;
 };
 
 /**
  * The agent's published language: what a browser, an MCP client, a CLI, or an
  * in-process tool may do with one host's conversation.
  *
- * It mirrors `@alchemy.run/domain`'s `Api` conventions rather than inventing a
- * new transport: commands take a `commandId` for idempotent retries, live reads
- * are streams, entries are a paged read, and every failure is one typed error.
- * The Harness stays on the server; `AgentHandle.harness` is the in-process
- * escape hatch.
+ * It mirrors `@alchemy.run/domain`'s `Api`: one value gives a typed client over
+ * any protocol (`client`, `clientInProcess(agent)`, `layerClient`, ...) and a
+ * server (`agentApiHandler` / `AgentApi.handler(agent)`). Commands take a
+ * `commandId` for idempotent retries, live reads are streams, entries are a
+ * paged read, and every failure is one typed error.
  *
- * `AgentApi.subset({ expose })` publishes only the named calls; an unknown tag
- * fails at construction with `AgentApiConfigError` instead of silently
- * narrowing the surface.
+ * `AgentApi.make(name, { serve, middleware })` composes another Api's group or
+ * an auth middleware into the same surface; `AgentApi.subset({ expose })`
+ * publishes only the named calls.
  */
-export const AgentApi = Object.assign(FullAgentApi, {
-  subset: <const Expose extends ReadonlyArray<AgentApiTag>>(
-    options: AgentApiSubsetOptions<Expose>,
-  ): AgentApiSubset<Expose> => subsetOf(FullAgentApi, options),
+export const AgentApi: AgentApiClass<"AgentApi", AgentRpcs> & {
+  readonly make: typeof makeAgentApi;
+} = Object.assign(buildAgentApi<"AgentApi", AgentRpcs>("AgentApi", agentRequests, []), {
+  make: makeAgentApi,
 });
 
 export type AgentApi = typeof AgentApi;
-
-/** The subset helper without the `AgentApi.` prefix, for callers that already import it. */
-export const agentApi = <const Expose extends ReadonlyArray<AgentApiTag>>(
-  options: AgentApiSubsetOptions<Expose>,
-): AgentApiSubset<Expose> => subsetOf(FullAgentApi, options);
-
-export type AgentRpcs = RpcGroup.Rpcs<typeof AgentApi>;
 
 // ------------------------------------------------------------------ handlers
 
@@ -1002,20 +1529,22 @@ const configureConversationOf = (
 
 // ----------------------------------------------------------------- handlers
 
-/**
- * What `authorize` sees: the RPC tag being called and the request's own
- * headers. It validates only, so it cannot rewrite the payload.
- */
-export interface AgentApiRequest {
-  readonly tag: string;
-  readonly headers: Headers.Headers;
-}
-
-export interface AgentApiOptions {
+export interface AgentApiOptions<R = never> {
   /** The route `agentApiHandler` mounts. `agentApiLayer` registers no route and ignores it. */
   readonly path?: HttpRouter.PathInput;
   /** The published group. Default: the full `AgentApi`; pass `AgentApi.subset({ expose })` to narrow it. */
-  readonly group?: RpcGroup.Any;
+  readonly group?: AgentApiGroup;
+  /**
+   * Layers the handlers need: the middleware an `AgentApi.make` published, and
+   * any context it provides. `agentApiHandler` builds its server once, so the
+   * layer is built once for the handler's lifetime.
+   */
+  readonly provide?: Layer.Layer<R, never, never>;
+  /**
+   * Another Api's group served through this one, so one client reaches both. The
+   * agent's own calls are served first; a name they also use is not replaced.
+   */
+  readonly serve?: ReadonlyArray<AgentApiServed>;
   /**
    * A layer that installs the ambient tracer for the RPC server and its handlers, so a
    * `Submit` handler runs under the caller's tracer and the Harness records the admission's
@@ -1031,44 +1560,20 @@ export interface AgentApiOptions {
    * with any output (a fake tracer, `OtlpTracer.layer` after its dependencies) assigns.
    */
   readonly tracing?: Layer.Layer<never, never, never>;
-  /**
-   * Runs before every handler, including every stream before it opens. Refuse a
-   * call with `AgentApiError`; the handler never runs.
-   *
-   * The caller's actor lives in the request's headers and is verified here.
-   * AgentApi does not persist an actor into conversation configuration because
-   * pi-durable's `SubmissionDraft` has no actor field: an inferred actor would
-   * be a durable record the Harness never agreed to. An app that needs durable
-   * attribution writes its own entry or document in its own layer, keyed by the
-   * `commandId` it sent.
-   */
-  readonly authorize?: (request: AgentApiRequest) => Effect.Effect<void, AgentApiError>;
 }
 
-const handlers = (
-  agent: AgentHandle,
-  options: Pick<AgentApiOptions, "authorize">,
-): RpcGroup.HandlersFrom<AgentRpcs> => {
-  const authorize = (tag: string, headers: Headers.Headers): Effect.Effect<void, AgentApiError> =>
-    options.authorize === undefined ? Effect.void : options.authorize({ tag, headers });
-
+const handlers = (agent: AgentHandle): RpcGroup.HandlersFrom<AgentRpcs> => {
   const serve = <A>(
-    tag: string,
-    headers: Headers.Headers,
+    _tag: string,
+    _headers: Headers.Headers,
     run: Effect.Effect<A, AgentApiError>,
-  ): Effect.Effect<A, AgentApiError> => guard(Effect.andThen(authorize(tag, headers), run));
+  ): Effect.Effect<A, AgentApiError> => guard(run);
 
   const serveStream = <A>(
-    tag: string,
-    headers: Headers.Headers,
+    _tag: string,
+    _headers: Headers.Headers,
     stream: Stream.Stream<A, AgentApiError>,
-  ): Stream.Stream<A, AgentApiError> =>
-    Stream.unwrap(
-      authorize(tag, headers).pipe(
-        guard,
-        Effect.map(() => guardStream(stream)),
-      ),
-    );
+  ): Stream.Stream<A, AgentApiError> => guardStream(stream);
 
   return {
     Submit: (payload, { headers }) =>
@@ -1127,39 +1632,87 @@ const handlers = (
   };
 };
 
-/** The RPC handlers of `AgentApi` for one open agent. */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the layer binds one open agent, which is not a pipe input; alchemy's own resource layers take (name, options) the same way.
-export const agentApiLayer = (
-  agent: AgentHandle,
-  options: AgentApiOptions = {},
-): Layer.Layer<Rpc.ToHandler<AgentRpcs>> => {
-  const implemented: RpcGroup.HandlersFrom<AgentRpcs> = handlers(agent, options);
+// ------------------------------------------------------------------ server
 
-  // SAFETY: every handler closes over `agent`; the layer needs no request-scoped service.
-  // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- `toLayer` widens a mapped handler record's services to `any`; every handler is captured from `agent` and needs no request-scoped service, so the layer is service-free.
-  return AgentApi.toLayer(implemented) as Layer.Layer<Rpc.ToHandler<AgentRpcs>>;
+/**
+ * One handler per RPC in `group`: the agent's own calls, then every served
+ * Api's calls forwarded to the client that serves them.
+ */
+/** One handler per tag, erased: each RPC's own codec validated its payload before the handler ran. */
+type HandlerRecord = Record<string, unknown>;
+
+const handlersOfGroup = <Rpcs extends Rpc.Any>(
+  group: RpcGroup.RpcGroup<Rpcs>,
+  agent: AgentHandle,
+  options: AgentApiOptions<never>,
+): RpcGroup.HandlersFrom<Rpcs> => {
+  const built = Object.assign({}, handlers(agent)) as HandlerRecord;
+
+  for (const served of options.serve ?? []) {
+    for (const tag of served.group.requests.keys()) {
+      if (built[tag] !== undefined) continue;
+
+      built[tag] = (payload: unknown, call: { readonly headers?: Headers.Input }) =>
+        served.client(tag as never, payload as never, (call ?? {}) as never);
+    }
+  }
+
+  return built as unknown as RpcGroup.HandlersFrom<Rpcs>;
 };
 
 /**
- * Serve `AgentApi` over HTTP (NDJSON), for a Worker, a Durable Object, or an
- * Effect server. The handler is self-contained: provide it with nothing else.
+ * The handler layer of one group, for one open agent. `provide` satisfies the
+ * middleware the group declares; building it here keeps the server's context
+ * and the handlers' context the same.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the handler binds one open agent, which is not a pipe input; alchemy's own resource calls take (name, options) the same way.
-export const agentApiHandler = (agent: AgentHandle, options: AgentApiOptions = {}) => {
-  const chosenGroup: unknown = options.group ?? AgentApi;
+const apiLayerOf = <Rpcs extends Rpc.Any, R>(
+  group: RpcGroup.RpcGroup<Rpcs>,
+  agent: AgentHandle,
+  options: AgentApiOptions<R>,
+): Layer.Layer<Rpc.ToHandler<Rpcs>, never, R> => {
+  const implemented = handlersOfGroup(group, agent, options as unknown as AgentApiOptions<never>);
 
-  // SAFETY: the fallback is the full group, and a caller's subset is built from the same RPC definitions; the server only dispatches the tags the chosen group holds.
-  const group = chosenGroup as RpcGroup.RpcGroup<AgentRpcs>;
+  // SAFETY: every handler closes over `agent`; `toLayer` widens a mapped handler record's services.
+  return group.toLayer(implemented) as unknown as Layer.Layer<Rpc.ToHandler<Rpcs>>;
+};
+
+/** The RPC handlers of an agent Api for one open agent. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the layer binds, as `CloudflareAgentSession(state, config)` does; a pipeable form would make the handle the `this`.
+export const agentApiLayer = <R = never>(
+  agent: AgentHandle,
+  options: AgentApiOptions<R> = {},
+): Layer.Layer<Rpc.ToHandler<AgentRpcs>, never, R> =>
+  apiLayerOf((options.group ?? AgentApi.group) as RpcGroup.RpcGroup<AgentRpcs>, agent, options);
+
+/**
+ * Serve an agent Api over HTTP (NDJSON), for a Worker, a Durable Object, or an
+ * Effect server. The handler is self-contained: provide the middleware the
+ * group declares through `provide`, and nothing else.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the handler binds; a pipeable form would make the handle the `this`.
+export const agentApiHandler = <R = never>(
+  agent: AgentHandle,
+  options: AgentApiOptions<R> = {},
+): WebHandler => {
+  // SAFETY: the option is the structurally-read group; the server dispatches only its own tags.
+  const group = (options.group ?? AgentApi.group) as RpcGroup.RpcGroup<Rpc.Any>;
 
   // SAFETY: `toWebHandler` needs the router, which it provides; the server layer itself produces no service the caller reads.
-  const server = RpcServer.layerHttp({
+  const wire = RpcServer.layerHttp({
     group,
     path: options.path ?? "/api/agent",
     protocol: "http",
   }).pipe(
-    Layer.provide(agentApiLayer(agent, options)),
+    Layer.provide(apiLayerOf(group, agent, options)),
     Layer.provide(RpcSerialization.layerNdjson),
-  ) as Layer.Layer<never, never, HttpRouter.HttpRouter>;
+  );
+
+  // The middleware services the group declares are required by the server, not
+  // by the handler layer: provide them where the server is built.
+  const served = options.provide === undefined ? wire : wire.pipe(Layer.provide(options.provide));
+
+  // SAFETY: the server layer builds the router it needs; its handler services are satisfied by `apiLayerOf` and the caller's `provide`, and nothing else is read from it.
+  const server = served as unknown as Layer.Layer<never, never, HttpRouter.HttpRouter>;
 
   const tracing = options.tracing;
 
@@ -1171,33 +1724,42 @@ export const agentApiHandler = (agent: AgentHandle, options: AgentApiOptions = {
   return HttpRouter.toWebHandler(layer, { disableLogger: true });
 };
 
-// ------------------------------------------------------------------ client
-
-export interface AgentClientOptions {
-  /** The HTTP client the RPC protocol uses. Default: the global `fetch`. */
-  readonly httpClient?: Layer.Layer<HttpClient.HttpClient>;
-}
-
-/** The RPC protocol of `AgentApi`: NDJSON over HTTP, so stream RPCs stay open. */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL is the resource the protocol names, as `protocolHttp(url)` in alchemy's domain; a pipeable form would have no self to pipe.
-export const agentProtocol = (
-  url: string,
-  options: AgentClientOptions = {},
-): Layer.Layer<RpcClient.Protocol, never, never> =>
-  RpcClient.layerProtocolHttp({ url }).pipe(
-    Layer.provide(RpcSerialization.layerNdjson),
-    Layer.provide(options.httpClient ?? FetchHttpClient.layer),
-  );
+// ------------------------------------------------------------------ protocol
 
 /**
- * Serve `AgentApi` in the caller's process over the same encoded protocol the
- * HTTP transport uses. No socket is opened: the client's writes go straight to
- * the server's protocol, and the handlers close over `agent`.
+ * The HTTP protocol for an agent Api (NDJSON, so stream RPCs stay open).
+ * Requires an `HttpClient`, e.g. `FetchHttpClient.layer`.
  */
-const makeProtocolInProcess = (
+export const agentProtocolHttp = (
+  url: string,
+): Layer.Layer<RpcClient.Protocol, never, HttpClient.HttpClient> =>
+  RpcClient.layerProtocolHttp({ url }).pipe(Layer.provide(RpcSerialization.layerNdjson));
+
+/**
+ * Serve the Api in the caller's process over the same encoded protocol the HTTP
+ * transport uses. No socket is opened: the client's writes go straight to the
+ * server's protocol, and the handlers close over `agent`.
+ *
+ * The server's middleware reads the caller's context, so provide the layers the
+ * Api's middleware needs where this protocol is built.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the protocol serves; a pipeable form would make the handle the `this`.
+export const agentProtocolInProcess = (
   agent: AgentHandle,
   options: AgentApiOptions = {},
-): Layer.Layer<RpcClient.Protocol, never, never> =>
+): Layer.Layer<RpcClient.Protocol> =>
+  makeProtocolInProcess(
+    // SAFETY: the option is the structurally-read group; the server dispatches only its own tags.
+    (options.group ?? AgentApi.group) as RpcGroup.RpcGroup<Rpc.Any>,
+    agent,
+    options as AgentApiOptions<never>,
+  );
+
+const makeProtocolInProcess = (
+  group: RpcGroup.RpcGroup<Rpc.Any>,
+  agent: AgentHandle,
+  options: AgentApiOptions,
+): Layer.Layer<RpcClient.Protocol> =>
   Layer.effect(
     RpcClient.Protocol,
     Effect.gen(function* () {
@@ -1245,10 +1807,20 @@ const makeProtocolInProcess = (
         });
       });
 
-      yield* RpcServer.make(AgentApi).pipe(
-        Effect.provide([Layer.succeed(RpcServer.Protocol, server), agentApiLayer(agent, options)]),
-        Effect.forkScoped,
+      const handlers = yield* Layer.build(apiLayerOf(group, agent, options));
+
+      const served = RpcServer.make(group).pipe(
+        Effect.provideService(RpcServer.Protocol, server),
+        Effect.provide(handlers as Context.Context<never>),
       );
+
+      const provided =
+        options.provide === undefined ? undefined : yield* Layer.build(options.provide);
+
+      const withMiddleware =
+        provided === undefined ? served : served.pipe(Effect.provide(provided));
+
+      yield* withMiddleware.pipe(Effect.forkScoped);
 
       return RpcClient.Protocol.of({
         ...protocol,
@@ -1267,279 +1839,6 @@ const makeProtocolInProcess = (
       });
     }),
   );
-
-export interface SubmitPayload {
-  readonly conversationId: number;
-  readonly draft: SubmissionDraft;
-  readonly commandId?: string;
-}
-
-export interface CreateConversationPayload {
-  /**
-   * Retry key: the same id returns the conversation the first call created.
-   * Without one, each call creates a new conversation.
-   */
-  readonly commandId?: string;
-}
-
-export interface ForkConversationPayload {
-  readonly conversationId: number;
-  readonly entryId: number;
-  /**
-   * Retry key: the same id and target return the fork the first call created.
-   * Without one, each call creates a new fork.
-   */
-  readonly commandId?: string;
-}
-
-export interface SubmissionPayload {
-  readonly conversationId: number;
-  readonly submissionId: number;
-}
-
-export interface Accepted {
-  readonly submissionId: number;
-  readonly conversationId: number;
-}
-
-export interface ConversationWatchPayload {
-  readonly conversationId: number;
-  readonly from?: number;
-  readonly min?: number;
-  readonly max?: number;
-}
-
-export interface ConfigureConversationPayload {
-  readonly conversationId: number;
-  /** `null` clears the stored model; an absent field leaves it unchanged. */
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- the RPC payload carries `null` for "clear" and an absent key for "unchanged"; `Option` cannot encode both.
-  readonly model?: ModelRef | null;
-  /** `null` clears the stored level; an absent field leaves it unchanged. */
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- the RPC payload carries `null` for "clear" and an absent key for "unchanged"; `Option` cannot encode both.
-  readonly thinkingLevel?: ModelThinkingLevel | null;
-}
-
-export interface GetAgentPayload {
-  readonly conversationId: number;
-}
-
-export interface EntriesPayload {
-  readonly conversationId: number;
-  readonly minEntryId?: number;
-  readonly maxEntryId?: number;
-  readonly order?: "ascending" | "descending";
-  readonly take?: number;
-  readonly after?: Cursor;
-}
-
-/**
- * Per-call request headers, so the caller's identity (an `Authorization`
- * header, a session cookie) travels with every call, streams included.
- */
-export interface AgentCallOptions {
-  readonly headers?: Headers.Input;
-}
-
-/** One call's transport error, as the RPC client reports it. */
-export type AgentClientFailure = AgentApiError | RpcClientError.RpcClientError;
-
-/** The shaped client: commands, then reads grouped by the thing they read. */
-export interface AgentClient {
-  readonly Submit: (
-    payload: SubmitPayload,
-    options?: AgentCallOptions,
-  ) => Effect.Effect<Accepted, AgentClientFailure>;
-  readonly CreateConversation: (
-    payload?: CreateConversationPayload,
-    options?: AgentCallOptions,
-  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
-  readonly ForkConversation: (
-    payload: ForkConversationPayload,
-    options?: AgentCallOptions,
-  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
-  readonly Submission: {
-    readonly status: (
-      payload: SubmissionPayload,
-      options?: AgentCallOptions,
-    ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
-    readonly wait: (
-      payload: SubmissionPayload,
-      options?: AgentCallOptions,
-    ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
-  };
-  readonly Agent: {
-    readonly get: (
-      payload: GetAgentPayload,
-      options?: AgentCallOptions,
-    ) => Effect.Effect<AgentInfo, AgentClientFailure>;
-  };
-  readonly Conversation: {
-    readonly watch: (
-      payload: ConversationWatchPayload,
-      options?: AgentCallOptions,
-    ) => Stream.Stream<ConversationFrame, AgentClientFailure>;
-    readonly configure: (
-      payload: ConfigureConversationPayload,
-      options?: AgentCallOptions,
-    ) => Effect.Effect<AgentInfo, AgentClientFailure>;
-  };
-  readonly Activity: {
-    readonly watch: (options?: AgentCallOptions) => Stream.Stream<TaskGraph, AgentClientFailure>;
-  };
-  readonly Entries: {
-    readonly list: (
-      payload: EntriesPayload,
-      options?: AgentCallOptions,
-    ) => Effect.Effect<Page<EntryRecord, Cursor>, AgentClientFailure>;
-  };
-  readonly Conversations: {
-    readonly list: (
-      options?: AgentCallOptions,
-    ) => Effect.Effect<ReadonlyArray<ConversationRecord>, AgentClientFailure>;
-    readonly watch: (
-      options?: AgentCallOptions,
-    ) => Stream.Stream<ConversationListFrame, AgentClientFailure>;
-  };
-}
-
-type Flat = RpcClientTypes.RpcClient.Flat<AgentRpcs, RpcClientError.RpcClientError>;
-
-const nested = (flat: Flat): AgentClient => ({
-  Submit: (payload, options) => flat("Submit", payload, options),
-  CreateConversation: (payload = {}, options) => flat("CreateConversation", payload, options),
-  ForkConversation: (payload, options) => flat("ForkConversation", payload, options),
-  Submission: {
-    status: (payload, options) => flat("Submission.status", payload, options),
-    wait: (payload, options) => flat("Submission.wait", payload, options),
-  },
-  Agent: {
-    get: (payload, options) => flat("Agent.get", payload, options),
-  },
-  Conversation: {
-    watch: (payload, options) => flat("Conversation.watch", payload, options),
-    configure: (payload, options) => flat("Conversation.configure", payload, options),
-  },
-  Activity: {
-    watch: (options) => flat("Activity.watch", undefined, options),
-  },
-  Entries: {
-    list: (payload, options) => flat("Entries.list", payload, options),
-  },
-  Conversations: {
-    list: (options) => flat("Conversations.list", undefined, options),
-    watch: (options) => flat("Conversations.watch", undefined, options),
-  },
-});
-
-/**
- * A typed client for one `AgentApi` URL. It needs a `Scope`, because the RPC
- * client holds one for the life of its transport:
- *
- * ```typescript
- * yield* Effect.scoped(
- *   Effect.gen(function* () {
- *     const client = yield* agentClient("https://app.example/api/agent");
- *     const frame = yield* client.Conversation.watch({ conversationId }).pipe(
- *       Stream.take(1),
- *       Stream.runHead,
- *     );
- *
- *     // The first frame is the snapshot; later frames are Chord ops.
- *     return Option.isSome(frame) && frame.value.kind === "snapshot"
- *       ? frame.value.view
- *       : undefined;
- *   }),
- * );
- * ```
- */
-/** The flat `(tag, payload)` client `Registry.fromRpcGroup` and a hand-written bridge consume. */
-export type AgentRpcClient = Flat;
-
-/**
- * The shaped `AgentClient` over any flat client. Every transport in this package
- * returns this shape (`agentClient`, `agentClientInProcess`,
- * `agentWebSocketClient`), so a caller swaps transports without rewriting its
- * call sites.
- */
-export const nestAgentClient = (flat: AgentRpcClient): AgentClient => nested(flat);
-
-/**
- * The flat HTTP client for `AgentApi`. `agentClient` is this shape nested by
- * resource; a `Registry.fromRpcGroup` bridge wants the flat form.
- */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to; a pipeable form would have no self to pipe.
-export const agentRpcClient = (
-  url: string,
-  options: AgentClientOptions = {},
-): Effect.Effect<AgentRpcClient, never, Scope.Scope> =>
-  RpcClient.make(AgentApi, { flatten: true }).pipe(Effect.provide(agentProtocol(url, options)));
-
-/**
- * The flat client served in the caller's process. Use this to give another
- * in-process agent, MCP server, or CLI the agent's published language without
- * an HTTP round trip.
- */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the client connects to; a pipeable form would make it the `this`, not a value.
-export const agentRpcClientInProcess = (
-  agent: AgentHandle,
-  options: AgentApiOptions = {},
-): Effect.Effect<AgentRpcClient, never, Scope.Scope> =>
-  Effect.flatMap(Layer.build(makeProtocolInProcess(agent, options)), (context) =>
-    RpcClient.make(AgentApi, { flatten: true }).pipe(Effect.provide(context)),
-  );
-
-/**
- * A typed client for one `AgentApi` URL. It needs a `Scope`, because the RPC
- * client holds one for the life of its transport:
- *
- * ```typescript
- * yield* Effect.scoped(
- *   Effect.gen(function* () {
- *     const client = yield* agentClient("https://app.example/api/agent");
- *     const frame = yield* client.Conversation.watch({ conversationId }).pipe(
- *       Stream.take(1),
- *       Stream.runHead,
- *     );
- *
- *     // The first frame is the snapshot; later frames are Chord ops.
- *     return Option.isSome(frame) && frame.value.kind === "snapshot"
- *       ? frame.value.view
- *       : undefined;
- *   }),
- * );
- * ```
- */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to, as `clientWebSocket(url)` in alchemy's domain; a pipeable form would have no self to pipe.
-export const agentClient = (
-  url: string,
-  options: AgentClientOptions = {},
-): Effect.Effect<AgentClient, never, Scope.Scope> =>
-  agentRpcClient(url, options).pipe(Effect.map(nested));
-
-/** The typed in-process client: the same calls, no HTTP server or socket. */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the client connects to; a pipeable form would make it the `this`, not a value.
-export const agentClientInProcess = (
-  agent: AgentHandle,
-  options: AgentApiOptions = {},
-): Effect.Effect<AgentClient, never, Scope.Scope> =>
-  agentRpcClientInProcess(agent, options).pipe(Effect.map(nested));
-
-/**
- * The `AgentClient` service for long-lived processes: the layer owns the
- * transport's scope, and every consumer shares one client.
- */
-export class AgentClientService extends Context.Service<AgentClientService, AgentClient>()(
-  "@potion.run/pi-alchemy/AgentApi/AgentClientService",
-) {}
-
-/** Provide `AgentClientService` over an in-process agent. */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the service connects to; a pipeable form would make it the `this`, not a value.
-export const agentClientInProcessLayer = (
-  agent: AgentHandle,
-  options: AgentApiOptions = {},
-): Layer.Layer<AgentClientService> =>
-  // oxlint-disable-next-line anti-slop-effect/require-service-make-layer -- the layer needs the agent it serves, so this service has no static, agent-free layer.
-  Layer.effect(AgentClientService, agentClientInProcess(agent, options));
 
 // ---------------------------------------------------------------- resumable
 
@@ -1575,24 +1874,24 @@ export interface ResumableConversationOptions {
  * client's reducer must replace its view on a snapshot, then apply the `ops`
  * frames that follow it.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the client is the resource the helper streams through, as `agentClient(url)` takes the URL; a pipeable form would make the client the `this`, not a value.
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the conversation client is the resource the stream reads, as `agentApiHandler(agent)` binds the agent; a pipeable form would make the client the `this`.
 export const resumableConversation = (
-  client: AgentClient,
-  payload: ConversationWatchPayload,
+  client: AgentConversation,
+  window: Omit<ConversationWatchPayload, "conversationId"> = {},
   options: ResumableConversationOptions = {},
 ): Stream.Stream<ConversationFrame, AgentClientFailure> =>
   Stream.unwrap(
     Effect.gen(function* () {
-      const cursor = yield* Ref.make(payload.from);
+      const cursor = yield* Ref.make(window.from);
 
       const attempt = Stream.unwrap(
         Effect.gen(function* () {
           const from = yield* Ref.get(cursor);
+          const chosen = from === undefined ? window : { ...window, from };
 
-          return client.Conversation.watch(
-            from === undefined ? payload : { ...payload, from },
-            options.call,
-          );
+          return options.call === undefined
+            ? client.watch(chosen)
+            : client.watch(chosen, options.call);
         }),
       );
 
@@ -1611,9 +1910,11 @@ export const resumableConversation = (
     }),
   );
 
+// ------------------------------------------------------------------- atoms
+
 export interface AgentAtoms extends AtomRpc.AtomRpcClient<AgentAtoms, string, AgentRpcs> {}
 
-export interface AgentAtomsOptions extends AgentClientOptions {
+export interface AgentAtomsOptions {
   /**
    * The atom runtime factory (`Atom.RuntimeFactory`), when the app needs
    * services or tracing in every atom. Build one with `Atom.context()`, then
@@ -1624,38 +1925,49 @@ export interface AgentAtomsOptions extends AgentClientOptions {
 }
 
 /**
- * The same typed surface as `effect/reactivity` atoms, for a React app. Use it
- * once per origin at module scope:
+ * The same typed surface as `effect/reactivity` atoms, for a React app, over
+ * any protocol: pass `agentProtocolHttp("/api/agent")` in the browser and
+ * `agentProtocolInProcess(agent)` in a test. Use it once per origin at module
+ * scope:
  *
  * ```typescript
- * const Agent = makeAgentAtoms("/api/agent");
+ * const Agent = makeAgentAtoms(AgentApi, agentProtocolHttp("/api/agent"));
  * const submit = Agent.mutation("Submit");
  * const frames = Agent.query("Conversation.watch", { conversationId });
  *
- * // A stream query is a pull atom, not a live view: `useAtom` returns
- * // `[AsyncResult<PullResult<ConversationFrame>>, pull]`, and each `pull()`
- * // requests the next chunk.
  * submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft } });
  * ```
- *
- * `items` accumulates every frame since the first snapshot. Fold `snapshot`
- * then `ops` with Chord's `applyImmutable`. A mutation is written with its
- * `{ payload }` envelope; `commandId` becomes the durable `requestId`.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api the atom runtime connects to; a pipeable form would have no self to pipe.
-export const makeAgentAtoms = (url: string, options: AgentAtomsOptions = {}) => {
-  const make = AtomRpc.Service<AgentAtoms>();
-  const protocol = agentProtocol(url, options);
-  const runtime = options.runtime;
+/** What `AtomRpc` reads to build the atom client. */
+interface AgentAtomsSettings {
+  readonly group: RpcGroup.RpcGroup<AgentRpcs>;
+  readonly protocol: Layer.Layer<RpcClient.Protocol>;
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- `AtomRpc`'s options take an absent `runtime` as "the registry's own"; an `Option` would have to be unwrapped back into that shape.
+  readonly runtime: Atom.RuntimeFactory | undefined;
+}
 
-  return runtime === undefined
-    ? make<`AgentClient:${string}`, AgentRpcs, never, RpcClient.Protocol>(`AgentClient:${url}`, {
-        group: AgentApi,
-        protocol,
-      })
-    : make<`AgentClient:${string}`, AgentRpcs, never, RpcClient.Protocol>(`AgentClient:${url}`, {
-        group: AgentApi,
-        protocol,
-        runtime,
-      });
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the Api and its protocol are the whole input; a pipeable form would pick one arbitrarily.
+export const makeAgentAtoms = (
+  api: { readonly apiName: string; readonly group: unknown },
+  protocol: Layer.Layer<RpcClient.Protocol>,
+  options: AgentAtomsOptions = {},
+): AtomRpc.AtomRpcClient<AgentAtoms, string, AgentRpcs> => {
+  const make = AtomRpc.Service<AgentAtoms>();
+
+  const settings: AgentAtomsSettings = {
+    // SAFETY: every agent Api publishes the calls `AgentRpcs` names.
+    group: api.group as RpcGroup.RpcGroup<AgentRpcs>,
+    protocol,
+    runtime: options.runtime,
+  };
+
+  const chosen =
+    settings.runtime === undefined
+      ? { group: settings.group, protocol: settings.protocol }
+      : { group: settings.group, protocol: settings.protocol, runtime: settings.runtime };
+
+  return make<`AgentClient:${string}`, AgentRpcs, never, RpcClient.Protocol>(
+    `AgentClient:${api.apiName}`,
+    chosen,
+  );
 };

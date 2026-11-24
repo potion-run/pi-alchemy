@@ -9,7 +9,7 @@ pnpm install
 pnpm test
 ```
 
-`pnpm test` runs in real Workerd. It routes `agentClient` through the Worker into
+`pnpm test` runs in real Workerd. It routes `AgentApi.clientHttp` through the Worker into
 the Durable Object, writes one entry, evicts the object, and reads the entry
 back from SQLite.
 

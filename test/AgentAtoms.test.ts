@@ -15,7 +15,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import type * as Scope from "effect/Scope";
-import { agentApiHandler, makeAgentAtoms } from "../src/AgentApi.ts";
+import { AgentApi, agentApiHandler, agentProtocolHttp, makeAgentAtoms } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
 import type { ConversationFrame } from "../src/Protocol.ts";
@@ -97,9 +97,12 @@ const openAtoms = (agent: AgentHandle) =>
     const { handler, dispose } = agentApiHandler(agent);
     yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-    const Agent = makeAgentAtoms("http://test/api/agent", {
-      httpClient: Layer.succeed(HttpClient.HttpClient, handlerClient(handler)),
-    });
+    const Agent = makeAgentAtoms(
+      AgentApi,
+      agentProtocolHttp("http://test/api/agent").pipe(
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, handlerClient(handler))),
+      ),
+    );
 
     const registry = AtomRegistry.make();
 

@@ -5,10 +5,10 @@ at a time.
 
 | Example                                    | What it proves                                                                                                                                      | Needs                      |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| [`hello-agent`](./hello-agent)             | `Agent.define`, `MemoryHost`, `PiDurable`, the durable transcript, and the in-process `AgentApi` client. The model is scripted, so it runs offline. | Nothing                    |
+| [`hello-agent`](./hello-agent)             | `Agent.define` with a scripted model and its conversation default, `MemoryHost`, `agent.ask`, and one `AgentStory` test. Runs offline.              | Nothing                    |
 | [`domain-tools`](./domain-tools)           | A domain `effect/ai` toolkit as the agent's tools through `Registry.fromToolkit`, with a typed tool result in the transcript.                       | Nothing                    |
 | [`agent-mcp`](./agent-mcp)                 | One agent published as MCP tools and as a generated CLI, both over the same one-shot `AgentApi` calls.                                              | Nothing                    |
-| [`agent-of-agents`](./agent-of-agents)     | A supervisor whose tools are another agent's published `AgentApi`, over `Registry.fromRpcGroup` and `agentRpcClientInProcess`.                      | Nothing                    |
+| [`agent-of-agents`](./agent-of-agents)     | A supervisor whose tools are another agent's published `AgentApi`, over `Registry.fromRpcGroup` and `AgentApi.clientInProcess`.                     | Nothing                    |
 | [`cloudflare-object`](./cloudflare-object) | The preferred `CloudflareAgentObject` Durable Object plus `CloudflareAgentWorker`, with the published `AgentApi` and hibernating live reads.        | Cloudflare + an OpenAI key |
 | [`cloudflare-chat`](./cloudflare-chat)     | A real Durable Object host, the published `AgentApi` over NDJSON, a React client, alarms, scheduling, telemetry, and subagents.                     | Cloudflare + an OpenAI key |
 | [`rivet-object`](./rivet-object)           | The same shared `agentObject` behind `RivetAgentObject`: the actor record, its methods, its live route, and the alarm, driven by a fake activation. | Nothing                    |

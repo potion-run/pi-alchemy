@@ -36,9 +36,10 @@ The model is scripted, so this runs without an API key.
   with `@alchemy.run/domain`'s `Ai.toToolkit(Api, { expose })` when the domain
   is a real `Domain` Api.
 - [`src/agent.ts`](./src/agent.ts) — the bridge and the definition.
-- [`src/main.ts`](./src/main.ts) — the host, the tool call, and the transcript.
-- [`test/agent.test.ts`](./test/agent.test.ts) — the same path against a real
-  Harness.
+- [`src/main.ts`](./src/main.ts) — the host, `agent.ask`, and the tool result
+  read with `Transcript.toolResultOf`/`toolTextOf`.
+- [`test/agent.test.ts`](./test/agent.test.ts) — two `AgentStory` runs:
+  `toolCalled`/`toolReplied` assert the domain call, `replied` the answer.
 
 ## The network form
 
