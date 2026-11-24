@@ -48,6 +48,8 @@ export * as Agent from "./Agent.ts";
 
 export * as AgentStory from "./AgentStory.ts";
 
+export * as Middleware from "./Middleware.ts";
+
 export * as Transcript from "./Transcript.ts";
 
 export { AgentRuntime, type AgentDefinition } from "./Agent.ts";
