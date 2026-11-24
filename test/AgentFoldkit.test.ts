@@ -13,7 +13,7 @@ import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { AgentApi } from "../src/AgentApi.ts";
-import { CommandIds, agentFoldkit, next } from "../src/AgentFoldkit.ts";
+import { AgentHeaders, CommandIds, agentFoldkit, next } from "../src/AgentFoldkit.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
@@ -136,6 +136,157 @@ describe("AgentFoldkit", () => {
             _tag: "FailedSubmit",
             commandId: "page:2",
             failure: { _tag: "Denied", error: { _tag: "Unauthorized" } },
+          });
+        }),
+      ),
+    );
+
+    it.effect("runs every one-shot command", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+          const client = clientOf(agent);
+
+          const accepted = yield* Agent.Submit({
+            conversationId: agent.conversationId,
+            draft: note,
+            commandId: "page:10",
+          }).effect.pipe(Effect.provide(client));
+
+          if (!Predicate.isTagged(accepted, "SucceededSubmit")) {
+            throw new Error("the write was not accepted");
+          }
+
+          const page = yield* Agent.Entries.list({
+            conversationId: agent.conversationId,
+            requestId: "read:1",
+            take: 10,
+          }).effect.pipe(Effect.provide(client));
+
+          if (!Predicate.isTagged(page, "SucceededListEntries")) {
+            throw new Error("the page did not load");
+          }
+
+          const entryId = page.page.items[0]?.id;
+
+          if (entryId === undefined) throw new Error("the note did not land");
+
+          const info = yield* Agent.Agent.get({
+            conversationId: agent.conversationId,
+            requestId: "read:2",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(info._tag).toBe("SucceededGetAgent");
+
+          const configured = yield* Agent.Conversation.configure({
+            conversationId: agent.conversationId,
+            requestId: "read:3",
+            thinkingLevel: "low",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(configured).toMatchObject({
+            _tag: "SucceededConfigureConversation",
+            info: { thinkingLevel: "low" },
+          });
+
+          const status = yield* Agent.Submission.status({
+            conversationId: agent.conversationId,
+            submissionId: accepted.accepted.submissionId,
+            requestId: "read:4",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(status._tag).toBe("SucceededSubmissionStatus");
+
+          const settled = yield* Agent.Submission.wait({
+            conversationId: agent.conversationId,
+            submissionId: accepted.accepted.submissionId,
+            requestId: "read:5",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(settled._tag).toBe("SucceededSubmissionWait");
+
+          const conversations = yield* Agent.Conversations.list({
+            requestId: "read:6",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(conversations._tag).toBe("SucceededListConversations");
+
+          const created = yield* Agent.CreateConversation({ commandId: "page:11" }).effect.pipe(
+            Effect.provide(client),
+          );
+
+          expect(created._tag).toBe("SucceededCreateConversation");
+
+          const forked = yield* Agent.ForkConversation({
+            conversationId: agent.conversationId,
+            entryId,
+            commandId: "page:12",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(forked._tag).toBe("SucceededForkConversation");
+        }),
+      ),
+    );
+
+    it.effect("watches activity and the conversation list", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+          const client = clientOf(agent);
+
+          const activity = yield* Agent.Activity.watch<string, string>({
+            onGraph: () => "graph",
+            onFailure: (error) => `failed:${error._tag}`,
+            onDefect: () => "defect",
+          })
+            .dependenciesToStream({ isEnabled: true })
+            .pipe(Stream.take(1), Stream.runHead, Effect.provide(client));
+
+          expect(Option.isSome(activity)).toBe(true);
+
+          const conversations = yield* Agent.Conversations.watch<string, string>({
+            onSnapshot: (records) => `snapshot:${records.length}`,
+            onChanged: (conversation) => `changed:${conversation.id}`,
+            onFailure: (error) => `failed:${error._tag}`,
+            onDefect: () => "defect",
+          })
+            .dependenciesToStream({ isEnabled: true })
+            .pipe(Stream.take(1), Stream.runHead, Effect.provide(client));
+
+          expect(Option.isSome(conversations)).toBe(true);
+        }),
+      ),
+    );
+
+    it.effect("classifies a typed failure as Rejected and a defect as Unknown", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+          const client = clientOf(agent);
+
+          const rejected = yield* Agent.Entries.list({
+            conversationId: 999_999,
+            requestId: "read:9",
+          }).effect.pipe(Effect.provide(client));
+
+          expect(rejected).toMatchObject({
+            _tag: "FailedListEntries",
+            failure: { _tag: "Rejected" },
+          });
+
+          const unknown = yield* Agent.Agent.get({
+            conversationId: agent.conversationId,
+            requestId: "read:10",
+          }).effect.pipe(
+            Effect.provideService(AgentHeaders, {
+              get: () => Effect.die("the header store is down"),
+            }),
+            Effect.provide(client),
+          );
+
+          expect(unknown).toMatchObject({
+            _tag: "FailedGetAgent",
+            failure: { _tag: "Unknown" },
           });
         }),
       ),
