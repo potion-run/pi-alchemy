@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
 import type * as Rpc from "effect/rpc/Rpc";
+import type * as RpcClientError from "effect/rpc/RpcClientError";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
@@ -179,8 +180,10 @@ const answer = <T extends ToolkitTools>(
  */
 
 /** A flat RPC client: `(tag, payload)` returns the call's effect or stream. */
-// oxlint-disable-next-line anti-slop/no-unknown-parameters -- the flat client is the type-erased RPC boundary; each call's own codec validates the payload before it reaches the Api.
-type RpcFlat = (tag: string, payload: unknown) => Effect.Effect<unknown, unknown>;
+export type RpcFlat<Rpcs extends Rpc.Any = Rpc.Any> = (
+  tag: Rpc.Tag<Rpcs>,
+  payload: never,
+) => object;
 
 /**
  * An RPC group plus a client for it, rather than a toolkit.
@@ -199,7 +202,7 @@ export interface RpcToolkitInput<R = never, Rpcs extends Rpc.Any = Rpc.Any> {
   /** The Api's RPC group (`CustomerApi.group`), or any `RpcGroup`. */
   readonly group: RpcGroup.RpcGroup<Rpcs>;
   /** The connected client, usually `RpcClient.make(group, { flatten: true })` with its protocol provided. */
-  readonly client: Effect.Effect<RpcFlat, never, R>;
+  readonly client: Effect.Effect<RpcFlat<Rpcs>, never, R>;
   /** The tags of the calls to publish. @default [] */
   readonly expose?: ReadonlyArray<string>;
   /** Install into this registry instead of a fresh one; a tool name already present there fails. */
@@ -329,7 +332,7 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
   }
 
   let ready = Option.none<{
-    readonly client: RpcFlat;
+    readonly client: RpcFlat<Rpcs>;
     readonly services: Context.Context<never>;
   }>();
 
@@ -374,8 +377,19 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
         }
 
         const call = Effect.gen(function* () {
-          // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- an RPC failure is the remote Api's typed error, erased by the flat client; the failure is encoded with the RPC's own error schema below.
-          const outcome = yield* running.client(rpc._tag, Option.getOrUndefined(payload)).pipe(
+          // SAFETY: `rpc` was read from `group.requests`, so its tag is one `Rpcs` describes.
+          const tag = rpc._tag as Rpc.Tag<Rpcs>;
+
+          // SAFETY: `payloadOf` decoded the arguments with this RPC's own payload codec; `never` is the erased boundary's way of saying the callable validates its own tag.
+          const args = Option.getOrUndefined(payload) as never;
+
+          // SAFETY: `requests` excludes every stream RPC, so this tag's client return is an Effect whose failures are transport or the Api's error.
+          const call = running.client(tag, args) as Effect.Effect<
+            object,
+            RpcClientError.RpcClientError
+          >;
+
+          const outcome = yield* call.pipe(
             Effect.map((value) => ({ ok: true as const, value })),
             Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
           );

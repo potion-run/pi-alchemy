@@ -103,11 +103,27 @@ export class AgentWorkerError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
+/**
+ * A published surface cannot be built from the requested shape.
+ *
+ * `AgentApi.subset` rejects an unknown tag at construction, like the toolkit
+ * bridge rejects an unexposable RPC: silently dropping the name would publish
+ * less than the caller asked for.
+ */
+export class AgentApiConfigError extends Schema.TaggedError<
+  AgentApiConfigError,
+  { readonly brand: unique symbol }
+>()("AgentApiConfigError", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
 /** Every failure this package can produce. */
 export type AgentError =
   | AgentStartError
   | AgentHostConflict
   | AgentRequestError
+  | AgentApiConfigError
   | SandboxEnvError
   | AgentModelError
   | AgentToolkitError

@@ -64,6 +64,16 @@ Two halves, the same seam alchemy uses for its own integrations:
   `resumableConversation(client, ...)` reconnects a dropped watch from the
   newest entry it has seen. Atoms are provided by `effect/reactivity`, so React
   uses `@effect/atom-react` without this package depending on React;
+- `agentClientInProcess(agent)` / `agentClientInProcessLayer(agent)` — the same
+  typed client without an HTTP round trip, for a webhook, cron job, test, or the
+  Worker's own `fetch`. `AgentClientService` is the long-lived service form.
+  `agentRpcClient(url)` and `agentRpcClientInProcess(agent)` are the flat
+  `(tag, payload)` clients a `Registry.fromRpcGroup` bridge consumes, so one
+  agent can call another through the published `AgentApi`;
+- `AgentApi.subset({ expose })` — publish only the named calls. An unknown tag
+  fails at construction with `AgentApiConfigError` naming the valid tags;
+  `agentApiHandler(agent, { group })` serves the subset, and a call outside it
+  is rejected instead of reaching a handler;
 - `CloudflareAgentWorker<Session>()("Chat", options)` from
   `/CloudflareAgentWorker` — the Cloudflare deployment preset. It is curried so
   the Durable Object class and the `binding`/`secrets` literal keys are both
@@ -247,6 +257,33 @@ const info = yield * client.Agent.get({ conversationId }, call);
 // `null` clears a field; an absent field leaves it as it is.
 const change = { conversationId, thinkingLevel: "high" };
 const configured = yield * client.Conversation.configure(change, call);
+```
+
+The same client in process, and an agent as another agent's tool:
+
+```typescript
+// No socket: the client writes straight into agentApiHandler's protocol.
+const inProcess = yield * agentClientInProcess(agent);
+const page = yield * inProcess.Entries.list({ conversationId });
+
+// One agent's published Api as another agent's tools.
+import { Registry } from "@potion.run/pi-alchemy/Domain";
+const bridge = Registry.fromRpcGroup({
+  apiName: "Agent",
+  group: AgentApi,
+  client: agentRpcClientInProcess(subAgent),
+  expose: ["Submit", "Submission.status", "Entries.list"],
+});
+// Provide bridge.layer where the supervisor runs.
+```
+
+A browser surface can publish less than the full group:
+
+```typescript
+const BrowserApi = AgentApi.subset({
+  expose: ["Conversation.watch", "Conversation.configure", "Entries.list", "Conversations.list"],
+});
+const { handler } = agentApiHandler(agent, { path: "/api/agent", group: BrowserApi });
 ```
 
 `client.Conversations.watch(call)` opens with a

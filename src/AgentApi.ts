@@ -20,6 +20,7 @@ import type {
 import { defineDocFamily } from "@earendil-works/pi-durable";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -38,13 +39,14 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientTypes from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcGroup from "effect/rpc/RpcGroup";
+import type * as RpcMessage from "effect/rpc/RpcMessage";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { AgentRequestError, AgentStartError } from "./Errors.ts";
+import { AgentApiConfigError, AgentRequestError, AgentStartError } from "./Errors.ts";
 import type { AgentHandle } from "./PiDurable.ts";
 import {
   AgentInfoSchema,
@@ -280,7 +282,7 @@ const WatchConversations = Rpc.make("Conversations.watch", {
  * The Harness stays on the server; `AgentHandle.harness` is the in-process
  * escape hatch.
  */
-export const AgentApi = RpcGroup.make(
+const FullAgentApi = RpcGroup.make(
   Submit,
   CreateConversation,
   ForkConversation,
@@ -294,6 +296,87 @@ export const AgentApi = RpcGroup.make(
   ListConversations,
   WatchConversations,
 );
+
+/** Every tag the full agent language publishes. */
+export type AgentApiTag = RpcGroup.Rpcs<typeof FullAgentApi>["_tag"];
+
+export interface AgentApiSubsetOptions<Expose extends ReadonlyArray<AgentApiTag>> {
+  /** The calls to publish. Nothing is exposed unless it is named. */
+  readonly expose: Expose;
+}
+
+type AgentApiRpc<Expose extends ReadonlyArray<AgentApiTag>> =
+  RpcGroup.Rpcs<typeof FullAgentApi> extends infer R
+    ? R extends Rpc.Any
+      ? Rpc.Tag<R> extends Expose[number]
+        ? R
+        : never
+      : never
+    : never;
+
+/** The typed group `AgentApi.subset` returns: only the named calls. */
+export type AgentApiSubset<Expose extends ReadonlyArray<AgentApiTag>> = RpcGroup.RpcGroup<
+  AgentApiRpc<Expose>
+>;
+
+const subsetOf = <const Expose extends ReadonlyArray<AgentApiTag>>(
+  group: typeof FullAgentApi,
+  options: AgentApiSubsetOptions<Expose>,
+): AgentApiSubset<Expose> => {
+  const known = new Set(group.requests.keys());
+  const unknown = Arr.filter(options.expose, (tag) => !known.has(tag));
+
+  if (unknown.length > 0) {
+    throw AgentApiConfigError.make({
+      message: `The agent API cannot expose ${Arr.join(
+        Arr.map(unknown, (tag) => `"${tag}"`),
+        ", ",
+      )}. ${unknown.length === 1 ? "It is" : "They are"} not a call in AgentApi, and a subset publishes only calls the group holds. Fix: list tags from ${Arr.join(
+        Arr.map(Array.from(group.requests.keys()), (tag) => `"${tag}"`),
+        ", ",
+      )}.`,
+      cause: new Error(`Unknown AgentApi tags: ${Arr.join(unknown, ", ")}`),
+    });
+  }
+
+  const exposed = new Set(options.expose);
+
+  const selected = Arr.filter(Arr.fromIterable(group.requests.values()), (rpc) =>
+    exposed.has(rpc._tag),
+  );
+
+  const built: unknown = RpcGroup.make(...selected);
+
+  // SAFETY: every selected RPC was read from `group.requests`, and `Expose` is constrained to its tags; `RpcGroup.make` preserves the RPC types.
+  return built as AgentApiSubset<Expose>;
+};
+
+/**
+ * The agent's published language: what a browser, an MCP client, a CLI, or an
+ * in-process tool may do with one host's conversation.
+ *
+ * It mirrors `@alchemy.run/domain`'s `Api` conventions rather than inventing a
+ * new transport: commands take a `commandId` for idempotent retries, live reads
+ * are streams, entries are a paged read, and every failure is one typed error.
+ * The Harness stays on the server; `AgentHandle.harness` is the in-process
+ * escape hatch.
+ *
+ * `AgentApi.subset({ expose })` publishes only the named calls; an unknown tag
+ * fails at construction with `AgentApiConfigError` instead of silently
+ * narrowing the surface.
+ */
+export const AgentApi = Object.assign(FullAgentApi, {
+  subset: <const Expose extends ReadonlyArray<AgentApiTag>>(
+    options: AgentApiSubsetOptions<Expose>,
+  ): AgentApiSubset<Expose> => subsetOf(FullAgentApi, options),
+});
+
+export type AgentApi = typeof AgentApi;
+
+/** The subset helper without the `AgentApi.` prefix, for callers that already import it. */
+export const agentApi = <const Expose extends ReadonlyArray<AgentApiTag>>(
+  options: AgentApiSubsetOptions<Expose>,
+): AgentApiSubset<Expose> => subsetOf(FullAgentApi, options);
 
 export type AgentRpcs = RpcGroup.Rpcs<typeof AgentApi>;
 
@@ -904,6 +987,8 @@ export interface AgentApiRequest {
 export interface AgentApiOptions {
   /** The route `agentApiHandler` mounts. `agentApiLayer` registers no route and ignores it. */
   readonly path?: HttpRouter.PathInput;
+  /** The published group. Default: the full `AgentApi`; pass `AgentApi.subset({ expose })` to narrow it. */
+  readonly group?: RpcGroup.Any;
   /**
    * A layer that installs the ambient tracer for the RPC server and its handlers, so a
    * `Submit` handler runs under the caller's tracer and the Harness records the admission's
@@ -935,7 +1020,7 @@ export interface AgentApiOptions {
 
 const handlers = (
   agent: AgentHandle,
-  options: AgentApiOptions,
+  options: Pick<AgentApiOptions, "authorize">,
 ): RpcGroup.HandlersFrom<AgentRpcs> => {
   const authorize = (tag: string, headers: Headers.Headers): Effect.Effect<void, AgentApiError> =>
     options.authorize === undefined ? Effect.void : options.authorize({ tag, headers });
@@ -1034,9 +1119,14 @@ export const agentApiLayer = (
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the handler binds one open agent, which is not a pipe input; alchemy's own resource calls take (name, options) the same way.
 export const agentApiHandler = (agent: AgentHandle, options: AgentApiOptions = {}) => {
+  const chosenGroup: unknown = options.group ?? AgentApi;
+
+  // SAFETY: the fallback is the full group, and a caller's subset is built from the same RPC definitions; the server only dispatches the tags the chosen group holds.
+  const group = chosenGroup as RpcGroup.RpcGroup<AgentRpcs>;
+
   // SAFETY: `toWebHandler` needs the router, which it provides; the server layer itself produces no service the caller reads.
   const server = RpcServer.layerHttp({
-    group: AgentApi,
+    group,
     path: options.path ?? "/api/agent",
     protocol: "http",
   }).pipe(
@@ -1070,6 +1160,85 @@ export const agentProtocol = (
   RpcClient.layerProtocolHttp({ url }).pipe(
     Layer.provide(RpcSerialization.layerNdjson),
     Layer.provide(options.httpClient ?? FetchHttpClient.layer),
+  );
+
+/**
+ * Serve `AgentApi` in the caller's process over the same encoded protocol the
+ * HTTP transport uses. No socket is opened: the client's writes go straight to
+ * the server's protocol, and the handlers close over `agent`.
+ */
+const makeProtocolInProcess = (
+  agent: AgentHandle,
+  options: AgentApiOptions = {},
+): Layer.Layer<RpcClient.Protocol, never, never> =>
+  Layer.effect(
+    RpcClient.Protocol,
+    Effect.gen(function* () {
+      // SAFETY: `toCodecJson` has the same codec contract `RpcSerialization` re-exports.
+      const codecFor = Schema.toCodecJson as RpcSerialization.CodecFor;
+      const disconnects = yield* Queue.unbounded<number>();
+      const clientIds = new Set<number>();
+
+      // oxlint-disable-next-line enfect/avoid-mutable-state -- the two protocols install each other's writer during construction; the assignments happen before any traffic and no fiber can observe a torn pair.
+      let toServer = (_: number, __: RpcMessage.FromClientEncoded): Effect.Effect<void> =>
+        Effect.void;
+
+      // oxlint-disable-next-line enfect/avoid-mutable-state -- the client protocol's writer is installed by the server protocol's constructor, before the client is returned.
+      let toClient = (_: number, __: RpcMessage.FromServerEncoded): Effect.Effect<void> =>
+        Effect.void;
+
+      const server = yield* RpcServer.Protocol.make((write) => {
+        toServer = write;
+
+        return Effect.succeed({
+          disconnects,
+          send: (clientId: number, response: RpcMessage.FromServerEncoded) =>
+            toClient(clientId, response),
+          end: () => Effect.void,
+          // SAFETY: the snapshot is only read; copying into a `ReadonlySet` keeps later client registrations out of this answer.
+          clientIds: Effect.sync(() => new Set(clientIds) as ReadonlySet<number>),
+          initialMessage: Effect.succeedNone,
+          supportsAck: true,
+          supportsTransferables: false,
+          supportsSpanPropagation: true,
+          supportsNotifications: false,
+          codecFor,
+        });
+      });
+
+      const protocol = yield* RpcClient.Protocol.make((write) => {
+        toClient = write;
+
+        return Effect.succeed({
+          send: (clientId: number, request: RpcMessage.FromClientEncoded) =>
+            toServer(clientId, request),
+          supportsAck: true,
+          supportsTransferables: false,
+          codecFor,
+        });
+      });
+
+      yield* RpcServer.make(AgentApi).pipe(
+        Effect.provide([Layer.succeed(RpcServer.Protocol, server), agentApiLayer(agent, options)]),
+        Effect.forkScoped,
+      );
+
+      return RpcClient.Protocol.of({
+        ...protocol,
+        run: (clientId, write) =>
+          Effect.suspend(() => {
+            clientIds.add(clientId);
+
+            return protocol.run(clientId, write);
+          }).pipe(
+            Effect.onExit(() => {
+              clientIds.delete(clientId);
+
+              return Queue.offer(disconnects, clientId);
+            }),
+          ),
+      });
+    }),
   );
 
 export interface SubmitPayload {
@@ -1256,15 +1425,86 @@ const nested = (flat: Flat): AgentClient => ({
  * );
  * ```
  */
+/** The flat `(tag, payload)` client `Registry.fromRpcGroup` and a hand-written bridge consume. */
+export type AgentRpcClient = Flat;
+
+/**
+ * The flat HTTP client for `AgentApi`. `agentClient` is this shape nested by
+ * resource; a `Registry.fromRpcGroup` bridge wants the flat form.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to; a pipeable form would have no self to pipe.
+export const agentRpcClient = (
+  url: string,
+  options: AgentClientOptions = {},
+): Effect.Effect<AgentRpcClient, never, Scope.Scope> =>
+  RpcClient.make(AgentApi, { flatten: true }).pipe(Effect.provide(agentProtocol(url, options)));
+
+/**
+ * The flat client served in the caller's process. Use this to give another
+ * in-process agent, MCP server, or CLI the agent's published language without
+ * an HTTP round trip.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the client connects to; a pipeable form would make it the `this`, not a value.
+export const agentRpcClientInProcess = (
+  agent: AgentHandle,
+  options: AgentApiOptions = {},
+): Effect.Effect<AgentRpcClient, never, Scope.Scope> =>
+  Effect.flatMap(Layer.build(makeProtocolInProcess(agent, options)), (context) =>
+    RpcClient.make(AgentApi, { flatten: true }).pipe(Effect.provide(context)),
+  );
+
+/**
+ * A typed client for one `AgentApi` URL. It needs a `Scope`, because the RPC
+ * client holds one for the life of its transport:
+ *
+ * ```typescript
+ * yield* Effect.scoped(
+ *   Effect.gen(function* () {
+ *     const client = yield* agentClient("https://app.example/api/agent");
+ *     const frame = yield* client.Conversation.watch({ conversationId }).pipe(
+ *       Stream.take(1),
+ *       Stream.runHead,
+ *     );
+ *
+ *     // The first frame is the snapshot; later frames are Chord ops.
+ *     return Option.isSome(frame) && frame.value.kind === "snapshot"
+ *       ? frame.value.view
+ *       : undefined;
+ *   }),
+ * );
+ * ```
+ */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to, as `clientWebSocket(url)` in alchemy's domain; a pipeable form would have no self to pipe.
 export const agentClient = (
   url: string,
   options: AgentClientOptions = {},
 ): Effect.Effect<AgentClient, never, Scope.Scope> =>
-  RpcClient.make(AgentApi, { flatten: true }).pipe(
-    Effect.provide(agentProtocol(url, options)),
-    Effect.map(nested),
-  );
+  agentRpcClient(url, options).pipe(Effect.map(nested));
+
+/** The typed in-process client: the same calls, no HTTP server or socket. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the client connects to; a pipeable form would make it the `this`, not a value.
+export const agentClientInProcess = (
+  agent: AgentHandle,
+  options: AgentApiOptions = {},
+): Effect.Effect<AgentClient, never, Scope.Scope> =>
+  agentRpcClientInProcess(agent, options).pipe(Effect.map(nested));
+
+/**
+ * The `AgentClient` service for long-lived processes: the layer owns the
+ * transport's scope, and every consumer shares one client.
+ */
+export class AgentClientService extends Context.Service<AgentClientService, AgentClient>()(
+  "@potion.run/pi-alchemy/AgentApi/AgentClientService",
+) {}
+
+/** Provide `AgentClientService` over an in-process agent. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the service connects to; a pipeable form would make it the `this`, not a value.
+export const agentClientInProcessLayer = (
+  agent: AgentHandle,
+  options: AgentApiOptions = {},
+): Layer.Layer<AgentClientService> =>
+  // oxlint-disable-next-line anti-slop-effect/require-service-make-layer -- the layer needs the agent it serves, so this service has no static, agent-free layer.
+  Layer.effect(AgentClientService, agentClientInProcess(agent, options));
 
 // ---------------------------------------------------------------- resumable
 

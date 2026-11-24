@@ -1,15 +1,25 @@
 export {
   AgentApi,
   AgentApiError,
+  AgentClientService,
+  agentApi,
   agentApiHandler,
   agentApiLayer,
   agentClient,
+  agentClientInProcess,
+  agentClientInProcessLayer,
   agentProtocol,
+  agentRpcClient,
+  agentRpcClientInProcess,
   makeAgentAtoms,
   resumableConversation,
   type Accepted,
   type AgentApiOptions,
   type AgentApiRequest,
+  type AgentApiSubset,
+  type AgentApiSubsetOptions,
+  type AgentApiTag,
+  type AgentRpcClient,
   type AgentAtoms,
   type AgentAtomsOptions,
   type AgentCallOptions,
@@ -48,6 +58,7 @@ export {
 } from "./AgentHost.ts";
 
 export {
+  AgentApiConfigError,
   AgentHostConflict,
   AgentModelError,
   AgentRequestError,

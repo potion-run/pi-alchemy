@@ -74,6 +74,8 @@ Rules:
 - `Conversations.watch` emits the list as its first `{ kind: "snapshot" }` frame, then one `{ kind: "changed", conversation }` per commit.
 - A live conversation read sends a snapshot first, then Chord operations. Keep `applyImmutable` on the client instead of sending the whole view again.
 - Never expose `AgentHandle.harness` over the wire. It is the in-process escape hatch.
+- Publish only what a caller needs with `AgentApi.subset({ expose })` and serve it with `agentApiHandler(agent, { group })`. An unknown tag fails at construction; it is never silently dropped.
+- In process, use `agentClientInProcess(agent)` (or `agentClientInProcessLayer(agent)` for a shared `AgentClientService`) instead of an HTTP round trip. Use `agentRpcClientInProcess(agent)` when one agent exposes another agent's Api as tools through `Registry.fromRpcGroup`.
 
 ## Connect the frontend
 
@@ -127,6 +129,8 @@ Pick the bridge that matches where the domain lives:
 | Another Worker or a remote Api   | `RpcClient.make(api.group, { flatten: true })` → `Registry.fromRpcGroup({ apiName: api.apiName, group: api.group, client, expose })` |
 
 Expose only the calls the agent needs; nothing is exposed by default. The agent is another client of the domain's published language: middleware, `decide`, and `validate` still run, and a rejection comes back as the tool's typed failure.
+
+An agent can be another agent's tool through the same surface: build the flat client with `agentRpcClientInProcess(subAgent)` and expose only one-shot calls in `Registry.fromRpcGroup({ apiName: "Agent", group: AgentApi, client, expose })`. A stream tag is rejected, because a tool cannot hold a stream open.
 
 Pass the caller's authorization context with the submission, not from the process:
 
