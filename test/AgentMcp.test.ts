@@ -6,7 +6,7 @@ import * as McpTest from "effect/ai/McpTest";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { AgentApiDescriptions } from "../src/AgentApi.ts";
+import { AgentApi, AgentApiDescriptions } from "../src/AgentApi.ts";
 import { agentMcp } from "../src/AgentMcp.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
@@ -38,7 +38,7 @@ describe("agentMcp", () => {
           const agent = yield* PiDurable({ models });
 
           const client = yield* McpTest.makeClient(
-            agentMcp(agent, { expose: ["Submit", "Entries.list"] }),
+            agentMcp(AgentApi.clientInProcess(agent), { expose: ["Submit", "Entries.list"] }),
             { protocols: [McpProtocol.v2025_11_25] },
           );
 
@@ -63,9 +63,12 @@ describe("agentMcp", () => {
         Effect.gen(function* () {
           const agent = yield* PiDurable({ models });
 
-          const client = yield* McpTest.makeClient(agentMcp(agent, { expose: ["Submit"] }), {
-            protocols: [McpProtocol.v2025_11_25],
-          });
+          const client = yield* McpTest.makeClient(
+            agentMcp(AgentApi.clientInProcess(agent), { expose: ["Submit"] }),
+            {
+              protocols: [McpProtocol.v2025_11_25],
+            },
+          );
 
           const result = yield* client.callTool({
             name: "Agent_Submit",
@@ -94,9 +97,12 @@ describe("agentMcp", () => {
         Effect.gen(function* () {
           const agent = yield* PiDurable({ models });
 
-          const client = yield* McpTest.makeClient(agentMcp(agent, { expose: ["Entries.list"] }), {
-            protocols: [McpProtocol.v2025_11_25],
-          });
+          const client = yield* McpTest.makeClient(
+            agentMcp(AgentApi.clientInProcess(agent), { expose: ["Entries.list"] }),
+            {
+              protocols: [McpProtocol.v2025_11_25],
+            },
+          );
 
           const result = yield* client.callTool({
             name: "Agent_Entries_list",
@@ -114,11 +120,13 @@ describe("agentMcp", () => {
     Effect.gen(function* () {
       const agent = yield* PiDurable({ models });
 
-      expect(() => agentMcp(agent, { expose: ["Activity.watch"] })).toThrow(AgentApiConfigError);
+      expect(() =>
+        agentMcp(AgentApi.clientInProcess(agent), { expose: ["Activity.watch"] }),
+      ).toThrow(AgentApiConfigError);
 
-      expect(() => agentMcp(agent, { expose: ["Activity.watch"] })).toThrow(
-        /"Submit".*"Entries.list"/,
-      );
+      expect(() =>
+        agentMcp(AgentApi.clientInProcess(agent), { expose: ["Activity.watch"] }),
+      ).toThrow(/"Submit".*"Entries.list"/);
     }).pipe(Effect.provide(MemoryHost())),
   );
 });

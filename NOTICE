@@ -11,7 +11,10 @@ This product depends on pi-durable, chord, and the pi packages
 (https://github.com/earendil-works/pi), licensed under the MIT License, and on
 the Effect library (https://effect.website), also MIT.
 
-The release-note generator in scripts/release/ and the hibernating WebSocket
-RPC transport in src/CloudflareAgentLive.ts are adapted from alchemy
+The release-note generator in scripts/release/, the hibernating WebSocket RPC
+transport in src/CloudflareAgentLive.ts, and the Api/middleware shape in
+src/AgentApi.ts and src/Middleware.ts are adapted from alchemy
 (https://github.com/alchemy-run/alchemy), licensed under the Apache License,
-Version 2.0.
+Version 2.0. Upstream paths: packages/domain/src/Api.ts (client, protocols,
+`Client` service), packages/domain/src/Middleware.ts, and
+packages/domain/src/Cloudflare/index.ts (`layerDurableObjects`).

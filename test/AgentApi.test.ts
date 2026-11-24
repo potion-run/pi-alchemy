@@ -1,3 +1,5 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this suite declares an effect/rpc middleware and names the group types it guards; effect is pinned exactly. */
+/* oxlint-disable anti-slop/no-unknown-parameters -- this suite opens several Api classes through one helper; each erased slot is rebound to the class the suite passed. */
 import assert from "node:assert/strict";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
@@ -5,20 +7,24 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as S from "effect/String";
 import * as Tracer from "effect/Tracer";
 import {
-  AgentApiError,
+  AgentApi,
   agentApiHandler,
-  agentClient,
-  type AgentApiOptions,
+  type AgentApiGroup,
+  type AgentClient,
 } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
@@ -36,16 +42,50 @@ const handlerClient = (handler: (request: Request) => Promise<Response>): HttpCl
     }),
   );
 
-const openClient = (agent: AgentHandle, options: AgentApiOptions = {}) =>
-  Effect.gen(function* () {
-    const { handler, dispose } = agentApiHandler(agent, options);
+interface OpenOptions<R = never> {
+  readonly group?: unknown;
+  readonly provide?: Layer.Layer<R>;
+  readonly tracing?: Layer.Layer<never, never, never>;
+}
 
-    const client = yield* agentClient("http://test/api/agent", {
-      httpClient: Layer.succeed(HttpClient.HttpClient, handlerClient(handler)),
+const openClient = <R = never>(
+  agent: AgentHandle,
+  options: OpenOptions<R> = {},
+  api: unknown = AgentApi,
+) =>
+  Effect.gen(function* () {
+    // SAFETY: the suites below pass the Api that matches `connect`; this helper only reads its group and its HTTP client.
+    const chosen = api as {
+      readonly group: unknown;
+      readonly clientHttp: (
+        url: string,
+      ) => Effect.Effect<AgentClient, never, Scope.Scope | HttpClient.HttpClient>;
+    };
+
+    const { handler, dispose } = agentApiHandler(agent, {
+      ...options,
+      // SAFETY: the option is the structurally-read group; the handler dispatches only its own tags.
+      group: (options.group ?? chosen.group) as AgentApiGroup,
     });
+
+    const client = yield* chosen
+      .clientHttp("http://test/api/agent")
+      .pipe(Effect.provide(Layer.succeed(HttpClient.HttpClient, handlerClient(handler))));
 
     return { client, dispose };
   });
+
+/** A refusal the middleware reports instead of running the handler. */
+class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
+  "Unauthorized",
+  {},
+) {}
+
+/** Authentication before every call, the way an app declares it. */
+class Session extends RpcMiddleware.Service<Session>()("test/Session", { error: Unauthorized }) {}
+
+/** The Api every call in this suite that needs a guard uses. */
+const GuardedApi = AgentApi.make("GuardedApi", { middleware: [Session] });
 
 describe("AgentApi", () => {
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {
@@ -157,28 +197,24 @@ describe("AgentApi", () => {
       }),
     );
 
-    it.effect("carries per-call headers into authorize, for calls and streams", () =>
+    it.effect("carries per-call headers into middleware, for calls and streams", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });
         const seen: Array<string> = [];
 
-        const { client, dispose } = yield* openClient(agent, {
-          authorize: ({ tag, headers }) => {
-            const actor = headers["x-actor"];
+        const guard = Layer.succeed(Session, (effect, { rpc, headers }) => {
+          const actor = headers["x-actor"];
 
-            seen.push(`${tag}:${actor ?? "none"}`);
+          seen.push(`${rpc._tag}:${actor ?? "none"}`);
 
-            return actor === "alice"
-              ? Effect.void
-              : Effect.fail(
-                  AgentApiError.make({
-                    reason: "Unauthorized",
-                    message:
-                      "The caller sent no actor header. Fix: send `x-actor` on every `AgentClient` call.",
-                  }),
-                );
-          },
+          return actor === "alice" ? effect : Effect.fail(Unauthorized.make());
         });
+
+        const { client, dispose } = yield* openClient(
+          agent,
+          { group: GuardedApi.group, provide: guard },
+          GuardedApi,
+        );
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
@@ -204,7 +240,7 @@ describe("AgentApi", () => {
           })
           .pipe(Effect.flip);
 
-        expect(refused._tag).toBe("AgentApiError");
+        expect(refused._tag).toBe("Unauthorized");
 
         const watch = yield* client.Conversation.watch(
           { conversationId: agent.conversationId },
@@ -232,7 +268,7 @@ describe("AgentApi", () => {
           conversationId: agent.conversationId,
         }).pipe(Stream.runDrain, Effect.flip);
 
-        expect(refusedWatch._tag).toBe("AgentApiError");
+        expect(refusedWatch._tag).toBe("Unauthorized");
 
         const page = yield* client.Entries.list(
           { conversationId: agent.conversationId },
@@ -378,13 +414,18 @@ describe("AgentApi", () => {
       }),
     );
 
-    it.effect("maps an authorize defect to a typed AgentApiError", () =>
+    it.effect("fails the call when the middleware itself defects", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });
 
-        const { client, dispose } = yield* openClient(agent, {
-          authorize: () => Effect.die(new Error("boom")),
-        });
+        const { client, dispose } = yield* openClient(
+          agent,
+          {
+            group: GuardedApi.group,
+            provide: Layer.succeed(Session, () => Effect.die(new Error("boom"))),
+          },
+          GuardedApi,
+        );
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
@@ -393,17 +434,13 @@ describe("AgentApi", () => {
             conversationId: agent.conversationId,
             draft: { type: "write", entry: { kind: "app.note", data: { text: "never" } } },
           })
-          .pipe(Effect.flip);
+          .pipe(Effect.exit);
 
-        expect(failure._tag).toBe("AgentApiError");
-        expect(failure.reason).toBe("AgentApiDefect");
-        expect(failure.message).toContain("boom");
-        expect(failure.message).toContain("Fix:");
+        expect(Exit.isFailure(failure)).toBe(true);
 
-        const streamFailure = yield* client.Activity.watch().pipe(Stream.runDrain, Effect.flip);
+        const streamFailure = yield* client.Activity.watch().pipe(Stream.runDrain, Effect.exit);
 
-        expect(streamFailure._tag).toBe("AgentApiError");
-        expect(streamFailure.reason).toBe("AgentApiDefect");
+        expect(Exit.isFailure(streamFailure)).toBe(true);
       }),
     );
 

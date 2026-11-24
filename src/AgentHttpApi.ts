@@ -10,14 +10,16 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
 import {
   AgentApi,
-  agentRpcClientInProcess,
   type AgentApiOptions,
   type AgentApiTag,
   type AgentClientFailure,
@@ -80,6 +82,14 @@ interface ErrorBody extends Schema.JsonObject {
   readonly message: string;
 }
 
+/** The flat in-process client called with a runtime tag and an already-decoded payload. */
+type FlatCall = (
+  tag: string,
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the flat RPC client's own payload parameter is `undefined` for a no-body call; `Option` would not match its signature.
+  payload: Schema.Json | undefined,
+  options: { readonly headers: Headers.Headers },
+) => Effect.Effect<Schema.Json, AgentClientFailure>;
+
 /** The part of a published RPC group this facade reads: its calls by tag. */
 export interface AgentApiGroup {
   readonly requests: ReadonlyMap<string, Rpc.AnyWithProps>;
@@ -113,6 +123,36 @@ const statusOf = (reason: string): number => {
   return 400;
 };
 
+/** A middleware's typed refusal, read off the error it failed with. */
+interface Refusal {
+  readonly tag: string;
+  readonly message: string;
+}
+
+/**
+ * Read a `Schema.TaggedError` the middleware or a served Api reported. The
+ * facade's own errors are `AgentApiError`; anything else typed is encoded as
+ * `{ error: _tag, message }` with the status its tag names.
+ */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- the failure comes from the RPC client's erased error channel; `refusalOf` is the parse that turns it into `Refusal`.
+const refusalOf = (error: unknown): Option.Option<Refusal> => {
+  if (!Predicate.isObject(error) || !Predicate.hasProperty(error, "_tag")) return Option.none();
+
+  if (!Schema.is(Schema.String)(error._tag)) return Option.none();
+
+  const reported =
+    Predicate.hasProperty(error, "message") && Schema.is(Schema.String)(error.message)
+      ? error.message
+      : "";
+
+  const message =
+    reported === ""
+      ? "The call was refused. Fix: check the request's credentials and payload."
+      : reported;
+
+  return Option.some({ tag: error._tag, message });
+};
+
 const respondFailure = (
   error: RouteFailure,
 ): Effect.Effect<HttpServerResponse.HttpServerResponse> => Effect.sync(() => errorResponse(error));
@@ -128,7 +168,16 @@ const errorResponse = (error: RouteFailure): HttpServerResponse.HttpServerRespon
     return json({ error: "InvalidRequest", message: error.message } satisfies ErrorBody, 400);
   }
 
-  return json({ error: error._tag, message: error.message } satisfies ErrorBody, 500);
+  const refusal = refusalOf(error);
+
+  if (Option.isSome(refusal)) {
+    return json(
+      { error: refusal.value.tag, message: refusal.value.message },
+      statusOf(refusal.value.tag),
+    );
+  }
+
+  return json({ error: "UnknownFailure", message: String(error) } satisfies ErrorBody, 500);
 };
 
 const configError = (message: string): AgentApiConfigError =>
@@ -151,7 +200,7 @@ const publishedOf = (
   const oneShot = new Set<string>(oneShotNames(group));
 
   const streamTags = Arr.filter(
-    Arr.fromIterable(AgentApi.requests.keys()),
+    Arr.fromIterable(AgentApi.group.requests.keys()),
     (tag) => !isOneShotTag(tag),
   );
 
@@ -180,19 +229,11 @@ interface MutableApiGroup {
   add: (...endpoints: ReadonlyArray<object>) => MutableApiGroup;
 }
 
-/** The mutable option bag `agentRpcClientInProcess` reads; its fields are added one at a time. */
+/** The mutable option bag the in-process client reads; its fields are added one at a time. */
 interface MutableAgentApiOptions {
-  authorize?: Exclude<AgentApiOptions["authorize"], undefined>;
+  provide?: Layer.Layer<never, never, never>;
   tracing?: Exclude<AgentApiOptions["tracing"], undefined>;
 }
-
-/** The flat in-process client called with a runtime tag and an already-decoded payload. */
-type FlatCall = (
-  tag: string,
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- the flat RPC client's own payload parameter is `undefined` for a no-body call; `Option` would not match its signature.
-  payload: Schema.Json | undefined,
-  options: { readonly headers: Headers.Headers },
-) => Effect.Effect<Schema.Json, AgentClientFailure>;
 
 const asMutableGroup = <A>(group: A): A & MutableApiGroup =>
   // SAFETY: `HttpApiGroup.make` returns a group whose `add` and `requests` are exactly this surface; only its erased endpoint union differs.
@@ -212,15 +253,15 @@ const asEncoder = <A>(schema: A): A & Schema.ConstraintEncoder<unknown, never> =
 
 // ------------------------------------------------------------------ module
 
-export interface AgentHttpApiOptions {
+export interface AgentHttpApiOptions<R = never> {
   /** The open agent whose conversation the facade serves. */
   readonly agent: AgentHandle;
   /** The one-shot calls to publish. Nothing is published unless it is named. */
   readonly expose: ReadonlyArray<AgentApiTag>;
   /** The base path every endpoint hangs from. Default: `/api/agent`. */
   readonly path?: string;
-  /** Forwarded to the in-process `AgentApi` server, so `authorize` runs on every request. */
-  readonly authorize?: AgentApiOptions["authorize"];
+  /** Forwarded to the in-process `AgentApi` server: the middleware and context every call needs. */
+  readonly provide?: Layer.Layer<R, never, never>;
   /** Forwarded to the in-process `AgentApi` server. */
   readonly tracing?: AgentApiOptions["tracing"];
 }
@@ -282,11 +323,22 @@ const errorResponses: ReadonlyArray<readonly [number, string]> = [
  *
  * The handler is self-contained; `dispose` closes its router and runtime.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the group is the resource the facade publishes, as `agentApiHandler(agent)` binds the agent; a pipeable form would have no self to pipe.
-export const agentHttpApi = (
-  group: AgentApiGroup,
-  options: AgentHttpApiOptions,
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the Api and its options are the whole input; a pipeable form would pick one of the two arbitrarily.
+export const agentHttpApi = <R = never>(
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- the facade takes an Api class of any group; it reads only the group and the in-process client, both parsed above.
+  publishedApi: unknown,
+  options: AgentHttpApiOptions<R>,
 ): AgentHttpApiSurface => {
+  // SAFETY: the caller passes the Api class this facade publishes; the facade reads only its group and its in-process client.
+  const chosen = publishedApi as {
+    readonly group: AgentApiGroup;
+    readonly clientInProcess: (
+      agent: AgentHandle,
+      options?: AgentApiOptions,
+    ) => Effect.Effect<FlatCall, never, Scope.Scope>;
+  };
+
+  const group = chosen.group;
   const agent = options.agent;
   const published = publishedOf(group, options.expose);
   const base = S.replace(/\/$/, "")(options.path ?? "/api/agent");
@@ -303,7 +355,12 @@ export const agentHttpApi = (
 
   const mutableOptions: MutableAgentApiOptions = {};
 
-  if (options.authorize !== undefined) mutableOptions.authorize = options.authorize;
+  if (options.provide !== undefined) {
+    // SAFETY: the layer's services are read from the caller's context; the erased type only names the requirement the in-process client satisfies.
+    const provided = options.provide as Layer.Layer<never, never, never>;
+
+    mutableOptions.provide = provided;
+  }
 
   if (options.tracing !== undefined) mutableOptions.tracing = options.tracing;
 
@@ -322,7 +379,7 @@ export const agentHttpApi = (
             ? yield* asDecoder(rpc.payloadSchema).pipe(HttpServerRequest.schemaBodyJson)
             : undefined;
 
-          const client = yield* agentRpcClientInProcess(agent, mutableOptions);
+          const client = yield* chosen.clientInProcess(agent, mutableOptions);
 
           const call = asFlatCall(client);
 

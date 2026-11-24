@@ -508,7 +508,7 @@ export const hibernatingAgentLive = (
     const serialization = yield* Effect.provideContext(RpcSerialization.RpcSerialization, context);
     const transport = yield* makeTransport(sockets, serialization);
 
-    const group: RpcGroup.RpcGroup<AgentRpcs> = AgentApi;
+    const group: RpcGroup.RpcGroup<AgentRpcs> = AgentApi.group;
 
     const server = RpcServer.make(group).pipe(
       Effect.provide(agentApiLayer(agent, apiOptions)),

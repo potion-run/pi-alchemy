@@ -1,31 +1,30 @@
 export {
   AgentApi,
   AgentApiError,
-  AgentClientService,
-  agentApi,
+  AgentApiDescriptions,
   agentApiHandler,
   agentApiLayer,
-  agentClient,
-  agentClientInProcess,
-  agentClientInProcessLayer,
-  agentProtocol,
-  agentRpcClient,
-  agentRpcClientInProcess,
+  agentProtocolHttp,
+  agentProtocolInProcess,
+  makeAgentApi,
   makeAgentAtoms,
   resumableConversation,
-  type Accepted,
+  type AgentApiClass,
+  type AgentApiMakeOptions,
   type AgentApiOptions,
-  type AgentApiRequest,
+  type AgentApiServed,
   type AgentApiSubset,
   type AgentApiSubsetOptions,
   type AgentApiTag,
-  type AgentRpcClient,
   type AgentAtoms,
   type AgentAtomsOptions,
   type AgentCallOptions,
   type AgentClient,
   type AgentClientFailure,
-  type AgentClientOptions,
+  type AgentConnect,
+  type AgentConversation,
+  type Accepted,
+  type ClientKey,
   type ConfigureConversationPayload,
   type ConversationWatchPayload,
   type CreateConversationPayload,
@@ -35,6 +34,8 @@ export {
   type ResumableConversationOptions,
   type SubmissionPayload,
   type SubmitPayload,
+  type UserInput,
+  type WebHandler,
 } from "./AgentApi.ts";
 
 export type {
@@ -74,8 +75,6 @@ export {
   SandboxEnvError,
   type AgentError,
 } from "./Errors.ts";
-
-export { agentHttp } from "./Http.ts";
 
 export {
   agentObject,

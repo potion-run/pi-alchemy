@@ -18,7 +18,6 @@ import * as S from "effect/String";
 import {
   AgentApi,
   agentApiLayer,
-  nestAgentClient,
   type AgentApiOptions,
   type AgentClient,
   type AgentRpcs,
@@ -135,7 +134,7 @@ export const serveAgentWebSocket = (
   socket: Socket.Socket,
   options: AgentApiOptions = {},
 ): Effect.Effect<void, never, Scope.Scope> => {
-  const chosenGroup: unknown = options.group ?? AgentApi;
+  const chosenGroup: unknown = options.group ?? AgentApi.group;
 
   // SAFETY: the fallback is the full group, and a caller's subset is built from the same RPC definitions; the server only dispatches the tags the chosen group holds.
   const group = chosenGroup as RpcGroup.RpcGroup<AgentRpcs>;
@@ -264,7 +263,5 @@ export const agentWebSocketClient = (
       ),
     );
 
-    const flat = yield* RpcClient.make(AgentApi, { flatten: true }).pipe(Effect.provide(protocol));
-
-    return nestAgentClient(flat);
+    return yield* AgentApi.client.pipe(Effect.provide(protocol));
   });

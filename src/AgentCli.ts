@@ -7,8 +7,6 @@ import * as Flag from "effect/cli/Flag";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import type * as Headers from "effect/http/Headers";
-import type * as HttpClient from "effect/http/HttpClient";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Rpc from "effect/rpc/Rpc";
@@ -17,10 +15,9 @@ import * as SchemaAST from "effect/SchemaAST";
 import {
   AgentApi,
   AgentApiDescriptions,
-  agentRpcClient,
+  type AgentClient,
   type AgentClientFailure,
   type AgentApiTag,
-  type AgentRpcClient,
 } from "./AgentApi.ts";
 import { AgentApiConfigError } from "./Errors.ts";
 
@@ -40,8 +37,6 @@ export interface AgentCliOptions<E = never, R = never> {
   readonly description?: string;
   /** Headers sent with every call, read once per call. */
   readonly headers?: Headers.Input | Effect.Effect<Headers.Input, E, R>;
-  /** The HTTP client the RPC protocol uses. Default: the global `fetch`. */
-  readonly httpClient?: Layer.Layer<HttpClient.HttpClient>;
 }
 
 /** The command-line name of a call: `Submission.status` → `submission-status`. */
@@ -67,11 +62,14 @@ export type AgentOneShotTag = Exclude<
 const oneShot = (rpc: Rpc.AnyWithProps): boolean => !RpcSchema.isStreamSchema(rpc.successSchema);
 
 const oneShotTags = (): ReadonlyArray<string> =>
-  Arr.map(Arr.filter(Arr.fromIterable(AgentApi.requests.values()), oneShot), (rpc) => rpc._tag);
+  Arr.map(
+    Arr.filter(Arr.fromIterable(AgentApi.group.requests.values()), oneShot),
+    (rpc) => rpc._tag,
+  );
 
 const rpcOf = (tag: AgentApiTag): Rpc.AnyWithProps | undefined =>
-  // SAFETY: every value in `AgentApi.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
-  AgentApi.requests.get(tag) as Rpc.AnyWithProps | undefined;
+  // SAFETY: every value in `AgentApi.group.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
+  AgentApi.group.requests.get(tag) as Rpc.AnyWithProps | undefined;
 
 /** The exposed calls, or a construction failure that names what a CLI can expose. */
 const selectedOf = (
@@ -79,7 +77,12 @@ const selectedOf = (
   expose: ReadonlyArray<AgentApiTag>,
 ): ReadonlyArray<Rpc.AnyWithProps> => {
   const oneShots = oneShotTags();
-  const streams = Arr.filter(Arr.fromIterable(AgentApi.requests.values()), (rpc) => !oneShot(rpc));
+
+  const streams = Arr.filter(
+    Arr.fromIterable(AgentApi.group.requests.values()),
+    (rpc) => !oneShot(rpc),
+  );
+
   const streamTags = new Set(Arr.map(streams, (rpc) => rpc._tag));
 
   const invalid = Arr.filter(expose, (tag) => {
@@ -262,7 +265,7 @@ const userError = (message: string, cause?: unknown) =>
   CliError.UserError.make({ cause: cause ?? message, userMessage: message });
 
 const callOf = (
-  client: AgentRpcClient,
+  client: AgentClient,
   tag: AgentOneShotTag,
   payload: unknown,
   headers: Headers.Input | undefined,
@@ -273,12 +276,12 @@ const callOf = (
     AgentClientFailure
   >;
 
-const commandOf = <E, R>(
-  url: string,
+const commandOf = <E, R, RConnect>(
+  connect: Effect.Effect<AgentClient, never, RConnect>,
   tag: AgentOneShotTag,
   rpc: Rpc.AnyWithProps,
   options: AgentCliOptions<E, R>,
-): Command.Command<string, unknown, {}, CliError.UserError | E, R> => {
+): Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect> => {
   const fields = fieldsOf(tag, rpc);
   const config: Record<string, Flag.Flag<Option.Option<unknown>>> = {};
 
@@ -320,10 +323,7 @@ const commandOf = <E, R>(
               ? yield* options.headers
               : options.headers;
 
-        const client = yield* agentRpcClient(
-          url,
-          options.httpClient === undefined ? {} : { httpClient: options.httpClient },
-        );
+        const client = yield* connect;
 
         const body = fields.length === 0 ? undefined : payload;
 
@@ -349,7 +349,7 @@ const commandOf = <E, R>(
   // SAFETY: `config` was built from the same field names `handler` reads, and oxlint cannot carry Command.Config inference through a computed record.
   return Command.make(kebab(tag), config, handler as never).pipe(
     Command.withDescription(AgentApiDescriptions[tag]),
-  ) as Command.Command<string, unknown, {}, CliError.UserError | E, R>;
+  ) as Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect>;
 };
 
 /**
@@ -375,20 +375,20 @@ const commandOf = <E, R>(
  * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api the CLI connects to; a pipeable form would make it the `this`, not a value.
-export const agentCli = <E = never, R = never>(
-  url: string,
+export const agentCli = <E = never, R = never, RConnect = never>(
+  connect: Effect.Effect<AgentClient, never, RConnect>,
   options: AgentCliOptions<E, R>,
-): Command.Command<string, unknown, {}, CliError.UserError | E, R> => {
+): Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect> => {
   const selected = selectedOf("CLI", options.expose);
   const name = options.name ?? "agent";
 
   const commands = Arr.map(selected, (rpc) => {
     // SAFETY: `selectedOf` returned only one-shot RPCs, so its tag is one of `AgentOneShotTag`.
     const tag = rpc._tag as AgentOneShotTag;
-    // SAFETY: `selectedOf` reads constructed RPCs from `AgentApi.requests`; the group's map type only erased their schema fields.
+    // SAFETY: `selectedOf` reads constructed RPCs from `AgentApi.group.requests`; the group's map type only erased their schema fields.
     const constructed = rpc as Rpc.AnyWithProps;
 
-    return commandOf(url, tag, constructed, options);
+    return commandOf(connect, tag, constructed, options);
   });
 
   // SAFETY: a subcommand list is the one place the CLI's precise command type cannot be inferred, and every command was built by `commandOf`.
@@ -400,5 +400,5 @@ export const agentCli = <E = never, R = never>(
   // SAFETY: `root` is the generated command tree; the cast only widens its handler error to the declared `E`.
   return (
     options.description === undefined ? root : Command.withDescription(root, options.description)
-  ) as Command.Command<string, unknown, {}, CliError.UserError | E, R>;
+  ) as Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect>;
 };

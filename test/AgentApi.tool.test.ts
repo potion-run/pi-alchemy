@@ -13,7 +13,7 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Registry } from "../src/Domain.ts";
-import { Agent, AgentApi, agentRpcClientInProcess, MemoryHost, PiDurable } from "../src/index.ts";
+import { Agent, AgentApi, MemoryHost, PiDurable } from "../src/index.ts";
 
 const zombie = createModels();
 
@@ -45,8 +45,8 @@ describe("Registry.fromRpcGroup over AgentApi", () => {
 
         const bridge = Registry.fromRpcGroup({
           apiName: "Agent",
-          group: AgentApi,
-          client: agentRpcClientInProcess(subAgent),
+          group: AgentApi.group,
+          client: AgentApi.clientInProcess(subAgent),
           expose: ["Submit", "Submission.wait"],
         });
 
@@ -112,8 +112,8 @@ describe("Registry.fromRpcGroup over AgentApi", () => {
       expect(() =>
         Registry.fromRpcGroup({
           apiName: "Agent",
-          group: AgentApi,
-          client: agentRpcClientInProcess(agent),
+          group: AgentApi.group,
+          client: AgentApi.clientInProcess(agent),
           expose: ["Conversation.watch"],
         }),
       ).toThrow("stream RPC is not a tool");

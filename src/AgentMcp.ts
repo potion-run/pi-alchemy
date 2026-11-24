@@ -6,7 +6,6 @@ import * as Toolkit from "effect/ai/Toolkit";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import type * as Headers from "effect/http/Headers";
-import type * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -20,20 +19,19 @@ import {
   AgentApi,
   AgentApiDescriptions,
   AgentApiError,
-  agentRpcClient,
-  agentRpcClientInProcess,
-  type AgentApiOptions,
+  type AgentClient,
+  type AgentConnect,
   type AgentApiTag,
   type AgentClientFailure,
-  type AgentRpcClient,
 } from "./AgentApi.ts";
 import { AgentApiConfigError } from "./Errors.ts";
-import type { AgentHandle } from "./PiDurable.ts";
 
 /**
- * The agent's one-shot calls as MCP tools: `agentMcp(agent)` is the in-process
- * form, `agentMcp(url)` the remote one. Live reads stay on `AgentApi`'s own
- * clients, because one MCP tool result cannot hold a stream open.
+ * The agent's one-shot calls as MCP tools, over any protocol:
+ * `agentMcp(AgentApi.clientInProcess(agent))` in process,
+ * `agentMcp(AgentApi.clientHttp(url))` for a deployed Api. Live reads stay on
+ * `AgentApi`'s own clients, because one MCP tool result cannot hold a stream
+ * open.
  */
 
 export interface AgentMcpOptions {
@@ -43,27 +41,19 @@ export interface AgentMcpOptions {
   readonly headers?: Headers.Input | Effect.Effect<Headers.Input, never, never>;
   /** The prefix of each tool name. Default: `Agent`, as in `Agent_Submit`. */
   readonly name?: string;
-  /**
-   * The HTTP client the remote form uses. Default: the global `fetch`. The
-   * in-process form ignores it.
-   */
-  readonly httpClient?: Layer.Layer<HttpClient.HttpClient>;
-  /**
-   * The guard the in-process server runs before each handler. The remote form
-   * has no server to install it on, so passing it with a URL fails at
-   * construction.
-   */
-  readonly authorize?: AgentApiOptions["authorize"];
 }
 
-/** An agent handle (in process) or an `AgentApi` URL (over HTTP). */
-export type AgentMcpSource = AgentHandle | string;
+/**
+ * How the tools reach the agent: `AgentApi.clientInProcess(agent)` in process,
+ * `AgentApi.clientHttp(url)` for a deployed Api.
+ */
+export type AgentMcpSource = AgentConnect;
 
-export interface AgentMcpToolkit {
+export interface AgentMcpToolkit<R = never> {
   /** One tool per exposed one-shot call. */
   readonly toolkit: Toolkit.Toolkit<Record<string, Tool.Any>>;
   /** The handlers of `toolkit`, each calling the agent through its published Api. */
-  readonly layer: Layer.Layer<Tool.HandlersFor<Record<string, Tool.Any>>, never, never>;
+  readonly layer: Layer.Layer<Tool.HandlersFor<Record<string, Tool.Any>>, never, R>;
 }
 
 /** The one-shot tags: every call whose success is not a stream. */
@@ -75,12 +65,15 @@ export type AgentOneShotTag = Exclude<
 const oneShot = (rpc: Rpc.AnyWithProps): boolean => !RpcSchema.isStreamSchema(rpc.successSchema);
 
 const oneShotTags = (): ReadonlyArray<string> =>
-  Arr.map(Arr.filter(Arr.fromIterable(AgentApi.requests.values()), oneShot), (rpc) => rpc._tag);
+  Arr.map(
+    Arr.filter(Arr.fromIterable(AgentApi.group.requests.values()), oneShot),
+    (rpc) => rpc._tag,
+  );
 
 const rpcOf = (tag: AgentApiTag): Rpc.AnyWithProps | undefined =>
-  // SAFETY: every value in `AgentApi.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
+  // SAFETY: every value in `AgentApi.group.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
   // SAFETY: the group stores constructed RPCs; `get` only erases their schema fields.
-  AgentApi.requests.get(tag) as Rpc.AnyWithProps | undefined;
+  AgentApi.group.requests.get(tag) as Rpc.AnyWithProps | undefined;
 
 const selectedOf = (expose: ReadonlyArray<AgentApiTag>): ReadonlyArray<Rpc.AnyWithProps> => {
   const oneShots = new Set(oneShotTags());
@@ -138,7 +131,7 @@ const toolOf = (prefix: string, rpc: Rpc.AnyWithProps) => {
     rpc,
     wrapped,
     tool: Tool.make(agentToolName(prefix, rpc._tag), {
-      // SAFETY: `rpc` was selected from `AgentApi.requests`, so its tag is a member of `AgentApiTag` and has a description.
+      // SAFETY: `rpc` was selected from `AgentApi.group.requests`, so its tag is a member of `AgentApiTag` and has a description.
       description: AgentApiDescriptions[rpc._tag as AgentApiTag],
       parameters: parametersOf(rpc),
       success: Schema.toCodecJson(wrapped ? Schema.Struct({ value: success }) : success),
@@ -153,7 +146,7 @@ const toolOf = (prefix: string, rpc: Rpc.AnyWithProps) => {
 };
 
 const callOf = (
-  client: AgentRpcClient,
+  client: AgentClient,
   tag: AgentOneShotTag,
   payload: unknown,
   headers: Headers.Input | undefined,
@@ -187,17 +180,13 @@ const headersOf = (headers: AgentMcpOptions["headers"]): Effect.Effect<Headers.I
  * `AgentApi` URL. The handlers are built in one scoped layer, so the client
  * shares the layer's lifetime.
  */
-const agentMcpToolkit = (source: AgentMcpSource, options: AgentMcpOptions): AgentMcpToolkit => {
+const agentMcpToolkit = <R = never>(
+  source: AgentConnect,
+  options: AgentMcpOptions,
+): AgentMcpToolkit<R> => {
   const selected = selectedOf(options.expose);
   const prefix = options.name ?? "Agent";
   const tools = Arr.map(selected, (rpc) => toolOf(prefix, rpc));
-
-  if (Predicate.isString(source) && options.authorize !== undefined) {
-    throw AgentApiConfigError.make({
-      message: `The agent MCP server cannot install \`authorize\` for the URL "${source}". \`authorize\` runs on the server that owns the AgentApi handlers, and a remote URL serves its own. Fix: pass the \`AgentHandle\` to \`agentMcp\` to run the Api in process with \`authorize\`, or configure authorization on the deployed host.`,
-      cause: new Error("authorize cannot be installed by a remote MCP client"),
-    });
-  }
 
   const built: unknown = Toolkit.make(...Arr.map(tools, ({ tool }) => tool));
   // SAFETY: `Toolkit.make` keeps the exact tool record; the common type erases each tool's schema so one handler map can answer any of them.
@@ -206,15 +195,7 @@ const agentMcpToolkit = (source: AgentMcpSource, options: AgentMcpOptions): Agen
 
   const layer = toolkit.toLayer(
     Effect.gen(function* () {
-      const client: AgentRpcClient = yield* Predicate.isString(source)
-        ? agentRpcClient(
-            source,
-            options.httpClient === undefined ? {} : { httpClient: options.httpClient },
-          )
-        : agentRpcClientInProcess(
-            source,
-            options.authorize === undefined ? {} : { authorize: options.authorize },
-          );
+      const client = yield* source;
 
       const handlers = Arr.map(
         tools,
@@ -248,7 +229,7 @@ const agentMcpToolkit = (source: AgentMcpSource, options: AgentMcpOptions): Agen
   );
 
   // SAFETY: `toolkit` and `layer` are built together above from the same tool record, which is exactly the shape this interface names.
-  return { toolkit, layer } as AgentMcpToolkit;
+  return { toolkit, layer } as AgentMcpToolkit<R>;
 };
 
 /**
@@ -268,11 +249,11 @@ const agentMcpToolkit = (source: AgentMcpSource, options: AgentMcpOptions): Agen
  * with its encoded `{ reason, message }`, never as a thrown defect.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent or URL names the Api the MCP server serves; a pipeable form would make it the `this`, not a value.
-export const agentMcp = (
-  source: AgentMcpSource,
+export const agentMcp = <R = never>(
+  source: AgentConnect,
   options: AgentMcpOptions,
-): Layer.Layer<never, never, McpServer.McpServer> => {
-  const { toolkit, layer } = agentMcpToolkit(source, options);
+): Layer.Layer<never, never, McpServer.McpServer | R> => {
+  const { toolkit, layer } = agentMcpToolkit<R>(source, options);
 
   // SAFETY: every handler is captured from this closure and needs no services; `McpServer.toolkit` only leaves the server in the requirements.
   // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- `toolkit` is built from a mapped handler record whose services are `any`; the layer itself requires nothing.
