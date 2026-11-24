@@ -170,7 +170,14 @@ it touches E2B or Daytona.
 
 `pnpm test:cloudflare` runs the Durable Object host and its live reads under
 Workerd, including an eviction that must keep the transcript. `pnpm verify:seam`
-model-checks the host seam with Quint. Both run in CI alongside every example.
+model-checks the host seam with Quint, and `pnpm test:coverage` enforces a floor
+on the Node suite. All three run in CI alongside every example.
+
+`pnpm test:deploy` is the opt-in whole-loop suite: it deploys
+`test/deploy/fixtures/Stack.ts` through `alchemy deploy`, calls the published Api
+and a live socket, and destroys the scratch stage. It is gated on
+`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `OPENAI_API_KEY`; it makes
+no model call, so the key only satisfies the Worker secret.
 
 `pnpm test:e2e` is the live suite. It deploys a real sandbox, runs the same
 conformance contract (exec, watch, listFiles, symlinks) plus the

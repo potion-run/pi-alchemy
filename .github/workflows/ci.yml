@@ -35,6 +35,11 @@ jobs:
       - name: Check
         run: pnpm check
 
+      # The floor guards the shared host kernel, the Api, the object core, and
+      # the sandbox adapters; the Workerd adapters are measured by their own run.
+      - name: Coverage
+        run: pnpm test:coverage
+
       # The workerd suite cannot run under the Node config; without this step it
       # would only run when a release tag is pushed.
       - name: Cloudflare runtime tests
