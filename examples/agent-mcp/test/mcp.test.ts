@@ -14,9 +14,12 @@ describe("agent MCP", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const agent = yield* PiDurable(Assistant);
-          const client = yield* McpTest.makeClient(agentMcp(AgentApi.clientInProcess(agent), { expose }), {
-            protocols: [McpProtocol.v2025_11_25],
-          });
+          const client = yield* McpTest.makeClient(
+            agentMcp(AgentApi.clientInProcess(agent), { expose }),
+            {
+              protocols: [McpProtocol.v2025_11_25],
+            },
+          );
 
           const listed = yield* client.listTools();
 

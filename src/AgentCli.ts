@@ -10,9 +10,9 @@ import type * as Headers from "effect/http/Headers";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Rpc from "effect/rpc/Rpc";
-import type * as Scope from "effect/Scope";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as SchemaAST from "effect/SchemaAST";
+import type * as Scope from "effect/Scope";
 import {
   AgentApi,
   AgentApiDescriptions,

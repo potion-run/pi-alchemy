@@ -13,8 +13,8 @@ import * as Record_ from "effect/Record";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
 import * as SchemaAST from "effect/SchemaAST";
+import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import {
   AgentApi,

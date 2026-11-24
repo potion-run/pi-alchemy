@@ -47,6 +47,10 @@ export type {
 
 export * as Agent from "./Agent.ts";
 
+export * as AgentStory from "./AgentStory.ts";
+
+export * as Transcript from "./Transcript.ts";
+
 export { AgentRuntime, type AgentDefinition } from "./Agent.ts";
 
 export { agentTelemetry, type AgentTelemetryOptions } from "./AgentTelemetry.ts";
@@ -95,6 +99,15 @@ export {
 export { agentSession, type AgentSession } from "./AgentSession.ts";
 
 export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
+
+export {
+  MemoryAgentObject,
+  memoryAgentSockets,
+  type MemoryAgentObjectOptions,
+  type MemoryAgentSocketHandlers,
+  type MemoryAgentSocketPair,
+  type MemoryAgentSockets,
+} from "./MemoryAgentObject.ts";
 
 export { Models, type ModelLockOptions } from "./ModelLock.ts";
 

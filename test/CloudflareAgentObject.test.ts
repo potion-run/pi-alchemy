@@ -14,7 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Str from "effect/String";
 import * as Agent from "../src/Agent.ts";
-import { agentClient } from "../src/AgentApi.ts";
+import { AgentApi } from "../src/AgentApi.ts";
 import {
   CloudflareAgentObject,
   type CloudflareAgentObjectContext,
@@ -327,12 +327,12 @@ describe("CloudflareAgentObject", () => {
 
       expect(events).toStrictEqual(["provide"]);
 
-      const client = yield* agentClient("http://test/api/agent", {
-        httpClient: Layer.succeed(
+      const client = yield* AgentApi.clientHttp("http://test/api/agent").pipe(
+        Effect.provideService(
           HttpClient.HttpClient,
           objectClient((request) => object.fetch(request)),
         ),
-      });
+      );
 
       const listed = yield* client.Entries.list({ conversationId: session.agent.conversationId });
 

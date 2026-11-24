@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as Agent from "../src/Agent.ts";
-import { agentClient } from "../src/AgentApi.ts";
+import { AgentApi } from "../src/AgentApi.ts";
 import { agentWebSocketClient } from "../src/AgentWebSocket.ts";
 import { MemoryAgentObject, memoryAgentSockets } from "../src/MemoryAgentObject.ts";
 
@@ -52,9 +52,9 @@ describe("MemoryAgentObject", () => {
             fetch: (request) => Response.json({ path: new URL(request.url).pathname }),
           });
 
-          const client = yield* agentClient("http://test/api/agent", {
-            httpClient: Layer.succeed(HttpClient.HttpClient, objectClient(core.fetch)),
-          });
+          const client = yield* AgentApi.clientHttp("http://test/api/agent").pipe(
+            Effect.provideService(HttpClient.HttpClient, objectClient(core.fetch)),
+          );
 
           const listed = yield* client.Entries.list({
             conversationId: core.session.agent.conversationId,

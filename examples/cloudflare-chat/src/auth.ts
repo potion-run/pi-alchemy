@@ -12,8 +12,7 @@ export class Session extends RpcMiddleware.Service<Session>()("ChatChat/Session"
   error: AgentApiError,
 }) {}
 
-const unauthorized = (message: string) =>
-  AgentApiError.make({ reason: "Unauthorized", message });
+const unauthorized = (message: string) => AgentApiError.make({ reason: "Unauthorized", message });
 
 /**
  * Refuse a call with no display name. The name travels in `x-chat-user` on

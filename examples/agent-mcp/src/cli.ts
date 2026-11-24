@@ -13,13 +13,10 @@ import { expose } from "./agent.ts";
  */
 const url = process.env.AGENT_URL ?? "http://localhost:8787/api/agent";
 
-const cli = agentCli(
-  AgentApi.clientHttp(url).pipe(Effect.provide(FetchHttpClient.layer)),
-  {
-    name: "agent",
-    expose,
-  },
-);
+const cli = agentCli(AgentApi.clientHttp(url).pipe(Effect.provide(FetchHttpClient.layer)), {
+  name: "agent",
+  expose,
+});
 
 Effect.runPromise(
   Command.run(cli, { version: "0.0.0" }).pipe(Effect.provide(NodeServices.layer)),

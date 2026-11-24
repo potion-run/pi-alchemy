@@ -1,5 +1,5 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { agentClient, type AgentClient, type AgentClientFailure } from "@potion.run/pi-alchemy";
+import { AgentApi, type AgentClient, type AgentClientFailure } from "@potion.run/pi-alchemy";
 import { agentWebSocketClient } from "@potion.run/pi-alchemy/AgentWebSocket";
 import { evictDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
@@ -33,9 +33,9 @@ const withAgent = <A>(
   Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const client = yield* agentClient("https://example.com/api/agent", {
-          httpClient: workerHttpClient(),
-        });
+        const client = yield* AgentApi.clientHttp("https://example.com/api/agent").pipe(
+          Effect.provide(workerHttpClient()),
+        );
 
         return yield* use(client);
       }),

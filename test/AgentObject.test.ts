@@ -20,7 +20,7 @@ import * as Option from "effect/Option";
 import type * as Schema from "effect/Schema";
 import * as S from "effect/String";
 import * as Agent from "../src/Agent.ts";
-import { agentClient } from "../src/AgentApi.ts";
+import { AgentApi } from "../src/AgentApi.ts";
 import type { AgentHostPlatform } from "../src/AgentHost.ts";
 import type { AgentLiveSocket, AgentLiveSockets } from "../src/AgentLive.ts";
 import { agentObject, type AgentObjectRuntime } from "../src/AgentObject.ts";
@@ -346,9 +346,9 @@ describe("agentObject", () => {
           runtime(),
         );
 
-        const client = yield* agentClient("http://test/api/agent", {
-          httpClient: Layer.succeed(HttpClient.HttpClient, objectClient(core.fetch)),
-        });
+        const client = yield* AgentApi.clientHttp("http://test/api/agent").pipe(
+          Effect.provideService(HttpClient.HttpClient, objectClient(core.fetch)),
+        );
 
         const listed = yield* client.Entries.list({
           conversationId: core.session.agent.conversationId,

@@ -1,8 +1,7 @@
-import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { MemoryHost, PiDurable, Transcript } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { NoteWriter, note, supervisor, supervisorModels, writerBridge } from "./agents.ts";
-import { entryText } from "./transcript.ts";
 
 const answer = "The worker's transcript now has the note.";
 
@@ -17,20 +16,9 @@ const program = Effect.gen(function* () {
   yield* Effect.gen(function* () {
     const agent = yield* PiDurable(Supervisor).pipe(Effect.provideContext(supervisorHost));
 
-    const submission = yield* agent.submit({
-      type: "input",
-      content: "Write the note through the worker.",
-    });
-    const settled = yield* agent.wait(submission);
+    const answerEntry = yield* agent.ask("Write the note through the worker.");
 
-    if (settled.status !== "done" || settled.type !== "input") {
-      return yield* Effect.die(`The submission settled ${settled.status}.`);
-    }
-
-    const supervisorEntries = yield* agent.entries();
-    const answerEntry = supervisorEntries.find((entry) => entry.id === settled.answer);
-
-    console.log(`supervisor: ${entryText(answerEntry) ?? "(no answer text)"}`);
+    console.log(`supervisor: ${Transcript.textOf(answerEntry) ?? "(no answer text)"}`);
   }).pipe(Effect.provide(bridge.layer));
 
   const writerEntries = yield* writer.entries();

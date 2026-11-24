@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
-import { agentApiHandler } from "./AgentApi.ts";
+import { agentApiHandler, type AgentApiGroup } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   hibernatingAgentLive,
@@ -57,6 +57,12 @@ export interface AgentObjectRuntime<R = never> {
 export interface AgentObjectApiOptions {
   /** The route the agent's published Api is served at. Default: `/api/agent`. */
   readonly path?: HttpRouter.PathInput;
+  /**
+   * The Api to publish. Default: `AgentApi`. A guarded Api (`AgentApi.make`
+   * with middleware) needs the middleware services at handler build time, so
+   * an object that serves one supplies its own `fetch` with `agentApiHandler`.
+   */
+  readonly group?: AgentApiGroup;
 }
 
 /** What an app may add to an object. */
@@ -128,7 +134,11 @@ const serveApi = (
 ): Effect.Effect<AgentApiRoute, never, Scope.Scope> =>
   Effect.gen(function* () {
     const path = options.path ?? "/api/agent";
-    const served = agentApiHandler(agent, { path });
+
+    const served =
+      options.group === undefined
+        ? agentApiHandler(agent, { path })
+        : agentApiHandler(agent, { path, group: options.group });
 
     yield* Effect.addFinalizer(() =>
       // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the handler's dispose is a settled promise; a rejection is a defect with no caller to recover it, and the finalizer must stay infallible.

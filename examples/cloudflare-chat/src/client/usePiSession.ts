@@ -19,14 +19,14 @@ import {
   resumableConversation,
   type SubmissionSnapshot,
 } from "@potion.run/pi-alchemy";
-import { ChatApi } from "../auth.ts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import { ChatApi } from "../auth.ts";
 import { attributedPrompt } from "../identity.ts";
 import { MAX_PROMPT_CHARACTERS } from "../limits.ts";
 import { parsePresenceServerMessage } from "../presence-wire.ts";
@@ -164,7 +164,9 @@ export function usePiSession(
       browserManagedRuntime.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
+            const client = yield* ChatApi.clientHttp(agentUrl).pipe(
+              Effect.provide(FetchHttpClient.layer),
+            );
 
             return yield* client.Entries.list(
               { conversationId, ...query, take: limit },
@@ -212,7 +214,9 @@ export function usePiSession(
 
   useEffect(() => {
     const watch = Effect.gen(function* () {
-      const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
+      const client = yield* ChatApi.clientHttp(agentUrl).pipe(
+        Effect.provide(FetchHttpClient.layer),
+      );
 
       yield* client.Conversations.watch(callOptions).pipe(
         Stream.runForEach((frame) =>
@@ -257,7 +261,9 @@ export function usePiSession(
     if (conversationId === undefined) return;
 
     const watch = Effect.gen(function* () {
-      const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
+      const client = yield* ChatApi.clientHttp(agentUrl).pipe(
+        Effect.provide(FetchHttpClient.layer),
+      );
 
       yield* resumableConversation(
         client.conversation(conversationId),
@@ -296,7 +302,9 @@ export function usePiSession(
 
   useEffect(() => {
     const watch = Effect.gen(function* () {
-      const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
+      const client = yield* ChatApi.clientHttp(agentUrl).pipe(
+        Effect.provide(FetchHttpClient.layer),
+      );
 
       yield* client.Activity.watch(callOptions).pipe(
         Stream.runForEach((activity) =>
@@ -431,7 +439,9 @@ export function usePiSession(
       browserManagedRuntime.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
+            const client = yield* ChatApi.clientHttp(agentUrl).pipe(
+              Effect.provide(FetchHttpClient.layer),
+            );
 
             return yield* client.Submission.wait({ conversationId, submissionId }, callOptions);
           }),

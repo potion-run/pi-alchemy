@@ -1,6 +1,5 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { agentTelemetry } from "@potion.run/pi-alchemy";
-import { ChatApi } from "../src/auth.ts";
 import { env, exports } from "cloudflare:workers";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -12,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Tracer from "effect/Tracer";
 import { describe, expect, it } from "vitest";
+import { ChatApi } from "../src/auth.ts";
 import type { AgentEnv } from "../src/env.ts";
 import { agentTracing } from "../src/telemetry.ts";
 import worker from "../src/worker.ts";

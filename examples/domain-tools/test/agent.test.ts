@@ -1,36 +1,32 @@
 import { describe, expect, it } from "@effect/vitest";
-import { MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { AgentStory, Transcript } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import { accountAssistant, accountBridge } from "../src/agent.ts";
-import { entryText } from "../src/transcript.ts";
 
 const email = "ada@example.com";
 const answer = `${email} is on the pro plan with a balance of 42.`;
 
 describe("domain tools", () => {
-  it.layer(MemoryHost(), { buildPerTest: true })((it) => {
-    it.effect("calls the domain toolkit and answers from its typed result", () =>
-      Effect.gen(function* () {
-        const agent = yield* PiDurable(accountAssistant(email, answer));
-        const submission = yield* agent.submit({
-          type: "input",
-          content: `What plan is ${email} on?`,
-        });
-        const settled = yield* agent.wait(submission);
+  it.effect("calls the domain toolkit and answers from its typed result", () =>
+    AgentStory.make(accountAssistant(email, answer))(
+      AgentStory.when(`What plan is ${email} on?`),
+      AgentStory.toolCalled("AccountSummary"),
+      AgentStory.toolReplied("AccountSummary", JSON.stringify({ plan: "pro", balance: 42 })),
+      AgentStory.replied(answer),
+    ).pipe(Effect.provide(accountBridge.layer)),
+  );
 
-        expect(settled.status).toBe("done");
+  it.effect("keeps the tool result in the transcript for the answer", () =>
+    AgentStory.make(accountAssistant(email, answer))(
+      AgentStory.when(`What plan is ${email} on?`),
+      AgentStory.steps.then((transcript) => {
+        const toolResult = Transcript.toolResultOf(transcript.toolResults, "AccountSummary");
 
-        if (settled.status !== "done" || settled.type !== "input") {
-          throw new Error("the input was not answered");
-        }
-
-        const entries = yield* agent.entries();
-        const toolResult = entries.find((entry) => entry.kind === "pi.tool-result");
-        const answerEntry = entries.find((entry) => entry.id === settled.answer);
-
-        expect(entryText(toolResult)).toBe(JSON.stringify({ plan: "pro", balance: 42 }));
-        expect(entryText(answerEntry)).toBe(answer);
-      }).pipe(Effect.provide(accountBridge.layer)),
-    );
-  });
+        expect(Transcript.toolTextOf(toolResult)).toBe(
+          JSON.stringify({ plan: "pro", balance: 42 }),
+        );
+        expect(transcript.textOf(transcript.answer)).toBe(answer);
+      }),
+    ).pipe(Effect.provide(accountBridge.layer)),
+  );
 });
