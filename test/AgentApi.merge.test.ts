@@ -8,7 +8,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
-import { AgentApi, agentApiHandler, type AgentApiServed } from "../src/AgentApi.ts";
+import { AgentApi, type AgentApiServed } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
@@ -74,10 +74,7 @@ describe("AgentApi.make", () => {
         Effect.gen(function* () {
           const agent = yield* PiDurable({ models });
 
-          const { handler, dispose } = agentApiHandler(agent, {
-            group: ChatApi.group,
-            serve: [served],
-          });
+          const { handler, dispose } = ChatApi.handler(agent, { serve: [served] });
 
           yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 

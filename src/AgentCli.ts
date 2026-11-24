@@ -377,7 +377,7 @@ const commandOf = <E, R, RConnect>(
  *
  * **Example:** A CLI for a deployed agent
  * ```typescript
- * const cli = agentCli("https://app.example/api/agent", {
+ * const cli = agentCli(AgentApi.clientHttp("https://app.example/api/agent"), {
  *   expose: ["Submit", "Entries.list", "Conversations.list"],
  *   headers: { authorization: `Bearer ${token}` },
  * });
@@ -387,7 +387,7 @@ const commandOf = <E, R, RConnect>(
  * // $ agent entries-list --conversation-id 1 --take 20
  * ```
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api the CLI connects to; a pipeable form would make it the `this`, not a value.
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the connect effect names the Api the CLI talks to; a pipeable form would make it the `this`, not a value.
 export const agentCli = <E = never, R = never, RConnect = never>(
   connect: Effect.Effect<AgentClient, never, RConnect | Scope.Scope>,
   options: AgentCliOptions<E, R>,

@@ -47,7 +47,7 @@ The models are scripted, so this runs without an API key.
 The example uses `AgentApi.clientInProcess` so it needs no server. For a worker
 in another process, replace it with `AgentApi.clientHttp(url)`; the `Registry.fromRpcGroup`
 call and the supervisor definition stay the same. The client carries per-call
-headers, so the remote worker's `authorize` sees the supervisor's caller.
+headers, so the remote worker's middleware sees the supervisor's caller.
 
 ## Next
 

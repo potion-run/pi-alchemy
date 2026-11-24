@@ -95,7 +95,7 @@ export interface HibernatingAgentLiveOptions extends Omit<AgentApiOptions, "path
   /**
    * Refuse the upgrade before a socket is accepted. A browser cannot set
    * custom handshake headers, so check the origin cookie or a signed query
-   * token here; `authorize` still guards every RPC once connected.
+   * token here; the Api's middleware still guards every RPC once connected.
    */
   readonly authorizeUpgrade?: (request: Request) => Effect.Effect<void, AgentApiError>;
 }

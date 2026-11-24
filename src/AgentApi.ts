@@ -93,7 +93,7 @@ const mapErrors = <A>(
 ): Effect.Effect<A, AgentApiError> => effect.pipe(Effect.mapError(apiError));
 
 /**
- * A handler or `authorize` threw instead of failing. The RPC client must see a
+ * A handler or a middleware threw instead of failing. The RPC client must see a
  * typed error, so the defect becomes one; the message keeps the cause because
  * the client cannot read the server's logs.
  */
@@ -377,9 +377,6 @@ type AgentApiRpc<Expose extends ReadonlyArray<string>> = AgentRpcs extends infer
     : never
   : never;
 
-/** The calls a subset publishes: only the named ones. */
-export type AgentApiSubset<Expose extends ReadonlyArray<string>> = AgentApiRpc<Expose>;
-
 // ----------------------------------------------------------------- payloads
 
 export interface SubmitPayload {
@@ -610,9 +607,6 @@ export interface AgentConversation {
     options?: AgentCallOptions,
   ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
 }
-
-/** A client to connect: what every tool surface (CLI, MCP, atoms) takes instead of a URL. */
-export type AgentConnect = Effect.Effect<AgentClient, never, Scope.Scope>;
 
 /** The user input a turn carries: `SubmissionDraft`'s `input` content. */
 export type UserInput = Extract<SubmissionDraft, { readonly type: "input" }>["content"];

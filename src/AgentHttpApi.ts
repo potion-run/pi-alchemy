@@ -284,7 +284,7 @@ const jsonErrorSchema = {
 
 const errorResponses: ReadonlyArray<readonly [number, string]> = [
   [400, "The request names something this host cannot serve."],
-  [401, "The caller was refused by `authorize`."],
+  [401, "The caller was refused by the Api's middleware."],
   [404, "A named conversation or submission was not found."],
   [409, "A commandId was reused for another command."],
   [500, "The agent handler failed unexpectedly."],
@@ -315,9 +315,9 @@ const errorResponses: ReadonlyArray<readonly [number, string]> = [
  * `SubmissionWaitClosed`, and `400` for every other typed failure (including an
  * unknown conversation, whose reason is `AgentRequestError`).
  *
- * Every call goes through the agent's own in-process RPC handlers, so
- * `authorize` sees the HTTP request's headers before a handler runs, and its
- * refusal is the same typed failure with the same status. A live read
+ * Every call goes through the agent's own in-process RPC handlers, so the
+ * Api's middleware sees the HTTP request's headers before a handler runs, and
+ * its refusal is the same typed failure with the same status. A live read
  * (`Conversation.watch`, `Activity.watch`, `Conversations.watch`) is rejected at
  * construction: this facade is for one-shot calls.
  *

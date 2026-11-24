@@ -374,9 +374,9 @@ React reads the same group through `effect/reactivity` atoms:
 
 ```tsx
 // src/agent.ts — once per origin, at module scope
-import { makeAgentAtoms } from "@potion.run/pi-alchemy";
+import { AgentApi, agentProtocolHttp, makeAgentAtoms } from "@potion.run/pi-alchemy";
 
-export const Agent = makeAgentAtoms("/api/agent");
+export const Agent = makeAgentAtoms(ChatApi, agentProtocolHttp("/api/agent"));
 ```
 
 ```tsx

@@ -85,8 +85,7 @@ Publish a domain's calls on the same surface so one URL and one client reach bot
 
 ```ts
 const ChatApi = AgentApi.make("ChatApi", { serve: BankApi.group });
-const { handler } = agentApiHandler(agent, {
-  group: ChatApi.group,
+const { handler } = ChatApi.handler(agent, {
   serve: [{ group: BankApi.group, client: bankClient }], // each tag forwarded to its own Api
 });
 ```

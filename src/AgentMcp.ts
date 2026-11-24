@@ -21,7 +21,6 @@ import {
   AgentApiDescriptions,
   AgentApiError,
   type AgentClient,
-  type AgentConnect,
   type AgentApiTag,
   type AgentClientFailure,
 } from "./AgentApi.ts";
@@ -43,12 +42,6 @@ export interface AgentMcpOptions {
   /** The prefix of each tool name. Default: `Agent`, as in `Agent_Submit`. */
   readonly name?: string;
 }
-
-/**
- * How the tools reach the agent: `AgentApi.clientInProcess(agent)` in process,
- * `AgentApi.clientHttp(url)` for a deployed Api.
- */
-export type AgentMcpSource = AgentConnect;
 
 export interface AgentMcpToolkit<R = never> {
   /** One tool per exposed one-shot call. */
@@ -238,7 +231,7 @@ const agentMcpToolkit = <R = never>(
  * (`McpServer.layerHttp`) to serve them:
  *
  * ```typescript
- * const Mcp = agentMcp(agent, {
+ * const Mcp = agentMcp(AgentApi.clientInProcess(agent), {
  *   expose: ["Submit", "Submission.wait", "Entries.list"],
  * }).pipe(Layer.provide(McpServer.layerHttp({ name: "agent", version: "1.0.0", path: "/mcp", protocols: [McpProtocol.v2025_11_25] })));
  *
@@ -249,7 +242,7 @@ const agentMcpToolkit = <R = never>(
  * names the one-shot calls. An `AgentApiError` comes back as an MCP tool error
  * with its encoded `{ reason, message }`, never as a thrown defect.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent or URL names the Api the MCP server serves; a pipeable form would make it the `this`, not a value.
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the connect effect names the Api the MCP server serves; a pipeable form would make it the `this`, not a value.
 export const agentMcp = <R = never>(
   source: Effect.Effect<AgentClient, never, R | Scope.Scope>,
   options: AgentMcpOptions,

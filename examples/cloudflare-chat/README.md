@@ -57,8 +57,9 @@ imports the workspace package through its published export map.
   `env.SESSIONS` is a `DurableObjectNamespace<Session>` and the app never casts.
 - [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It opens
   `CloudflareAgentSession` once, then serves the published `AgentApi` at
-  `/api/sessions/:id/api/agent` through `agentApiHandler`; the `authorize` hook
-  checks the demo's `x-chat-user` header. It builds one OTLP tracer from the
+  `/api/sessions/:id/api/agent` through `agentApiHandler`; `ChatApi` declares a
+  `Session` middleware (`src/auth.ts`) that checks the demo's `x-chat-user`
+  header before any handler runs. It builds one OTLP tracer from the
   deployment's destination and shares it between that handler and
   `agentTelemetry`, so the Harness's durable spans join the request trace. The
   example keeps the hand-written object rather than `CloudflareAgentObject`
