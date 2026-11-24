@@ -49,9 +49,13 @@ const openHarness = (storage: MemoryStorage, config: AgentConfig, options: Memor
     catch: (cause) => startError("could not open its Harness", cause),
   });
 
-const rootConversation = (harness: Harness) =>
+const rootConversation = (harness: Harness, config: AgentConfig) =>
   Effect.tryPromise({
-    try: () => harness.root(BACKGROUND_CONTEXT),
+    try: () =>
+      harness.root(
+        BACKGROUND_CONTEXT,
+        config.agent === undefined ? undefined : { agent: config.agent },
+      ),
     catch: (cause) => startError("could not create its root conversation", cause),
   });
 
@@ -74,12 +78,12 @@ const openMemoryAgent = (config: AgentConfig, options: MemoryHostOptions) =>
         (bootstrap) =>
           // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- a failed close is a defect: no caller can act on it, and the finalizer must stay infallible.
           Effect.promise(() => bootstrap.close(BACKGROUND_CONTEXT)),
-      ).pipe(Effect.tap(rootConversation)),
+      ).pipe(Effect.tap((bootstrap) => rootConversation(bootstrap, config))),
       Effect.succeed(options.readOnly === true),
     );
 
     const harness = yield* openHarness(storage, config, options);
-    const conversation = yield* rootConversation(harness);
+    const conversation = yield* rootConversation(harness, config);
 
     return { harness, conversation };
   });
