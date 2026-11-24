@@ -1,6 +1,6 @@
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "@effect/vitest";
-import { agentApiHandler, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { AgentApi, agentApiHandler, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
 import { agentCli } from "@potion.run/pi-alchemy/AgentCli";
 import * as Arr from "effect/Array";
 import * as CliError from "effect/cli/CliError";
@@ -64,11 +64,15 @@ describe("agent CLI", () => {
 
         yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
 
-        const cli = agentCli("http://agent.test/api/agent", {
-          name: "agent",
-          expose,
-          httpClient: Layer.succeed(HttpClient.HttpClient, handlerClient(handler)),
-        });
+        const cli = agentCli(
+          AgentApi.clientHttp("http://agent.test/api/agent").pipe(
+            Effect.provideService(HttpClient.HttpClient, handlerClient(handler)),
+          ),
+          {
+            name: "agent",
+            expose,
+          },
+        );
 
         const draftJson = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))({
           type: "write",

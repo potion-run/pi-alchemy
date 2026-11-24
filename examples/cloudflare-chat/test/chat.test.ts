@@ -16,7 +16,6 @@ import {
 } from "@earendil-works/pi-durable";
 import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
-  agentClient,
   type AgentClient,
   type AgentClientFailure,
   type ConversationFrame,
@@ -35,6 +34,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
+import { ChatApi } from "../src/auth.ts";
 import { createChatHarnessOptions } from "../src/chat.ts";
 import { queuedInputs } from "../src/client/inbox.ts";
 import { attributedPrompt } from "../src/identity.ts";
@@ -121,10 +121,9 @@ const withAgent = <A, E>(
   Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
-        const client = yield* agentClient(
+        const client = yield* ChatApi.clientHttp(
           `https://example.com/api/sessions/${sessionId}/api/agent`,
-          { httpClient: workerHttpClient() },
-        );
+        ).pipe(Effect.provide(workerHttpClient()));
 
         return yield* use(client);
       }),
@@ -655,14 +654,13 @@ describe("chat application", () => {
     await withAgent(sessionId, "Alice", () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const watcher = yield* agentClient(
+          const watcher = yield* ChatApi.clientHttp(
             `https://example.com/api/sessions/${sessionId}/api/agent`,
-            { httpClient: flakyWorkerHttpClient() },
-          );
+          ).pipe(Effect.provide(flakyWorkerHttpClient()));
           const attached = yield* Deferred.make<void>();
           const frames = resumableConversation(
-            watcher,
-            { conversationId: root },
+            watcher.conversation(root),
+            {},
             { call: auth("Alice"), retry: Schedule.spaced("50 millis") },
           ).pipe(
             Stream.tap((frame) =>

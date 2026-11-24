@@ -12,14 +12,17 @@ import {
 } from "@earendil-works/pi-durable";
 import { useAtom } from "@effect/atom-react";
 import {
-  agentClient,
+  agentProtocolHttp,
   type AgentClient,
   type AgentClientFailure,
   makeAgentAtoms,
   resumableConversation,
   type SubmissionSnapshot,
 } from "@potion.run/pi-alchemy";
+import { ChatApi } from "../auth.ts";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
 import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
@@ -109,7 +112,12 @@ export function usePiSession(
   // unconditional. The shared runtime factory is what puts every atom under
   // the browser tracer, so a click and the RPC it causes share one trace.
   const Agent = useMemo(
-    () => makeAgentAtoms(agentUrl, { runtime: browserAtomRuntimeFactory }),
+    () =>
+      makeAgentAtoms(
+        ChatApi,
+        agentProtocolHttp(agentUrl).pipe(Layer.provide(FetchHttpClient.layer)),
+        { runtime: browserAtomRuntimeFactory },
+      ),
     [agentUrl],
   );
   const [, submit] = useAtom(Agent.mutation("Submit"), { mode: "promise" });
@@ -156,7 +164,7 @@ export function usePiSession(
       browserManagedRuntime.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const client = yield* agentClient(agentUrl);
+            const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
 
             return yield* client.Entries.list(
               { conversationId, ...query, take: limit },
@@ -204,7 +212,7 @@ export function usePiSession(
 
   useEffect(() => {
     const watch = Effect.gen(function* () {
-      const client = yield* agentClient(agentUrl);
+      const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
 
       yield* client.Conversations.watch(callOptions).pipe(
         Stream.runForEach((frame) =>
@@ -249,11 +257,11 @@ export function usePiSession(
     if (conversationId === undefined) return;
 
     const watch = Effect.gen(function* () {
-      const client = yield* agentClient(agentUrl);
+      const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
 
       yield* resumableConversation(
-        client,
-        { conversationId },
+        client.conversation(conversationId),
+        {},
         { call: callOptions, retry: LIVE_RETRY },
       ).pipe(
         Stream.runForEach((frame) =>
@@ -288,7 +296,7 @@ export function usePiSession(
 
   useEffect(() => {
     const watch = Effect.gen(function* () {
-      const client = yield* agentClient(agentUrl);
+      const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
 
       yield* client.Activity.watch(callOptions).pipe(
         Stream.runForEach((activity) =>
@@ -423,7 +431,7 @@ export function usePiSession(
       browserManagedRuntime.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const client = yield* agentClient(agentUrl);
+            const client = yield* ChatApi.clientHttp(agentUrl).pipe(Effect.provide(FetchHttpClient.layer));
 
             return yield* client.Submission.wait({ conversationId, submissionId }, callOptions);
           }),

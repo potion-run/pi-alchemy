@@ -1,5 +1,6 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { agentClient, agentTelemetry } from "@potion.run/pi-alchemy";
+import { agentTelemetry } from "@potion.run/pi-alchemy";
+import { ChatApi } from "../src/auth.ts";
 import { env, exports } from "cloudflare:workers";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -271,9 +272,9 @@ describe("telemetry relay", () => {
     const conversations = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const client = yield* agentClient(`${origin}/api/sessions/${sessionId}/api/agent`, {
-            httpClient: workerHttpClient(),
-          });
+          const client = yield* ChatApi.clientHttp(
+            `${origin}/api/sessions/${sessionId}/api/agent`,
+          ).pipe(Effect.provide(workerHttpClient()));
 
           return yield* client.Conversations.list({ headers: { "x-chat-user": "Telemetry" } });
         }),

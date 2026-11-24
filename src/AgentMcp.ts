@@ -13,6 +13,7 @@ import * as Record_ from "effect/Record";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as SchemaAST from "effect/SchemaAST";
 import * as Str from "effect/String";
 import {
@@ -181,7 +182,7 @@ const headersOf = (headers: AgentMcpOptions["headers"]): Effect.Effect<Headers.I
  * shares the layer's lifetime.
  */
 const agentMcpToolkit = <R = never>(
-  source: AgentConnect,
+  source: Effect.Effect<AgentClient, never, R | Scope.Scope>,
   options: AgentMcpOptions,
 ): AgentMcpToolkit<R> => {
   const selected = selectedOf(options.expose);
@@ -250,9 +251,9 @@ const agentMcpToolkit = <R = never>(
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent or URL names the Api the MCP server serves; a pipeable form would make it the `this`, not a value.
 export const agentMcp = <R = never>(
-  source: AgentConnect,
+  source: Effect.Effect<AgentClient, never, R | Scope.Scope>,
   options: AgentMcpOptions,
-): Layer.Layer<never, never, McpServer.McpServer | R> => {
+): Layer.Layer<never, never, McpServer.McpServer | Exclude<R, Scope.Scope>> => {
   const { toolkit, layer } = agentMcpToolkit<R>(source, options);
 
   // SAFETY: every handler is captured from this closure and needs no services; `McpServer.toolkit` only leaves the server in the requirements.

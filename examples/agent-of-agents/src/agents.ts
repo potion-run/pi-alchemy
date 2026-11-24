@@ -6,7 +6,7 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { configure } from "@earendil-works/pi-durable";
-import { Agent, AgentApi, agentRpcClientInProcess, type AgentHandle } from "@potion.run/pi-alchemy";
+import { Agent, AgentApi, type AgentHandle } from "@potion.run/pi-alchemy";
 import { Registry } from "@potion.run/pi-alchemy/Domain";
 import * as Effect from "effect/Effect";
 
@@ -23,8 +23,8 @@ export const note = "The supervisor wrote this through the worker's AgentApi.";
 export const writerBridge = (writer: AgentHandle) =>
   Registry.fromRpcGroup({
     apiName: "Agent",
-    group: AgentApi,
-    client: agentRpcClientInProcess(writer),
+    group: AgentApi.group,
+    client: AgentApi.clientInProcess(writer),
     expose: ["Submit", "Submission.wait"],
   });
 

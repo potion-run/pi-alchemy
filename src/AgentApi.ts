@@ -279,8 +279,7 @@ const WatchConversations = Rpc.make("Conversations.watch", {
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the name and its options are the whole input, as `Domain.Api(name, options)` has it; a pipeable form would make the name the `this`.
 export const makeAgentApi = <
   const Name extends string,
-  const Serve extends RpcGroup.RpcGroup<Rpc.Any> | ReadonlyArray<RpcGroup.RpcGroup<Rpc.Any>> =
-    never,
+  const Serve extends AgentApiGroup | ReadonlyArray<AgentApiGroup> = never,
   const Ms extends Middleware.List = readonly [],
 >(
   name: Name,
@@ -293,11 +292,11 @@ export const makeAgentApi = <
       ? []
       : Arr.isArray(served)
         ? // SAFETY: `Arr.isArray` proved the option is the array form of `Serve`.
-          Arr.flatMap(served as ReadonlyArray<RpcGroup.RpcGroup<Rpc.Any>>, (group) =>
+          Arr.flatMap(served as ReadonlyArray<AgentApiGroup>, (group) =>
             Array.from(group.requests.values()),
           )
         : // SAFETY: the option is neither absent nor an array, so it is the single-group form of `Serve`.
-          Array.from((served as RpcGroup.RpcGroup<Rpc.Any>).requests.values());
+          Array.from((served as AgentApiGroup).requests.values());
 
   return buildAgentApi<Name, Middleware.ApplyAll<AgentRpcs | ServableRpcs<NonNullable<Serve>>, Ms>>(
     name,
@@ -594,14 +593,14 @@ export type UserInput = Extract<SubmissionDraft, { readonly type: "input" }>["co
  */
 export interface AgentApiServed {
   /** The group to publish, e.g. a domain's `BankApi.group`. */
-  readonly group: RpcGroup.RpcGroup<Rpc.Any>;
+  readonly group: AgentApiGroup;
   /** The group's client, usually its `clientInProcess`; each call is forwarded to it. */
   readonly client: FlatClient<Rpc.Any>;
 }
 
 /** Options for `AgentApi.make`: what to publish beside the agent's own calls. */
 export interface AgentApiMakeOptions<
-  Serve extends RpcGroup.RpcGroup<Rpc.Any> | ReadonlyArray<RpcGroup.RpcGroup<Rpc.Any>> = never,
+  Serve extends AgentApiGroup | ReadonlyArray<AgentApiGroup> = never,
   Ms extends Middleware.List = readonly [],
 > {
   /** Another Api's group to publish on the same surface, so one client reaches both. */

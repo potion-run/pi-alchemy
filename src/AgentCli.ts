@@ -10,6 +10,7 @@ import type * as Headers from "effect/http/Headers";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Rpc from "effect/rpc/Rpc";
+import type * as Scope from "effect/Scope";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as SchemaAST from "effect/SchemaAST";
 import {
@@ -277,11 +278,17 @@ const callOf = (
   >;
 
 const commandOf = <E, R, RConnect>(
-  connect: Effect.Effect<AgentClient, never, RConnect>,
+  connect: Effect.Effect<AgentClient, never, RConnect | Scope.Scope>,
   tag: AgentOneShotTag,
   rpc: Rpc.AnyWithProps,
   options: AgentCliOptions<E, R>,
-): Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect> => {
+): Command.Command<
+  string,
+  unknown,
+  {},
+  CliError.UserError | E,
+  R | Exclude<RConnect, Scope.Scope>
+> => {
   const fields = fieldsOf(tag, rpc);
   const config: Record<string, Flag.Flag<Option.Option<unknown>>> = {};
 
@@ -349,7 +356,13 @@ const commandOf = <E, R, RConnect>(
   // SAFETY: `config` was built from the same field names `handler` reads, and oxlint cannot carry Command.Config inference through a computed record.
   return Command.make(kebab(tag), config, handler as never).pipe(
     Command.withDescription(AgentApiDescriptions[tag]),
-  ) as Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect>;
+  ) as Command.Command<
+    string,
+    unknown,
+    {},
+    CliError.UserError | E,
+    R | Exclude<RConnect, Scope.Scope>
+  >;
 };
 
 /**
@@ -376,9 +389,15 @@ const commandOf = <E, R, RConnect>(
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api the CLI connects to; a pipeable form would make it the `this`, not a value.
 export const agentCli = <E = never, R = never, RConnect = never>(
-  connect: Effect.Effect<AgentClient, never, RConnect>,
+  connect: Effect.Effect<AgentClient, never, RConnect | Scope.Scope>,
   options: AgentCliOptions<E, R>,
-): Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect> => {
+): Command.Command<
+  string,
+  unknown,
+  {},
+  CliError.UserError | E,
+  R | Exclude<RConnect, Scope.Scope>
+> => {
   const selected = selectedOf("CLI", options.expose);
   const name = options.name ?? "agent";
 
@@ -400,5 +419,11 @@ export const agentCli = <E = never, R = never, RConnect = never>(
   // SAFETY: `root` is the generated command tree; the cast only widens its handler error to the declared `E`.
   return (
     options.description === undefined ? root : Command.withDescription(root, options.description)
-  ) as Command.Command<string, unknown, {}, CliError.UserError | E, R | RConnect>;
+  ) as Command.Command<
+    string,
+    unknown,
+    {},
+    CliError.UserError | E,
+    R | Exclude<RConnect, Scope.Scope>
+  >;
 };

@@ -1,4 +1,5 @@
-import { makeAgentAtoms } from "@potion.run/pi-alchemy";
+import { agentProtocolHttp, makeAgentAtoms } from "@potion.run/pi-alchemy";
+import { ChatApi } from "../src/auth.ts";
 import { exports } from "cloudflare:workers";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -50,9 +51,12 @@ const settled = <A, E>(
   });
 
 const openAtoms = (sessionId: string) => {
-  const Agent = makeAgentAtoms(`https://example.com/api/sessions/${sessionId}/api/agent`, {
-    httpClient: workerHttpClient(),
-  });
+  const Agent = makeAgentAtoms(
+    ChatApi,
+    agentProtocolHttp(`https://example.com/api/sessions/${sessionId}/api/agent`).pipe(
+      Layer.provide(workerHttpClient()),
+    ),
+  );
   const registry = AtomRegistry.make();
   const submit = Agent.mutation("Submit");
 

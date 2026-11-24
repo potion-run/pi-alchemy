@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { agentClientInProcess, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
+import { AgentApi, MemoryHost, PiDurable } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import { helloAssistant } from "../src/agent.ts";
 import { assistantText } from "../src/transcript.ts";
@@ -37,7 +37,7 @@ describe("hello agent", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const agent = yield* PiDurable(helloAssistant(answer));
-        const client = yield* agentClientInProcess(agent);
+        const client = yield* AgentApi.clientInProcess(agent);
 
         const accepted = yield* client.Submit({
           conversationId: agent.conversationId,
