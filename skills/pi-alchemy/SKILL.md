@@ -19,9 +19,12 @@ Do not open a second `Harness` beside the host's. One host, one conversation, on
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A test or local script      | `MemoryHost()`                                                                                                                                                               |
 | A Cloudflare Durable Object | `CloudflareAgentObject(Assistant, { config, fetch })` (preferred), or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
+| A Rivet actor               | `RivetAgentSession(Assistant)` (preferred), or `RivetHost` + `RivetAlarm(Assistant)`                                                                                         |
 | A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                            |
 
 `CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies only `config(env)` and `fetch`. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
+
+On Rivet, `RivetHost` is a layer value because the actor state is ambient; `RivetAgentSession(Assistant)` opens the whole ceremony in a scope, and `RivetAlarm(Assistant)` mirrors the Cloudflare alarm. Keep `@alchemy.run/rivet` out of the root import: ship from `/Rivet`.
 
 ```ts
 const Assistant = Agent.define("Assistant", { models });
@@ -119,6 +122,20 @@ submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft }, hea
 
 For a view that is always live, prefer `agentClient` + `resumableConversation` in an Effect fiber (`Stream.mapAccum` the frames) over a pull atom. Provide the client or atoms once, at module scope or in the app's root layer. Do not create one per render.
 
+## Live reads over a WebSocket
+
+Calls stay on `agentApiHandler`. For a live view that should not hold an HTTP response open, mount the stream surface from `/AgentWebSocket`:
+
+```ts
+const live = agentWebSocketHandler(agent, { path: "/api/agent/live" });
+// route the request to live.handler, or in a Durable Object:
+// const pair = new WebSocketPair();
+// ctx.acceptWebSocket(pair[1]);
+// Effect.runPromise(serveAgentWebSocket(agent, pair[1]));
+```
+
+The client is `agentWebSocketClient("wss://app.example/api/agent/live")`, and `resumableConversation` reconnects it from the newest entry id it saw in a snapshot. A plain request is answered 426; a host that cannot hand over the socket answers 501 rather than hanging.
+
 ## CLI and MCP
 
 Publish only calls that return once:
@@ -165,6 +182,23 @@ An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so
 - `web/Agent.ts` owns the client: `makeAgentAtoms`/`agentClient`, optimistic rows by `commandId`, and the transcript reducer.
 - One alarm owner. A Durable Object that hosts a domain model (`makeCallback`) must not also host the agent's `CloudflareHost`.
 - Tests drive a real Harness with `MemoryHost()`; do not mock pi-durable.
+
+## Deploy several classes
+
+One Worker can host several agent classes; they share one migration and each gets its own namespace binding:
+
+```ts
+export const Chat = CloudflareAgentWorker<{ SESSIONS: Session; NOTES: Note }>()("Chat", {
+  main: "../src/worker.ts",
+  classes: [
+    { className: "Session", binding: "SESSIONS" },
+    { className: "Note", binding: "NOTES" },
+  ],
+  models,
+});
+```
+
+`CloudflareAgentEnv<typeof Chat>` types each namespace independently. Keep the single-class `className` + `binding` form for one agent; do not mix the two forms.
 
 ## Deploy
 

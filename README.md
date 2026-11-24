@@ -18,10 +18,11 @@ Two halves, the same seam alchemy uses for its own integrations:
 - **`AgentHost`** — the platform seam. `MemoryHost()` opens a Harness over
   `MemoryStorage`; `CloudflareHost(state)` opens it on the Durable Object that
   owns the conversation, over that object's SQLite storage, and
-  `CloudflareAlarm(state, definition)` arms its single alarm from `onWake`. The
-  Rivet host opens it on an actor the same way when it lands. Hosts stay a
-  `Layer.provide`, never a `provider` option: the constructor inputs and deploy
-  declarations differ per platform.
+  `CloudflareAlarm(state, definition)` arms its single alarm from `onWake`.
+  `RivetHost` / `RivetAgentSession(definition)` / `RivetAlarm(definition)` open
+  it on a Rivet actor the same way. Hosts stay a `Layer.provide`, never a
+  `provider` option: the constructor inputs and deploy declarations differ per
+  platform.
 
 ## Status
 
@@ -86,8 +87,10 @@ Two halves, the same seam alchemy uses for its own integrations:
   the Durable Object class and the `binding`/`secrets` literal keys are both
   inferred, owns the one `Cloudflare.Website.Vite` call, and types the app's
   `env` through `CloudflareAgentEnv<typeof Chat>` (`Cloudflare.InferEnv`), so
-  the app writes no `env as never`. The subpath carries the optional
-  `@alchemy.run/cloudflare` peer;
+  the app writes no `env as never`. A `classes` list declares several agent
+  classes in one Worker, with one namespace binding per class and one
+  `new_sqlite_classes` migration naming all of them. The subpath carries the
+  optional `@alchemy.run/cloudflare` peer;
 - `CloudflareAgentSession(state, definition)` from `/Cloudflare` — opens the host,
   acquires the agent, and arms the object's single alarm in one scoped effect;
 - `CloudflareAgentObject(Assistant, options)` from `/CloudflareAgentObject` — the
@@ -95,10 +98,22 @@ Two halves, the same seam alchemy uses for its own integrations:
   `blockConcurrencyWhile`, the scope and alarm kept for the object's lifetime,
   and a failed Harness resetting the object by default. The app supplies only
   `fetch`;
+- `agentWebSocketHandler(agent)` / `agentWebSocketClient(url)` /
+  `serveAgentWebSocket(agent, socket)` from `/AgentWebSocket` — the stream
+  surface over a WebSocket: `Conversation.watch`, `Activity.watch`, and
+  `Conversations.watch` push instead of holding an HTTP response open. Calls
+  stay on `agentApiHandler`; `resumableConversation` works over the socket
+  client. A Cloudflare object that owns its sockets calls
+  `serveAgentWebSocket` from `fetch` after accepting the pair;
 - `agentCli(url, { expose })` from `/AgentCli` and `agentMcp(agent | url,
   { expose })` from `/AgentMcp` — one-shot calls as a terminal and as MCP tools.
   Stream tags are rejected at construction; CLI and MCP never publish a call
   that cannot return once;
+- `RivetHost` / `RivetAgentSession(definition)` / `RivetAlarm(definition)` from
+  `/Rivet` — the actor host: the Harness opens over the actor's SQLite storage,
+  one memoized Harness per activation, one serialized alarm writer, and the
+  same resume order as `CloudflareAlarm`. It ships from the subpath because
+  `@alchemy.run/rivet` is an optional peer;
 - `agentHttpApi(group, { agent, expose })` from `/AgentHttpApi` — the same
   one-shot calls as a REST/OpenAPI facade over plain HTTP JSON, with typed
   status mapping and `authorize` preserved. Streams are rejected at
@@ -116,9 +131,10 @@ durable admissions, phases, tools, and reports join the caller's trace;
 `PiDurable({ telemetry })`/`AgentConfig.telemetry` passes it through. The
 example still leaves it unset because it ships no adapter.
 
-Rivet actors are the remaining host follow-up. The Cloudflare host also has a
-real-Workerd runtime test (`pnpm test:cloudflare`) and a Quint model of its
-seam (`pnpm verify:seam`).
+The Cloudflare host has a real-Workerd runtime test (`pnpm test:cloudflare`),
+including `CloudflareAgentObject`, and a Quint model of its seam
+(`pnpm verify:seam`). Rivet is covered by `test/Rivet.test.ts` over
+`node:sqlite` and alchemy's real `DurableObjectState`.
 
 ## Test controls
 
@@ -155,11 +171,13 @@ a leak backstop.
 pnpm add @potion.run/pi-alchemy effect @earendil-works/pi-durable @earendil-works/chord
 ```
 
-`/CloudflareAgentWorker` imports `@alchemy.run/cloudflare` at runtime, so install
-the optional peer only when you use that subpath:
+`/CloudflareAgentWorker` imports `@alchemy.run/cloudflare` at runtime, and
+`/Rivet` imports `@alchemy.run/rivet`, so install those optional peers only
+when you use the subpath:
 
 ```sh
 pnpm add @alchemy.run/cloudflare
+pnpm add @alchemy.run/rivet
 ```
 
 ## Agent skills

@@ -1,10 +1,9 @@
 # Agent definition plan (handover)
 
-Status: core (Phases 1–3), DX-1–DX-7, and DX-10 are implemented and green.
-DX-5 landed the `CloudflareAgentObject` factory; its multi-class Worker preset is
-still open. DX-8 (telemetry preset) and DX-9 (WebSocket live reads) remain open;
-Phase 4 (Rivet) still needs the owner sign-off AGENTS.md requires. This file
-remains the handover artifact.
+Status: core (Phases 1–3), DX-1–DX-8, DX-10, and Phase 4 are implemented and
+green. DX-5's object factory and multi-class Worker preset are both delivered.
+DX-9 (WebSocket live reads) is the remaining open follow-up. This file remains
+the handover artifact.
 
 Audience: the next coding agent. Read `AGENTS.md` first — it is the repository law and this plan assumes it. Then read `README.md`, `src/AgentHost.ts`, `src/PiDurable.ts`, `src/MemoryHost.ts`, `src/Cloudflare.ts`, and the tests named below.
 
@@ -359,7 +358,10 @@ Gate: `pnpm check && pnpm test && pnpm build`.
 
 ### Phase 4 — Rivet host (owner sign-off required)
 
-`AGENTS.md` requires asking first before adding a host that owns a new process kind. Do not start without approval.
+Status: delivered. `RivetHost` / `RivetAgentSession` / `RivetAlarm` live in
+`src/Rivet.ts`, ship from `/Rivet`, and pass the fake-actor suite in
+`test/Rivet.test.ts`. `@alchemy.run/rivet` is an exact dev pin plus an optional
+peer; it stays out of the barrel.
 
 Scope:
 
@@ -792,8 +794,11 @@ CloudflareAgentWorker(..., {
 
 ### 16.9 DX-9: WebSocket live reads
 
-Status: open. The typed HTTP client, in-process client, and resumable watch are
-in place; the WebSocket transport and the Cloudflare upgrade path are not.
+Status: delivered in `src/AgentWebSocket.ts` and `test/AgentWebSocket.test.ts`:
+the socket route/handler/client, one accepted-socket entry point, and a real
+Harness round trip (submit, watch snapshot, entries). `resumableConversation`
+stays shared with HTTP; a Workerd socket-host test is the remaining coverage
+item.
 
 **Goal:** copy `Domain.protocolWebSocket`: calls over HTTP, each live read over a WebSocket, so a Cloudflare object can hibernate between pushes and a client can resume from a cursor.
 
