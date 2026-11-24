@@ -1,11 +1,15 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { agentClient } from "@potion.run/pi-alchemy";
+import { agentClient, agentTelemetry } from "@potion.run/pi-alchemy";
 import { env, exports } from "cloudflare:workers";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as Tracer from "effect/Tracer";
 import { describe, expect, it } from "vitest";
 import type { AgentEnv } from "../src/env.ts";
 import { agentTracing } from "../src/telemetry.ts";
@@ -88,7 +92,7 @@ const workerHttpClient = (): Layer.Layer<HttpClient.HttpClient> =>
 
 /** Runs one span under the given tracer and returns the batches it exported. */
 const exportedBy = async (
-  tracing: Layer.Layer<never, never, never>,
+  tracing: Layer.Layer<Tracer.Tracer>,
 ): Promise<readonly ForwardedBatch[]> => {
   const forwarded: ForwardedBatch[] = [];
 
@@ -134,6 +138,41 @@ describe("agentTracing", () => {
     expect(forwarded.length).toBeGreaterThan(0);
     expect(forwarded[0]?.url).toBe("https://collector.invalid/v1/traces");
     expect(forwarded[0]?.headers.get("x-otel-token")).toBe("alchemy-token");
+  });
+
+  it("provides the tracer the durable adapter records through", async () => {
+    const tracing = agentTracing({
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://collector.invalid/v1/traces",
+    });
+
+    if (tracing === undefined) throw new Error("the test destination produced no tracer");
+
+    const forwarded: ForwardedBatch[] = [];
+
+    collectBatch = async (request) => {
+      forwarded.push({ url: request.url, headers: request.headers, body: await request.text() });
+      return new Response(null, { status: 202 });
+    };
+
+    const scope = Scope.makeUnsafe();
+
+    try {
+      const context = await Effect.runPromise(Layer.buildWithScope(tracing, scope));
+      const tracer = Context.get(context, Tracer.Tracer);
+      const telemetry = agentTelemetry({ tracer, serviceName: "pi-durable-chat-agent" });
+
+      await telemetry.startSpan(
+        { name: "pi.durable.submit", attributes: { "submission.type": "write" } },
+        () => Promise.resolve(undefined),
+      );
+
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    } finally {
+      collectBatch = undefined;
+    }
+
+    expect(forwarded.length).toBeGreaterThan(0);
+    expect(forwarded[0]?.body).toContain("pi.durable.submit");
   });
 
   it("falls back to the standard OTLP endpoint and headers", async () => {

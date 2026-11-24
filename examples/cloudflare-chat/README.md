@@ -7,9 +7,11 @@ chat example, ported to this repository's seam:
   no `wrangler.jsonc` in the deploy path.
 - **pi-alchemy** hosts and deploys the agent: `CloudflareAgentWorker` declares
   the SQLite-backed Durable Object and the Vite site, `CloudflareAgentEnv` types
-  the Worker's `env`, and `CloudflareAgentSession(ctx, config)` opens the host,
-  acquires the agent, and arms the conversation's single alarm in one scoped
-  effect.
+  the Worker's `env`, and `CloudflareAgentSession(ctx, Assistant)` opens the
+  host, acquires the `Agent.define("Chat", ...)` definition, and arms the
+  conversation's single alarm in one scoped effect. The same Session passes
+  `agentTelemetry` to the definition, so the durable run joins the request's
+  OTLP trace.
 - **Effect** runs the HTTP surface (`effect/http-api`) and the client's async
   fetch (`effect/reactivity` + `@effect/atom-react`).
 
@@ -56,9 +58,12 @@ imports the workspace package through its published export map.
 - [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It opens
   `CloudflareAgentSession` once, then serves the published `AgentApi` at
   `/api/sessions/:id/api/agent` through `agentApiHandler`; the `authorize` hook
-  checks the demo's `x-chat-user` header. Typing is the only other socket, an
-  ephemeral `/api/sessions/:id/presence` channel owned by
-  [`src/presence.ts`](./src/presence.ts); every other read and write, including
+  checks the demo's `x-chat-user` header. It builds one OTLP tracer from the
+  deployment's destination and shares it between that handler and
+  `agentTelemetry`, so the Harness's durable spans join the request trace. The
+  example keeps the hand-written object rather than `CloudflareAgentObject`
+  because it also owns an ephemeral presence socket and its
+  `webSocketMessage`/`close`/`error` hooks. Every other read and write, including
   the conversation and activity streams, is `AgentApi` over NDJSON. No
   hand-written command protocol sits between the browser and the agent.
 - [`src/api.ts`](./src/api.ts) — the `HttpApi` declaration shared by the Worker
@@ -96,14 +101,13 @@ child of that span, and `src/session.ts` passes `agentTracing(this.env)` to
 click and the `Submit` (or read) it causes therefore meet in the collector as
 one trace.
 
-That is the RPC carriage, not the whole run. The agent's durable run, phase, and
-tool spans come from pi-durable's `HarnessOptions.telemetry` — a
-`TelemetryContext` adapter with `propagation.inject`/`extract`. `PiDurable`
-and `AgentConfig` expose that field as `telemetry`, but this example ships no
-adapter, so the Harness uses its no-op context: the durable work a `Submit`
-starts does not join the browser trace even though the admitting handler does.
-Supplying the adapter is the remaining step for a click → submission →
-tool-call trace.
+That is not only the RPC carriage: the agent's durable run, phase, and tool
+spans come from pi-durable's `HarnessOptions.telemetry`. `src/session.ts`
+builds one OTLP tracer from the same destination and passes
+`agentTelemetry({ tracer, serviceName: "pi-durable-chat-agent" })` to
+`Agent.define`, so a browser click, the `Submit` handler, and the durable
+phase/tool spans meet in the collector as one trace. The tracer instance is
+shared with `agentApiHandler`, not built twice.
 
 The demo ships no destination on purpose: with none configured the Session's
 server tracer is absent (a no-op) and the relay accepts each batch and drops

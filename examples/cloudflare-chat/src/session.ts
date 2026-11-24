@@ -4,13 +4,17 @@ import {
   Agent,
   AgentApiError,
   agentApiHandler,
+  agentTelemetry,
   Models,
 } from "@potion.run/pi-alchemy";
 import { CloudflareAgentSession } from "@potion.run/pi-alchemy/Cloudflare";
 import { DurableObject } from "cloudflare:workers";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
+import * as Tracer from "effect/Tracer";
 import { createChatHarnessOptions } from "./chat.ts";
 import type { AgentEnv } from "./env.ts";
 import { normalizeUsername } from "./identity.ts";
@@ -42,7 +46,10 @@ const reportError = (
  * provisioned, plus the app's registry and conversation defaults. The host
  * owns storage, the alarm, and recovery; this is only what the agent is.
  */
-async function sessionConfig(env: AgentEnv): Promise<AgentDefinition> {
+async function sessionConfig(
+  env: AgentEnv,
+  tracer: Tracer.Tracer | undefined,
+): Promise<AgentDefinition> {
   const models = await Effect.runPromise(
     Models.fromSecrets({
       providers: { openai: Effect.succeed(Redacted.make(env.OPENAI_API_KEY)) },
@@ -53,6 +60,14 @@ async function sessionConfig(env: AgentEnv): Promise<AgentDefinition> {
     ...createChatHarnessOptions(models),
     // `kind` says what happened, e.g. `task_faulted` or `task_interrupted`, with the task and extension.
     onReport: ({ error, ...report }) => reportError("Harness reported a failure", error, report),
+    ...(tracer === undefined
+      ? {}
+      : {
+          telemetry: agentTelemetry({
+            tracer,
+            serviceName: "pi-durable-chat-agent",
+          }),
+        }),
   });
 }
 
@@ -88,7 +103,20 @@ export class Session extends DurableObject<AgentEnv> {
   }
 
   async #initialize(): Promise<void> {
-    const config = await sessionConfig(this.env);
+    const tracing = agentTracing(this.env);
+
+    // One tracer serves both the RPC surface and the Harness; the layer's
+    // scope lives with the object, so its exporter is not closed after startup.
+    const tracer =
+      tracing === undefined
+        ? undefined
+        : await Effect.runPromise(
+            Layer.buildWithScope(tracing, Scope.makeUnsafe()).pipe(
+              Effect.map((context) => Context.get(context, Tracer.Tracer)),
+            ),
+          );
+
+    const config = await sessionConfig(this.env, tracer);
 
     // The host opens the Harness over this object's SQLite storage, arms the
     // object's single alarm from `onWake`, and closes it when its scope closes.
@@ -108,9 +136,9 @@ export class Session extends DurableObject<AgentEnv> {
       path: "/api/sessions/:id/api/agent",
       authorize,
       // A Durable Object sees the Worker's env bindings, so the destination the
-      // relay forwards to is available here. Without one this is `undefined`
-      // and the RPC server runs untraced instead of half-instrumented.
-      tracing: agentTracing(this.env),
+      // relay forwards to is available here. The same tracer instance the
+      // Harness uses keeps the RPC handler and durable spans in one trace.
+      tracing: tracer === undefined ? undefined : Layer.succeed(Tracer.Tracer, tracer),
     });
 
     this.#session = session;

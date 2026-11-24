@@ -5,6 +5,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as OtlpSerialization from "effect/observability/OtlpSerialization";
 import * as OtlpTracer from "effect/observability/OtlpTracer";
+import * as Tracer from "effect/Tracer";
 
 /**
  * The Worker path the browser exports OTLP/JSON traces to. `src/client/telemetry.ts`
@@ -156,14 +157,19 @@ const standardTracesOf = (
  */
 export const agentTracing = (
   env: Readonly<Record<string, unknown>>,
-): Layer.Layer<never, never, never> | undefined => {
+): Layer.Layer<Tracer.Tracer> | undefined => {
   const destination = alchemyTracesOf(env) ?? standardTracesOf(env);
 
   if (destination === undefined) return undefined;
 
+  // SAFETY: `OtlpTracer.layer` provides `Tracer.Tracer` and merges the
+  // exporter's `Flusher`; its declaration names only the Flusher output.
   return OtlpTracer.layer({
     url: destination.url,
     headers: destination.headers,
     resource: { serviceName: "pi-durable-chat-agent" },
-  }).pipe(Layer.provide(OtlpSerialization.layerJson), Layer.provide(FetchHttpClient.layer));
+  }).pipe(
+    Layer.provide(OtlpSerialization.layerJson),
+    Layer.provide(FetchHttpClient.layer),
+  ) as unknown as Layer.Layer<Tracer.Tracer>;
 };
