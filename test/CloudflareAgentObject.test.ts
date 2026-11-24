@@ -1,0 +1,333 @@
+import { DatabaseSync } from "node:sqlite";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { DurableObjectSqliteStorage } from "@earendil-works/chord/sqlite/cloudflare";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
+import { describe, expect, it } from "@effect/vitest";
+import * as Arr from "effect/Array";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Str from "effect/String";
+import * as Agent from "../src/Agent.ts";
+import {
+  CloudflareAgentObject,
+  type CloudflareAgentObjectContext,
+} from "../src/CloudflareAgentObject.ts";
+
+const models = createModels();
+
+const Assistant = Agent.define("Assistant", { models });
+
+type SqlValue = Exclude<Parameters<DurableObjectSqliteStorage["sql"]["exec"]>[1], undefined>;
+
+type BindableValue = Exclude<SqlValue, ArrayBuffer> | Uint8Array;
+
+type ResultValue = Exclude<SqlValue, ArrayBuffer>;
+
+type AlarmCall = { readonly kind: "set"; readonly at: number } | { readonly kind: "delete" };
+
+/** The same node:sqlite stand-in `test/Cloudflare.test.ts` drives, with the alarm methods added. */
+const durableObjectStorage = (database: DatabaseSync): DurableObjectSqliteStorage => {
+  const toNode = (value: SqlValue): BindableValue =>
+    // oxlint-disable-next-line anti-slop/no-instanceof -- a Durable Object SQL binds a BLOB as an `ArrayBuffer`; the fake mirrors the platform's own value contract.
+    value instanceof ArrayBuffer ? new Uint8Array(value) : value;
+
+  const cursor = (rows: Record<string, ResultValue>[]) => {
+    let index = 0;
+
+    return {
+      next():
+        | { readonly done?: false; readonly value: Record<string, SqlValue> }
+        | { readonly done: true } {
+        const value = rows[index++];
+
+        return value === undefined ? { done: true } : { done: false, value };
+      },
+      toArray(): Record<string, SqlValue>[] {
+        const remaining = rows.slice(index);
+        index = rows.length;
+
+        return remaining;
+      },
+    };
+  };
+
+  return {
+    sql: {
+      exec(query, ...bindings) {
+        if (
+          bindings.length === 0 &&
+          Str.includes(";")(query) &&
+          !Str.endsWith(";")(Str.trim(query))
+        ) {
+          database.exec(query);
+
+          return cursor([]);
+        }
+
+        const statement = database.prepare(query);
+
+        if (statement.columns().length === 0) {
+          statement.run(...Arr.map(bindings, toNode));
+
+          return cursor([]);
+        }
+
+        // SAFETY: this fake stores only JSON text, safe integers, and null, so node:sqlite's rows already match Durable Object SQL's scalar values.
+        const rows = statement.all(...Arr.map(bindings, toNode)) as Record<string, ResultValue>[];
+
+        return cursor(rows);
+      },
+    },
+    transaction(closure) {
+      database.exec("BEGIN");
+
+      return closure().then(
+        (result) => {
+          database.exec("COMMIT");
+
+          return result;
+        },
+        (error) => {
+          database.exec("ROLLBACK");
+          throw error;
+        },
+      );
+    },
+  };
+};
+
+const Once = defineTask<null, { phase: "run" }, number>({
+  name: "object.once",
+  version: 1,
+  initial: () => ({ phase: "run" }),
+  phases: {
+    run: (_task, runtime, context) =>
+      runtime.commit(
+        () => ({ status: "terminal", outcome: { status: "completed", result: 1 } }),
+        context,
+      ),
+  },
+  abort: (_task, runtime, context) =>
+    runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+const registry = () => {
+  const installed = createRegistry();
+  installed.install(defineExtension({ name: "object", tasks: [Once] }));
+
+  return installed;
+};
+
+const makeState = () => {
+  const database = new DatabaseSync(":memory:");
+  const stored = { value: Option.none<number>() };
+  const calls: AlarmCall[] = [];
+  const aborted: string[] = [];
+  const abortWaiters: Array<() => void> = [];
+
+  const notifyAborted = () => {
+    for (const waiter of abortWaiters.splice(0)) waiter();
+  };
+
+  const storage: CloudflareAgentObjectContext["storage"] = {
+    ...durableObjectStorage(database),
+    setAlarm: (time) => {
+      calls.push({ kind: "set", at: time });
+      stored.value = Option.some(time);
+
+      return Promise.resolve();
+    },
+    getAlarm: () => Promise.resolve(Option.getOrNull(stored.value)),
+    deleteAlarm: () => {
+      stored.value = Option.none();
+      calls.push({ kind: "delete" });
+
+      return Promise.resolve();
+    },
+  };
+
+  const state: CloudflareAgentObjectContext = {
+    storage,
+    abort: (reason = "") => {
+      aborted.push(reason);
+      notifyAborted();
+    },
+    blockConcurrencyWhile: (callback) => callback(),
+  };
+
+  return {
+    state,
+    calls,
+    aborted,
+    waitForAbort: (): Effect.Effect<void> =>
+      Effect.callback((resume) => {
+        const check = () => {
+          if (aborted.length > 0) resume(Effect.void);
+          else abortWaiters.push(check);
+        };
+
+        check();
+      }),
+    /** Make every later storage call reject, as a broken disk does. */
+    failStorage: () => database.close(),
+  };
+};
+
+const env = () => ({ AGENT_API_KEY: "test-key" });
+
+type ObjectEnv = ReturnType<typeof env>;
+
+describe("CloudflareAgentObject", () => {
+  it.effect("opens the host, exposes the session, and arms the alarm from the constructor", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+      const seen: string[] = [];
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: (bound) =>
+          Effect.sync(() => {
+            seen.push(bound.AGENT_API_KEY);
+
+            return { ...Assistant.config, registry: registry() };
+          }),
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+
+      yield* session.agent.submit({
+        type: "write",
+        entry: { kind: "app.note", data: { text: "object" } },
+      });
+
+      const entries = yield* session.agent.entries();
+
+      expect(seen).toStrictEqual(["test-key"]);
+      expect(entries[0]?.kind).toBe("app.note");
+      expect(fake.calls.length).toBeGreaterThan(0);
+    }),
+  );
+
+  it.effect("delegates alarm() to the session and resumes work a lost instance left", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => ({ ...Assistant.config, registry: registry() }),
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+
+      const conversation = yield* Effect.promise(() =>
+        session.agent.harness.root(BACKGROUND_CONTEXT),
+      );
+
+      const task = yield* Effect.promise(() =>
+        conversation.commit(
+          (tx) => tx.createTask(Once, null, { ownership: { kind: "conversation" } }),
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      const before = fake.calls.length;
+
+      yield* Effect.promise(() => object.alarm());
+
+      const settled = yield* Effect.promise(() =>
+        session.agent.harness.waitForTask(task, BACKGROUND_CONTEXT),
+      );
+
+      expect(settled.state.outcome.status).toBe("completed");
+      expect(fake.calls.length).toBeGreaterThan(before);
+    }),
+  );
+
+  it.effect("answers 404 without a fetch handler and delegates to the app's handler with one", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const Bare = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+      });
+
+      const bare = new Bare(fake.state, env());
+
+      yield* Effect.promise(() => bare.session);
+
+      const missing = yield* Effect.promise(() => bare.fetch(new Request("https://agent.test/")));
+      expect(missing.status).toBe(404);
+
+      const App = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+        fetch: (request, route) =>
+          Response.json({
+            path: new URL(request.url).pathname,
+            kinds: route.session.agent.conversationId,
+          }),
+      });
+
+      const app = new App(makeState().state, env());
+
+      const answered = yield* Effect.promise(() =>
+        app.fetch(new Request("https://agent.test/api")),
+      );
+
+      const body = yield* Effect.promise(() => answered.json());
+
+      expect(answered.status).toBe(200);
+      expect(body).toStrictEqual({ path: "/api", kinds: 1 });
+    }),
+  );
+
+  it.effect("aborts the object when the Harness fails", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+
+      fake.failStorage();
+
+      yield* Effect.exit(session.agent.entries());
+
+      yield* fake.waitForAbort();
+
+      expect(fake.aborted).toStrictEqual(["Harness failed"]);
+    }),
+  );
+
+  it.effect("replaces the default failed-Harness handler", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+      const ends: string[] = [];
+      const reported = Deferred.makeUnsafe<void>();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+        onHarnessClosed: (end) => {
+          ends.push(end.kind);
+          Deferred.doneUnsafe(reported, Effect.void);
+        },
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+
+      fake.failStorage();
+
+      yield* Effect.exit(session.agent.entries());
+
+      yield* Deferred.await(reported);
+
+      expect(ends).toStrictEqual(["failed"]);
+      expect(fake.aborted).toStrictEqual([]);
+    }),
+  );
+});
