@@ -461,8 +461,19 @@ export interface ClientKey<Name extends string> {
   readonly "~potion/pi-alchemy/AgentApi/Client": Name;
 }
 
-/** One call's transport error, as the RPC client reports it. */
-export type AgentClientFailure = AgentApiError | RpcClientError.RpcClientError;
+/** Every middleware refusal the Api's calls can answer with; `never` when it declares none. */
+type MiddlewareErrorsOf<Rpcs extends Rpc.Any> =
+  Rpcs extends Rpc.Rpc<string, any, any, any, infer Middleware, any>
+    ? Middleware extends { readonly error: infer Error extends Schema.Top }
+      ? Error["Type"]
+      : never
+    : never;
+
+/** One call's failure: the Api's error, a middleware refusal, or the transport. */
+export type AgentClientFailure<Rpcs extends Rpc.Any = AgentRpcs> =
+  | AgentApiError
+  | RpcClientError.RpcClientError
+  | MiddlewareErrorsOf<Rpcs>;
 
 type UnionToIntersection<U> = (U extends unknown ? (u: U) => void : never) extends (
   i: infer I,
@@ -519,9 +530,9 @@ type FlatClient<Rpcs extends Rpc.Any> = RpcClientTypes.RpcClient.Flat<
  */
 export type AgentClient<Rpcs extends Rpc.Any = AgentRpcs> = FlatClient<Rpcs> &
   NestedClient<Rpcs> &
-  VoidCallOverrides & {
+  VoidCallOverrides<Rpcs> & {
     /** Bind the conversation id every call of this client needs. */
-    readonly conversation: (conversationId: number) => AgentConversation;
+    readonly conversation: (conversationId: number) => AgentConversation<Rpcs>;
   };
 
 /**
@@ -529,21 +540,23 @@ export type AgentClient<Rpcs extends Rpc.Any = AgentRpcs> = FlatClient<Rpcs> &
  * `undefined` as the first argument, and an agent client lets them be called
  * bare, as `client.Conversations.list()`.
  */
-interface VoidCallOverrides {
+interface VoidCallOverrides<Rpcs extends Rpc.Any = AgentRpcs> {
   readonly CreateConversation: (
     payload?: CreateConversationPayload,
     options?: AgentCallOptions,
-  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure<Rpcs>>;
   readonly Activity: {
-    readonly watch: (options?: AgentCallOptions) => Stream.Stream<TaskGraph, AgentClientFailure>;
+    readonly watch: (
+      options?: AgentCallOptions,
+    ) => Stream.Stream<TaskGraph, AgentClientFailure<Rpcs>>;
   };
   readonly Conversations: {
     readonly list: (
       options?: AgentCallOptions,
-    ) => Effect.Effect<ReadonlyArray<ConversationRecord>, AgentClientFailure>;
+    ) => Effect.Effect<ReadonlyArray<ConversationRecord>, AgentClientFailure<Rpcs>>;
     readonly watch: (
       options?: AgentCallOptions,
-    ) => Stream.Stream<ConversationListFrame, AgentClientFailure>;
+    ) => Stream.Stream<ConversationListFrame, AgentClientFailure<Rpcs>>;
   };
 }
 
@@ -554,52 +567,52 @@ export interface AgentSubmitOptions extends AgentCallOptions {
 }
 
 /** What one conversation needs: the same calls, without a `conversationId` in any payload. */
-export interface AgentConversation {
+export interface AgentConversation<Rpcs extends Rpc.Any = AgentRpcs> {
   /** The conversation every call on this client targets. */
   readonly id: number;
   /** Admit one submission. `commandId` becomes the durable `requestId`, so a retry is idempotent. */
   readonly submit: (
     draft: SubmissionDraft,
     options?: AgentSubmitOptions,
-  ) => Effect.Effect<Accepted, AgentClientFailure>;
+  ) => Effect.Effect<Accepted, AgentClientFailure<Rpcs>>;
   /** Read the durable record of one submission. */
   readonly status: (
     submissionId: number,
     options?: AgentCallOptions,
-  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
+  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure<Rpcs>>;
   /** Wait for one submission to settle, across a host reopen. */
   readonly wait: (
     submissionId: number,
     options?: AgentCallOptions,
-  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
+  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure<Rpcs>>;
   /** Submit user input and wait for it: one call for the common turn. */
   readonly ask: (
     content: UserInput,
     options?: AgentCallOptions,
-  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure>;
+  ) => Effect.Effect<SubmissionSnapshot, AgentClientFailure<Rpcs>>;
   /** One page of this conversation's fork-aware history. */
   readonly entries: (
     query?: Omit<EntriesPayload, "conversationId">,
     options?: AgentCallOptions,
-  ) => Effect.Effect<Page<EntryRecord, Cursor>, AgentClientFailure>;
+  ) => Effect.Effect<Page<EntryRecord, Cursor>, AgentClientFailure<Rpcs>>;
   /** This conversation's snapshot, then each committed change. */
   readonly watch: (
     window?: Omit<ConversationWatchPayload, "conversationId">,
     options?: AgentCallOptions,
-  ) => Stream.Stream<ConversationFrame, AgentClientFailure>;
+  ) => Stream.Stream<ConversationFrame, AgentClientFailure<Rpcs>>;
   /** This conversation's configured model, thinking level, and offered tools. */
-  readonly get: (options?: AgentCallOptions) => Effect.Effect<AgentInfo, AgentClientFailure>;
+  readonly get: (options?: AgentCallOptions) => Effect.Effect<AgentInfo, AgentClientFailure<Rpcs>>;
   /** Change the stored model and thinking level. */
   readonly configure: (
     change: Omit<ConfigureConversationPayload, "conversationId">,
     options?: AgentCallOptions,
-  ) => Effect.Effect<AgentInfo, AgentClientFailure>;
+  ) => Effect.Effect<AgentInfo, AgentClientFailure<Rpcs>>;
   /** Fork at one visible entry. */
   readonly fork: (
     entryId: number,
     commandId?: string,
     options?: AgentCallOptions,
-  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure>;
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentClientFailure<Rpcs>>;
 }
 
 /** The user input a turn carries: `SubmissionDraft`'s `input` content. */
@@ -775,7 +788,10 @@ const clientFromCalls = <Rpcs extends Rpc.Any>(
   }) as unknown as AgentClient<Rpcs>;
 };
 
-const conversationOf = (client: AgentClient, id: number): AgentConversation => ({
+const conversationOf = <Rpcs extends Rpc.Any>(
+  client: AgentClient<AgentRpcs>,
+  id: number,
+): AgentConversation<Rpcs> => ({
   id,
   submit: (draft, options) =>
     options?.commandId === undefined
@@ -1869,11 +1885,11 @@ export interface ResumableConversationOptions {
  * frames that follow it.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the conversation client is the resource the stream reads, as `agentApiHandler(agent)` binds the agent; a pipeable form would make the client the `this`.
-export const resumableConversation = (
-  client: AgentConversation,
+export const resumableConversation = <Rpcs extends Rpc.Any = AgentRpcs>(
+  client: AgentConversation<Rpcs>,
   window: Omit<ConversationWatchPayload, "conversationId"> = {},
   options: ResumableConversationOptions = {},
-): Stream.Stream<ConversationFrame, AgentClientFailure> =>
+): Stream.Stream<ConversationFrame, AgentClientFailure<Rpcs>> =>
   Stream.unwrap(
     Effect.gen(function* () {
       const cursor = yield* Ref.make(window.from);

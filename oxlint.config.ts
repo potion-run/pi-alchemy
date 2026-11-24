@@ -147,11 +147,12 @@ export default defineConfig({
   },
   overrides: [
     {
-      // `src/AgentApi.ts` is the erased RPC adapter: `RpcClient.make` hands back
-      // a per-tag record and a type-level-only call signature, and the group's
-      // own `requests` keys are the only evidence that maps one to a tag. Every
-      // value crossing the boundary is encoded by that RPC's own codec.
-      files: ["src/AgentApi.ts"],
+      // `AgentApi` and its one-shot adapters are the erased RPC boundary:
+      // `RpcClient.make` hands back a per-tag record and a type-level-only call
+      // signature, and the group's own `requests` keys are the only evidence
+      // that maps one to a tag. Every value crossing the boundary is encoded by
+      // that RPC's own codec.
+      files: ["src/AgentApi.ts", "src/AgentCli.ts", "src/AgentMcp.ts"],
       rules: {
         "anti-slop/no-chained-type-assertions": "off",
         "anti-slop/require-safety-comment-for-type-assertion": "off",

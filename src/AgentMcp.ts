@@ -22,6 +22,7 @@ import {
   AgentApiError,
   type AgentClient,
   type AgentApiTag,
+  type AgentRpcs,
   type AgentClientFailure,
 } from "./AgentApi.ts";
 import { AgentApiConfigError } from "./Errors.ts";
@@ -139,17 +140,26 @@ const toolOf = (prefix: string, rpc: Rpc.AnyWithProps) => {
   };
 };
 
-const callOf = (
-  client: AgentClient,
+const callOf = <Rpcs extends Rpc.Any = AgentRpcs>(
+  client: AgentClient<Rpcs>,
   tag: AgentOneShotTag,
   payload: unknown,
   headers: Headers.Input | undefined,
-): Effect.Effect<unknown, AgentClientFailure> =>
-  // SAFETY: `selectedOf` admitted only one-shot tags, and the MCP tool's parameters are the tag's own JSON codec; erasing the per-tag success type lets one handler return any of them.
-  client(tag, payload as never, headers === undefined ? {} : { headers }) as Effect.Effect<
-    unknown,
-    AgentClientFailure
-  >;
+): Effect.Effect<unknown, AgentClientFailure<Rpcs>> => {
+  // SAFETY: every one-shot tag is a call on the concrete agent client; the cast only erases the per-tag payload and success types and widens the failure channel to the Api's middleware errors.
+  const call = client as unknown as (
+    tag: AgentOneShotTag,
+    payload: unknown,
+    options?: { readonly headers?: Headers.Input },
+  ) => Effect.Effect<unknown, AgentClientFailure>;
+
+  // SAFETY: `selectedOf` admitted only one-shot tags, and the flat client validates the payload against the tag's own schema; erasing the per-tag success type lets one handler print or return any of them.
+  return call(
+    tag,
+    payload as never,
+    headers === undefined ? undefined : { headers },
+  ) as Effect.Effect<unknown, AgentClientFailure<Rpcs>>;
+};
 
 const transportError = (tag: string, error: unknown): AgentApiError =>
   AgentApiError.make({
@@ -174,8 +184,8 @@ const headersOf = (headers: AgentMcpOptions["headers"]): Effect.Effect<Headers.I
  * `AgentApi` URL. The handlers are built in one scoped layer, so the client
  * shares the layer's lifetime.
  */
-const agentMcpToolkit = <R = never>(
-  source: Effect.Effect<AgentClient, never, R | Scope.Scope>,
+const agentMcpToolkit = <R = never, Rpcs extends Rpc.Any = AgentRpcs>(
+  source: Effect.Effect<AgentClient<Rpcs>, never, R | Scope.Scope>,
   options: AgentMcpOptions,
 ): AgentMcpToolkit<R> => {
   const selected = selectedOf(options.expose);
@@ -204,7 +214,7 @@ const agentMcpToolkit = <R = never>(
               const headers = yield* headersOf(options.headers);
 
               // SAFETY: `selectedOf` admitted only one-shot RPCs, so its tag is one of `AgentOneShotTag`.
-              const call = callOf(client, rpc._tag as AgentOneShotTag, payload, headers);
+              const call = callOf<Rpcs>(client, rpc._tag as AgentOneShotTag, payload, headers);
 
               const outcome = yield* call.pipe(
                 Effect.map((value) => ({ ok: true as const, value })),
@@ -243,11 +253,11 @@ const agentMcpToolkit = <R = never>(
  * with its encoded `{ reason, message }`, never as a thrown defect.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the connect effect names the Api the MCP server serves; a pipeable form would make it the `this`, not a value.
-export const agentMcp = <R = never>(
-  source: Effect.Effect<AgentClient, never, R | Scope.Scope>,
+export const agentMcp = <R = never, Rpcs extends Rpc.Any = AgentRpcs>(
+  source: Effect.Effect<AgentClient<Rpcs>, never, R | Scope.Scope>,
   options: AgentMcpOptions,
 ): Layer.Layer<never, never, McpServer.McpServer | Exclude<R, Scope.Scope>> => {
-  const { toolkit, layer } = agentMcpToolkit<R>(source, options);
+  const { toolkit, layer } = agentMcpToolkit<R, Rpcs>(source, options);
 
   // SAFETY: every handler is captured from this closure and needs no services; `McpServer.toolkit` only leaves the server in the requirements.
   // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- `toolkit` is built from a mapped handler record whose services are `any`; the layer itself requires nothing.

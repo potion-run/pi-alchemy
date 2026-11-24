@@ -18,6 +18,7 @@ import {
   AgentApiDescriptions,
   type AgentClient,
   type AgentClientFailure,
+  type AgentRpcs,
   type AgentApiTag,
 } from "./AgentApi.ts";
 import { AgentApiConfigError } from "./Errors.ts";
@@ -265,20 +266,29 @@ const messageOf = (error: unknown): string => {
 const userError = (message: string, cause?: unknown) =>
   CliError.UserError.make({ cause: cause ?? message, userMessage: message });
 
-const callOf = (
-  client: AgentClient,
+const callOf = <Rpcs extends Rpc.Any = AgentRpcs>(
+  client: AgentClient<Rpcs>,
   tag: AgentOneShotTag,
   payload: unknown,
   headers: Headers.Input | undefined,
-): Effect.Effect<unknown, AgentClientFailure> =>
-  // SAFETY: `selectedOf` admitted only one-shot tags, and the flat client validates the payload against the tag's own schema; erasing the per-tag success type lets one command handler print any of them as JSON.
-  client(tag, payload as never, headers === undefined ? {} : { headers }) as Effect.Effect<
-    unknown,
-    AgentClientFailure
-  >;
+): Effect.Effect<unknown, AgentClientFailure<Rpcs>> => {
+  // SAFETY: every one-shot tag is a call on the concrete agent client; the cast only erases the per-tag payload and success types and widens the failure channel to the Api's middleware errors.
+  const call = client as unknown as (
+    tag: AgentOneShotTag,
+    payload: unknown,
+    options?: { readonly headers?: Headers.Input },
+  ) => Effect.Effect<unknown, AgentClientFailure>;
 
-const commandOf = <E, R, RConnect>(
-  connect: Effect.Effect<AgentClient, never, RConnect | Scope.Scope>,
+  // SAFETY: `selectedOf` admitted only one-shot tags, and the flat client validates the payload against the tag's own schema; erasing the per-tag success type lets one handler print or return any of them.
+  return call(
+    tag,
+    payload as never,
+    headers === undefined ? undefined : { headers },
+  ) as Effect.Effect<unknown, AgentClientFailure<Rpcs>>;
+};
+
+const commandOf = <E, R, RConnect, Rpcs extends Rpc.Any = AgentRpcs>(
+  connect: Effect.Effect<AgentClient<Rpcs>, never, RConnect | Scope.Scope>,
   tag: AgentOneShotTag,
   rpc: Rpc.AnyWithProps,
   options: AgentCliOptions<E, R>,
@@ -334,7 +344,7 @@ const commandOf = <E, R, RConnect>(
 
         const body = fields.length === 0 ? undefined : payload;
 
-        const call = callOf(client, tag, body, headers);
+        const call = callOf<Rpcs>(client, tag, body, headers);
 
         const outcome = yield* call.pipe(
           Effect.map((value) => ({ ok: true as const, value })),
@@ -388,8 +398,8 @@ const commandOf = <E, R, RConnect>(
  * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the connect effect names the Api the CLI talks to; a pipeable form would make it the `this`, not a value.
-export const agentCli = <E = never, R = never, RConnect = never>(
-  connect: Effect.Effect<AgentClient, never, RConnect | Scope.Scope>,
+export const agentCli = <E = never, R = never, RConnect = never, Rpcs extends Rpc.Any = AgentRpcs>(
+  connect: Effect.Effect<AgentClient<Rpcs>, never, RConnect | Scope.Scope>,
   options: AgentCliOptions<E, R>,
 ): Command.Command<
   string,
