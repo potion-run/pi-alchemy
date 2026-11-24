@@ -1,7 +1,9 @@
 import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { AgentConfig, AgentDefinitionRef, AgentHost } from "./AgentHost.ts";
-import type { AgentHostConflict, AgentStartError } from "./Errors.ts";
+import type { AgentError, AgentHostConflict, AgentStartError } from "./Errors.ts";
+import { Models } from "./ModelLock.ts";
 import {
   PiDurable,
   toAgentConfig,
@@ -52,6 +54,29 @@ export const define = <const Name extends string>(
     config: { ...toAgentConfig(options), definition },
   };
 };
+
+/**
+ * Every problem a deploy can see in a definition before the agent runs.
+ *
+ * The check reads only the definition's models and settings, so it needs no
+ * host: no storage is opened and no Harness is running. A model reference the
+ * configured catalog does not ship fails here instead of at the conversation's
+ * first run.
+ *
+ * ```typescript
+ * const problems = yield * Agent.verify(Assistant);
+ * ```
+ */
+export const verify = (definition: AgentDefinition): Effect.Effect<ReadonlyArray<AgentError>> =>
+  Models.validate({
+    models: definition.config.models,
+    settings: definition.config.settings,
+  }).pipe(
+    Effect.match({
+      onFailure: (error): ReadonlyArray<AgentError> => [error],
+      onSuccess: (): ReadonlyArray<AgentError> => [],
+    }),
+  );
 
 /** Whether `PiDurable` received a named definition instead of plain options. */
 export const isAgentDefinition = <Name extends string = string>(
