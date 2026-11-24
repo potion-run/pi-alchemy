@@ -1,9 +1,17 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import type { AgentDefinition } from "./Agent.ts";
 import type { AgentConfig, AgentDefinitionRef } from "./AgentHost.ts";
 import { type AgentObjectState, CloudflareAgentSession } from "./Cloudflare.ts";
+import {
+  hibernatingAgentLive,
+  type CloudflareAgentLiveState,
+  type HibernatingAgentLive,
+  type HibernatingAgentLiveOptions,
+  type RawWebSocket,
+} from "./CloudflareAgentLive.ts";
 import type { AgentModelError } from "./Errors.ts";
 
 /**
@@ -63,6 +71,11 @@ export interface CloudflareAgentObjectOptions<Env> {
   readonly fetch?: CloudflareAgentObjectFetch<Env>;
   /** Replace the default failed-Harness handler. */
   readonly onHarnessClosed?: CloudflareAgentObjectHarnessClosedHandler<Env>;
+  /**
+   * Serve the agent's live reads over a hibernating WebSocket at this path.
+   * Omitted, the object serves no socket; the app's `fetch` owns that surface.
+   */
+  readonly live?: HibernatingAgentLiveOptions;
 }
 
 /** The session-owning object an app extends. */
@@ -118,8 +131,14 @@ const withHarnessClosed = <Env>(options: CloudflareAgentObjectOptions<Env>) =>
  *       Models.fromSecrets({ providers: { openai: env.OPENAI_API_KEY } }),
  *       (models) => ({ ...Assistant.config, models }),
  *     ),
+ *   live: { path: "/api/agent/live" },
  * }) {}
  * ```
+ *
+ * `live` accepts hibernatable sockets with `ctx.acceptWebSocket`, routes
+ * `webSocketMessage`/`Close`/`Error` into an Effect RPC server, and restores
+ * the sockets from their attachments when the object wakes. The app's `fetch`
+ * still owns every other route; the live path is reserved.
  *
  * Extending the platform's `DurableObject` base is left to the app: this
  * factory returns a plain class with the same `(ctx, env)` constructor and
@@ -140,11 +159,12 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
     readonly ctx: CloudflareAgentObjectContext;
     readonly env: Env;
     readonly #ready: Promise<CloudflareAgentSession>;
+    readonly #live = { value: Option.none<HibernatingAgentLive>() };
 
     constructor(ctx: CloudflareAgentObjectContext, env: Env) {
       this.ctx = ctx;
       this.env = env;
-      this.#ready = ctx.blockConcurrencyWhile(() => this.#open(ctx, env));
+      this.#ready = ctx.blockConcurrencyWhile(() => this.#start(ctx, env));
 
       // A failed Harness has no caller to fail. Reset the object so the next
       // event reopens it from committed storage. `closed` also settles on a
@@ -179,6 +199,13 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
 
     fetch(request: Request): Promise<Response> {
       return this.#ready.then((session) => {
+        const live = Option.getOrUndefined(this.#live.value);
+
+        if (live !== undefined && new URL(request.url).pathname === live.path) {
+          // oxlint-disable-next-line enfect/effect-run-in-body -- a Durable Object's `fetch` is the platform boundary; workerd calls a promise handler.
+          return Effect.runPromise(live.accept(request));
+        }
+
         if (options.fetch === undefined) {
           return new Response("Not found", { status: 404 });
         }
@@ -186,6 +213,66 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
         return options.fetch(request, { env: this.env, session });
       });
     }
+
+    webSocketMessage(socket: RawWebSocket, message: string | ArrayBuffer): Promise<void> {
+      return this.#ready.then(() => {
+        const live = Option.getOrUndefined(this.#live.value);
+
+        if (live === undefined) return;
+
+        // oxlint-disable-next-line enfect/effect-run-in-body -- `webSocketMessage` is the platform boundary; workerd calls a promise handler.
+        return Effect.runPromise(live.message(socket, message));
+      });
+    }
+
+    webSocketClose(socket: RawWebSocket, code: number, reason: string): Promise<void> {
+      return this.#ready.then(() => {
+        const live = Option.getOrUndefined(this.#live.value);
+
+        if (live === undefined) return;
+
+        // oxlint-disable-next-line enfect/effect-run-in-body -- `webSocketClose` is the platform boundary; workerd calls a promise handler.
+        return Effect.runPromise(live.close(socket, code, reason));
+      });
+    }
+
+    webSocketError(socket: RawWebSocket, error: Error): Promise<void> {
+      return this.#ready.then(() => {
+        const live = Option.getOrUndefined(this.#live.value);
+
+        if (live === undefined) return;
+
+        // oxlint-disable-next-line enfect/effect-run-in-body -- `webSocketError` is the platform boundary; workerd calls a promise handler.
+        return Effect.runPromise(live.error(socket, error));
+      });
+    }
+
+    readonly #start = (
+      ctx: CloudflareAgentObjectContext,
+      env: Env,
+    ): Promise<CloudflareAgentSession> =>
+      this.#open(ctx, env).then((session) => {
+        if (options.live === undefined) return session;
+
+        // SAFETY: `options.live` asks for the hibernating WebSocket API, which a workerd Durable Object state provides.
+        const state = ctx as CloudflareAgentObjectContext & CloudflareAgentLiveState;
+
+        return this.#openLive(session, state, options.live).then((live) => {
+          this.#live.value = Option.some(live);
+
+          return session;
+        });
+      });
+
+    readonly #openLive = (
+      session: CloudflareAgentSession,
+      ctx: CloudflareAgentLiveState,
+      live: HibernatingAgentLiveOptions,
+    ): Promise<HibernatingAgentLive> =>
+      // oxlint-disable-next-line enfect/effect-run-in-body -- the object constructor's `blockConcurrencyWhile` callback is the platform boundary; the scope below is owned by the object for its lifetime.
+      Effect.runPromise(
+        hibernatingAgentLive(session.agent, ctx, live).pipe(Scope.provide(Scope.makeUnsafe())),
+      );
 
     readonly #open = (
       ctx: CloudflareAgentObjectContext,

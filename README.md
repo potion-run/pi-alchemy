@@ -97,14 +97,18 @@ Two halves, the same seam alchemy uses for its own integrations:
   Durable Object class itself: config from `env`, `CloudflareAgentSession` inside
   `blockConcurrencyWhile`, the scope and alarm kept for the object's lifetime,
   and a failed Harness resetting the object by default. The app supplies only
-  `fetch`;
+  `fetch`. `live: { path }` adds hibernating WebSocket live reads: the object
+  accepts with `ctx.acceptWebSocket`, restores sockets from attachments after a
+  wake, and reopens the Harness only when it has work;
 - `agentWebSocketHandler(agent)` / `agentWebSocketClient(url)` /
   `serveAgentWebSocket(agent, socket)` from `/AgentWebSocket` — the stream
   surface over a WebSocket: `Conversation.watch`, `Activity.watch`, and
   `Conversations.watch` push instead of holding an HTTP response open. Calls
   stay on `agentApiHandler`; `resumableConversation` works over the socket
-  client. A Cloudflare object that owns its sockets calls
-  `serveAgentWebSocket` from `fetch` after accepting the pair;
+  client. The socket uses JSON serialization, matching alchemy's hibernating
+  RPC transport. A host that owns its sockets calls `serveAgentWebSocket` from
+  `fetch` after accepting the pair; `CloudflareAgentObject` is the hibernating
+  Cloudflare path;
 - `agentCli(url, { expose })` from `/AgentCli` and `agentMcp(agent | url,
   { expose })` from `/AgentMcp` — one-shot calls as a terminal and as MCP tools.
   Stream tags are rejected at construction; CLI and MCP never publish a call
@@ -243,7 +247,8 @@ that definition once for the layer's lifetime and exposes it as `AgentRuntime`.
 The submission's answer is a value, not yet an entry; commit it in the same
 place your app records state. `MemoryHost` keeps nothing across a restart —
 swap it for `CloudflareHost` on a Durable Object, and the agent code above
-stays the same.
+stays the same. A runnable, credential-free version is
+[`examples/hello-agent`](./examples/hello-agent).
 
 ## Publish the conversation
 
@@ -513,6 +518,8 @@ export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, 
       models,
     })),
   fetch: async (request, { session }) => (await handlerFor(session.agent)).handler(request),
+  // Optional: hibernating live reads at this path.
+  live: { path: "/api/agent/live" },
 }) {}
 ```
 
@@ -565,7 +572,32 @@ An agent is another client of the published language, not a second backend:
 - One host, one conversation, one alarm owner. A Durable Object that hosts a
   domain model (`makeCallback`) must not also host the agent.
 
-## Example
+## Examples
+
+[`examples/hello-agent`](./examples/hello-agent) is the smallest rung: one
+`Agent.define`, `MemoryHost`, `PiDurable`, and one submit/wait/read. It runs
+without an API key because the model is scripted, and its test covers the same
+API plus `agentClientInProcess`.
+
+[`examples/domain-tools`](./examples/domain-tools) gives the agent a domain
+`effect/ai` toolkit as its tools through `Registry.fromToolkit`, and keeps the
+typed tool result in the durable transcript. It is also credential-free.
+
+[`examples/agent-mcp`](./examples/agent-mcp) publishes one agent as MCP tools
+over stdio and as a generated CLI, both over the same one-shot `AgentApi` calls.
+
+[`examples/agent-of-agents`](./examples/agent-of-agents) is a supervisor whose
+tools are another agent's published `AgentApi`, through
+`Registry.fromRpcGroup` and `agentRpcClientInProcess`.
+
+[`examples/cloudflare-object`](./examples/cloudflare-object) is the minimal
+Cloudflare deployment: `CloudflareAgentObject` for the Durable Object ceremony
+and `CloudflareAgentWorker` for the namespace, secret, and site. It has a real
+Workerd test, including eviction and SQLite recovery.
+
+[`examples/`](./examples/README.md) is a ladder from the smallest definition to
+a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,
+`agent-of-agents`, `cloudflare-object`, and `cloudflare-chat`.
 
 [`examples/cloudflare-chat`](./examples/cloudflare-chat) is the
 [`pi-durable-cloudflare`](https://github.com/earendil-works/pi-durable-cloudflare)
@@ -590,6 +622,11 @@ joins that trace too.
 
 ```sh
 pnpm install
+pnpm --dir examples/hello-agent start
+pnpm --dir examples/domain-tools start
+pnpm --dir examples/agent-mcp server
+pnpm --dir examples/agent-of-agents start
+pnpm --dir examples/cloudflare-object dev
 pnpm --dir examples/cloudflare-chat dev
 ```
 

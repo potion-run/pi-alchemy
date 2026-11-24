@@ -1,9 +1,19 @@
+/* oxlint-disable effecttsgo/missed-pipeable-opportunity -- the Workerd test crosses the platform promise boundary around Effect.scoped(agentWebSocketClient(...)); the nested calls are the socket handshake, not an Effect pipeline. */
+/* oxlint-disable effecttsgo/unstable-api-usage -- the test supplies effect/socket's constructor to dial the Workerd socket it just accepted; effect is pinned exactly. */
 /// <reference types="@cloudflare/workers-types" />
 /// <reference types="@cloudflare/vitest-plugin/types" />
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
+import * as Socket from "effect/socket/Socket";
+import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
+import { agentWebSocketClient } from "../src/AgentWebSocket.ts";
 import { FactoryWake } from "./fixtures/AgentObjectFactory.ts";
 
 const stubOf = (name: string) => env.AGENT_FACTORY.getByName(name);
@@ -44,6 +54,123 @@ describe("CloudflareAgentObject on workerd", () => {
 
     expect(response.status).toBe(200);
     expect(body.conversationId).toBeGreaterThan(0);
+  });
+
+  // oxlint-disable-next-line effecttsgo/async-function -- the socket handshake is the platform boundary: the stub returns a Workerd `Response.webSocket`, and accepting it is What the runtime requires.
+  it("serves a live read over a hibernatable WebSocket", async () => {
+    const stub = stubOf("live");
+
+    const note = await stub.fetch("https://agent.test/note?text=live", { method: "POST" });
+    const body: NoteBody = await note.json();
+
+    const response = await stub.fetch("https://agent.test/api/agent/live", {
+      headers: { Upgrade: "websocket" },
+    });
+
+    expect(response.status).toBe(101);
+
+    const socket = response.webSocket;
+
+    if (socket === null) throw new Error("the live route returned no WebSocket");
+
+    socket.accept();
+
+    const first = await Effect.runPromise(
+      Effect.scoped(
+        agentWebSocketClient("https://agent.test/api/agent/live", {
+          webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => socket),
+        }).pipe(
+          Effect.flatMap((client) =>
+            client.Conversation.watch({ conversationId: body.conversationId }).pipe(
+              Stream.take(1),
+              Stream.runHead,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(Option.isSome(first)).toBe(true);
+    expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
+
+    // Hibernate the object, then wake it with a second socket. The constructor
+    // reopens the Harness and the live transport, so the conversation survives.
+    await evictDurableObject(stub);
+
+    const reopened = await stub.fetch("https://agent.test/api/agent/live", {
+      headers: { Upgrade: "websocket" },
+    });
+
+    const reopenedSocket = reopened.webSocket;
+
+    if (reopenedSocket === null) throw new Error("the live route returned no WebSocket after wake");
+
+    reopenedSocket.accept();
+
+    const snapshot = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* agentWebSocketClient("https://agent.test/api/agent/live", {
+            webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => reopenedSocket),
+          });
+
+          return yield* client.Conversation.watch({ conversationId: body.conversationId }).pipe(
+            Stream.take(1),
+            Stream.runHead,
+          );
+        }),
+      ),
+    );
+
+    expect(Option.isSome(snapshot)).toBe(true);
+    expect(Option.isSome(snapshot) ? snapshot.value.kind : undefined).toBe("snapshot");
+  });
+
+  // oxlint-disable-next-line effecttsgo/async-function -- the socket survives a real Workerd eviction; the test crosses the platform promise boundary and the Effect client scope.
+  it("restores a live socket across hibernation and serves a call after wake", async () => {
+    const stub = stubOf("hibernate-restore");
+
+    const response = await stub.fetch("https://agent.test/api/agent/live", {
+      headers: { Upgrade: "websocket" },
+    });
+
+    const socket = response.webSocket;
+
+    if (socket === null) throw new Error("the live route returned no WebSocket");
+
+    socket.accept();
+
+    const scope = Scope.makeUnsafe();
+
+    try {
+      const client = await Effect.runPromise(
+        agentWebSocketClient("https://agent.test/api/agent/live", {
+          webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => socket),
+        }).pipe(Scope.provide(scope)),
+      );
+
+      const first = await Effect.runPromise(
+        client.Submit({
+          conversationId: 1,
+          commandId: "before-hibernation",
+          draft: { type: "write", entry: { kind: "app.note", data: { text: "before" } } },
+        }),
+      );
+
+      await evictDurableObject(stub);
+
+      const second = await Effect.runPromise(
+        client.Submit({
+          conversationId: first.conversationId,
+          commandId: "after-hibernation",
+          draft: { type: "write", entry: { kind: "app.note", data: { text: "after" } } },
+        }),
+      );
+
+      expect(second.conversationId).toBe(first.conversationId);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
   });
 
   // oxlint-disable-next-line effecttsgo/async-function -- the alarm handler is the platform boundary: Workerd calls a promise, and `runInDurableObject` is how a test reaches the instance.

@@ -57,6 +57,7 @@ export class FactoryObject extends CloudflareAgentObject<AgentObjectFactoryEnv>(
       }),
       (models) => ({ ...Assistant.config, models }),
     ),
+  live: { path: "/api/agent/live" },
   fetch: async (request, { session }) => {
     const url = new URL(request.url);
 

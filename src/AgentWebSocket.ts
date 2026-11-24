@@ -93,7 +93,7 @@ const serveConnection = (
   socket: Socket.Socket,
 ): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const serialization = yield* Layer.build(RpcSerialization.layerNdjson);
+    const serialization = yield* Layer.build(RpcSerialization.layerJson);
 
     const protocol = yield* RpcServer.makeProtocolSocketServer.pipe(
       Effect.provideService(SocketServer.SocketServer, socketServerOf(socket)),
@@ -259,7 +259,7 @@ export const agentWebSocketClient = (
         pingInterval: options.pingInterval,
         pingTimeout: options.pingTimeout,
       }).pipe(
-        Layer.provide(RpcSerialization.layerNdjson),
+        Layer.provide(RpcSerialization.layerJson),
         Layer.provide(Layer.succeed(Socket.Socket, socket)),
       ),
     );

@@ -1,9 +1,9 @@
 # Agent definition plan (handover)
 
-Status: core (Phases 1–3), DX-1–DX-8, DX-10, and Phase 4 are implemented and
-green. DX-5's object factory and multi-class Worker preset are both delivered.
-DX-9 (WebSocket live reads) is the remaining open follow-up. This file remains
-the handover artifact.
+Status: core (Phases 1–3), DX-1–DX-10, and Phase 4 are implemented and green.
+DX-5's object factory and multi-class Worker preset are both delivered, and
+DX-9 now has both a direct socket route and a Cloudflare-hibernating transport
+adapted from alchemy. This file remains the handover artifact.
 
 Audience: the next coding agent. Read `AGENTS.md` first — it is the repository law and this plan assumes it. Then read `README.md`, `src/AgentHost.ts`, `src/PiDurable.ts`, `src/MemoryHost.ts`, `src/Cloudflare.ts`, and the tests named below.
 
@@ -794,11 +794,13 @@ CloudflareAgentWorker(..., {
 
 ### 16.9 DX-9: WebSocket live reads
 
-Status: delivered in `src/AgentWebSocket.ts` and `test/AgentWebSocket.test.ts`:
-the socket route/handler/client, one accepted-socket entry point, and a real
-Harness round trip (submit, watch snapshot, entries). `resumableConversation`
-stays shared with HTTP; a Workerd socket-host test is the remaining coverage
-item.
+Status: delivered. `src/AgentWebSocket.ts` has the JSON socket route/handler/
+client for Node and custom hosts. `src/CloudflareAgentLive.ts` ports alchemy's
+hibernating `RpcWebSocket` transport: `ctx.acceptWebSocket`, schema-versioned
+attachments, socket restore after wake, pending-request close, and an Effect
+RPC server rebuilt per activation. `CloudflareAgentObject({ live: { path } })`
+wires it in. Tests cover the direct round trip and real Workerd eviction plus
+socket restore.
 
 **Goal:** copy `Domain.protocolWebSocket`: calls over HTTP, each live read over a WebSocket, so a Cloudflare object can hibernate between pushes and a client can resume from a cursor.
 

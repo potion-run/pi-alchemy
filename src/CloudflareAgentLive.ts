@@ -1,0 +1,511 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this transport is built directly on effect/rpc's socket protocol and serialization, the same contract alchemy's Workerd/RpcWebSocket uses; effect is pinned exactly. */
+/**
+ * Hibernating WebSocket transport for the agent's live reads, adapted from
+ * alchemy's `Workers/Workerd/RpcWebSocket` (Apache-2.0). The shape is kept
+ * deliberately close to alchemy: a Durable Object accepts sockets with
+ * `ctx.acceptWebSocket`, stores a small schema-versioned attachment, routes
+ * `webSocketMessage` into an Effect RPC server, restores sockets after
+ * hibernation, and closes any request that cannot survive the reset.
+ */
+import * as Arr from "effect/Array";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Latch from "effect/Latch";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
+import type * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcMessage from "effect/rpc/RpcMessage";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as S from "effect/String";
+import { AgentApi, agentApiLayer, type AgentApiOptions, type AgentRpcs } from "./AgentApi.ts";
+import type { AgentHandle } from "./PiDurable.ts";
+
+const socketTag = "pi-alchemy:agent-live";
+
+const attachmentKey = "__piAlchemyAgentLive";
+
+const restartReason = "Durable Object activation reset";
+
+const Metadata = Schema.Struct({
+  version: Schema.Literal(1),
+  clientId: Schema.Finite,
+  pending: Schema.Boolean,
+  serialization: Schema.String,
+});
+
+const isAttachment = Schema.is(Schema.Struct({ [attachmentKey]: Metadata }));
+
+/** The native socket surface this transport uses; a workerd `WebSocket` satisfies it. */
+export interface RawWebSocket {
+  readonly readyState: number;
+  send(data: string | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+  serializeAttachment(value: Schema.Json): void;
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the native attachment API returns null for "no attachment"; Option cannot cross the platform call.
+  deserializeAttachment(): Schema.Json | null;
+}
+
+/** The Durable Object state members hibernating WebSockets require. */
+export interface CloudflareAgentLiveState {
+  acceptWebSocket(socket: RawWebSocket, tags?: ReadonlyArray<string>): void;
+  getWebSockets(tag?: string): ReadonlyArray<RawWebSocket>;
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the native auto-response API returns null for "unset".
+  getWebSocketAutoResponse?(): { readonly request: string; readonly response: string } | null;
+  setWebSocketAutoResponse?(
+    // oxlint-disable-next-line enfect/prefer-option-over-null -- the native auto-response API uses null to clear.
+    pair: { readonly request: string; readonly response: string } | null,
+  ): void;
+  waitUntil(promise: Promise<unknown>): void;
+  abort?(reason?: string): void;
+}
+
+export interface HibernatingAgentLiveOptions extends Omit<AgentApiOptions, "path"> {
+  /** The socket route. Default: `/api/agent/live`. */
+  readonly path?: string;
+}
+
+export interface HibernatingAgentLive {
+  readonly path: string;
+  /** Accept a WebSocket upgrade; a non-upgrade request gets 426. */
+  readonly accept: (request: Request) => Effect.Effect<Response>;
+  readonly message: (socket: RawWebSocket, message: string | ArrayBuffer) => Effect.Effect<void>;
+  readonly close: (socket: RawWebSocket, code: number, reason: string) => Effect.Effect<void>;
+  readonly error: (socket: RawWebSocket, error: Error) => Effect.Effect<void>;
+}
+
+interface Connection {
+  readonly id: number;
+  readonly socket: RawWebSocket;
+  readonly parser: RpcSerialization.Parser;
+  readonly pending: Set<string | number>;
+  readonly idle: Latch.Latch;
+}
+
+interface Transport {
+  readonly protocol: RpcServer.Protocol["Service"];
+  readonly accept: (request: Request) => Effect.Effect<Response>;
+  readonly message: (socket: RawWebSocket, message: string | ArrayBuffer) => Effect.Effect<void>;
+  readonly close: (socket: RawWebSocket, code: number, reason: string) => Effect.Effect<void>;
+  readonly error: (socket: RawWebSocket, error: Error) => Effect.Effect<void>;
+}
+
+// SAFETY: a workerd Durable Object exposes `WebSocketPair` and its auto-response pair; this transport only runs on that host.
+const workerd = globalThis as typeof globalThis & {
+  readonly WebSocketPair: new () => [RawWebSocket, RawWebSocket];
+  readonly WebSocketRequestResponsePair?: new (
+    request: string,
+    response: string,
+  ) => { readonly request: string; readonly response: string };
+};
+
+const socketPair = () => workerd.WebSocketPair;
+
+const autoResponsePair = () => workerd.WebSocketRequestResponsePair;
+
+type RpcSerializationService =
+  typeof RpcSerialization.RpcSerialization extends Context.Key<infer _I, infer Service>
+    ? Service
+    : never;
+
+const abort = (state: CloudflareAgentLiveState, reason: string) =>
+  Effect.sync(() => state.abort?.(reason));
+
+const makeTransport = (
+  state: CloudflareAgentLiveState,
+  serialization: RpcSerializationService,
+): Effect.Effect<Transport> =>
+  Effect.gen(function* () {
+    const disconnects = yield* Queue.unbounded<number>();
+    const ready = yield* Latch.make();
+    const bySocket = new Map<RawWebSocket, Connection>();
+    const byId = new Map<number, Connection>();
+    const closed = new WeakSet<RawWebSocket>();
+    const nextId = { value: 0 };
+    const restoring = { value: true };
+    const stopped = { value: false };
+
+    const receive = {
+      value: Option.none<Parameters<RpcServer.Protocol["Service"]["run"]>[0]>(),
+    };
+
+    const heartbeat = yield* Effect.sync(() => {
+      const Pair = autoResponsePair();
+
+      if (Pair === undefined) return undefined;
+
+      const parser = serialization.makeUnsafe();
+      const ping = parser.encode(RpcMessage.constPing);
+      const pong = parser.encode(RpcMessage.constPong);
+
+      return Schema.is(Schema.String)(ping) && Schema.is(Schema.String)(pong)
+        ? new Pair(ping, pong)
+        : undefined;
+    });
+
+    const existing = yield* Effect.sync(() =>
+      Option.fromNullishOr(state.getWebSocketAutoResponse?.() ?? undefined),
+    );
+
+    if (
+      Option.isSome(existing) &&
+      (heartbeat === undefined ||
+        existing.value.request !== heartbeat.request ||
+        existing.value.response !== heartbeat.response)
+    ) {
+      return yield* Effect.die(
+        new Error("Agent live WebSockets require exclusive ownership of auto-response"),
+      );
+    }
+
+    const heartbeatEnabled = { value: Option.isSome(existing) };
+
+    const syncHeartbeat = Effect.suspend(() => {
+      const enabled =
+        !restoring.value &&
+        !stopped.value &&
+        heartbeat !== undefined &&
+        byId.size > 0 &&
+        !Arr.some(Arr.fromIterable(byId.values()), (connection) => connection.pending.size > 0);
+
+      if (enabled === heartbeatEnabled.value) return Effect.void;
+
+      return Effect.sync(() => {
+        state.setWebSocketAutoResponse?.(enabled ? heartbeat : null);
+        heartbeatEnabled.value = enabled;
+      }).pipe(
+        // Miniflare can reject the auto-response pair; keep the socket usable
+        // and let the RPC handler answer pings rather than resetting the object.
+        Effect.ignoreCause,
+      );
+    });
+
+    yield* syncHeartbeat;
+
+    const persist = (connection: Connection) =>
+      Effect.sync(() => {
+        const previous = connection.socket.deserializeAttachment();
+
+        if (previous !== null && previous !== undefined && !Predicate.isObject(previous)) {
+          throw new Error("Invalid RPC WebSocket attachment");
+        }
+
+        const base = Schema.is(Schema.Record(Schema.String, Schema.Json))(previous) ? previous : {};
+
+        connection.socket.serializeAttachment({
+          ...base,
+          [attachmentKey]: {
+            version: 1,
+            clientId: connection.id,
+            pending: connection.pending.size > 0,
+            serialization: serialization.contentType,
+          } satisfies typeof Metadata.Type,
+        });
+      });
+
+    const unregister = (socket: RawWebSocket) =>
+      Effect.gen(function* () {
+        yield* Effect.sync(() => {
+          closed.add(socket);
+          const connection = bySocket.get(socket);
+
+          if (connection === undefined) return;
+          bySocket.delete(socket);
+          byId.delete(connection.id);
+          connection.pending.clear();
+          connection.idle.openUnsafe();
+          Queue.offerUnsafe(disconnects, connection.id);
+        });
+        yield* syncHeartbeat;
+      });
+
+    const close = (socket: RawWebSocket, code = 1012, reason = restartReason) =>
+      bySocket.has(socket)
+        ? Effect.sync(() => {
+            try {
+              socket.close(code, reason);
+            } catch {
+              // The peer is already gone; the platform owns the close.
+            }
+          }).pipe(
+            Effect.ensuring(unregister(socket)),
+            Effect.catchCause(() => abort(state, "Unable to close RPC WebSocket")),
+            Effect.uninterruptible,
+          )
+        : Effect.void;
+
+    const register = (socket: RawWebSocket, id: number): Connection => {
+      const connection: Connection = {
+        id,
+        socket,
+        parser: serialization.makeUnsafe(),
+        pending: new Set(),
+        idle: Latch.makeUnsafe(true),
+      };
+
+      bySocket.set(socket, connection);
+      byId.set(id, connection);
+      nextId.value = Math.max(nextId.value, id + 1);
+
+      return connection;
+    };
+
+    for (const socket of yield* Effect.sync(() => state.getWebSockets(socketTag))) {
+      yield* Effect.gen(function* () {
+        const attachment = yield* Effect.sync(() => socket.deserializeAttachment());
+
+        if (!isAttachment(attachment)) return yield* close(socket);
+
+        const metadata = attachment[attachmentKey];
+
+        if (
+          metadata.pending ||
+          metadata.serialization !== serialization.contentType ||
+          !Number.isSafeInteger(metadata.clientId) ||
+          metadata.clientId < 0 ||
+          byId.has(metadata.clientId)
+        ) {
+          return yield* close(socket);
+        }
+
+        const connection = yield* Effect.sync(() => register(socket, metadata.clientId));
+
+        yield* persist(connection);
+      }).pipe(Effect.catchCause(() => close(socket)));
+    }
+
+    restoring.value = false;
+    yield* syncHeartbeat;
+
+    const send = (connection: Connection, response: RpcMessage.FromServerEncoded) =>
+      Effect.gen(function* () {
+        if (!byId.has(connection.id)) return;
+
+        const encoded = yield* Effect.sync(() => connection.parser.encode(response));
+
+        // A buffered response cannot be recovered after hibernation.
+        if (encoded === undefined) return yield* close(connection.socket);
+
+        yield* Effect.sync(() => connection.socket.send(encoded));
+
+        if (Predicate.isTagged(response, "Exit")) {
+          connection.pending.delete(response.requestId);
+          yield* persist(connection);
+
+          if (connection.pending.size === 0) yield* connection.idle.open;
+
+          yield* syncHeartbeat;
+        }
+
+        if (
+          Predicate.isTagged(response, "Defect") ||
+          Predicate.isTagged(response, "ClientProtocolError")
+        ) {
+          yield* close(connection.socket);
+        }
+      }).pipe(
+        Effect.catchCause(() => close(connection.socket)),
+        Effect.uninterruptible,
+      );
+
+    const protocol = RpcServer.Protocol.of({
+      run: (write) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            if (Option.isSome(receive.value) || stopped.value) {
+              throw new Error("RPC WebSocket protocol is already running or stopped");
+            }
+
+            receive.value = Option.some(write);
+          }),
+          () => ready.open.pipe(Effect.andThen(Effect.never)),
+          () =>
+            Effect.gen(function* () {
+              stopped.value = true;
+              receive.value = Option.none();
+              yield* ready.open;
+
+              for (const connection of Array.from(byId.values())) {
+                yield* close(connection.socket);
+              }
+
+              yield* syncHeartbeat;
+            }),
+        ),
+      disconnects,
+      send: (id, response) =>
+        Effect.suspend(() => {
+          const connection = byId.get(id);
+
+          return connection === undefined ? Effect.void : send(connection, response);
+        }),
+      end: (id) =>
+        Effect.suspend(() => {
+          const connection = byId.get(id);
+
+          return connection === undefined ? Effect.void : close(connection.socket, 1000, "");
+        }),
+      clientIds: Effect.sync(() => new Set(byId.keys())),
+      initialMessage: Effect.succeedNone,
+      supportsAck: true,
+      supportsTransferables: false,
+      supportsSpanPropagation: true,
+      supportsNotifications: true,
+      codecFor: serialization.codecFor,
+    });
+
+    const accept = (request: Request): Effect.Effect<Response> =>
+      Effect.gen(function* () {
+        if (
+          request.method !== "GET" ||
+          S.toLowerCase(request.headers.get("Upgrade") ?? "") !== "websocket"
+        ) {
+          return new Response(
+            "This route serves agent live reads over a WebSocket. Fix: call it with `agentWebSocketClient(url)`.",
+            { status: 426, headers: { Upgrade: "websocket" } },
+          );
+        }
+
+        yield* ready.await;
+
+        if (stopped.value) return new Response("The agent socket is closed.", { status: 503 });
+
+        const Pair = socketPair();
+        const pair = new Pair();
+        const socket = pair[1];
+        let accepted = false;
+
+        return yield* Effect.gen(function* () {
+          yield* Effect.sync(() => state.acceptWebSocket(socket, [socketTag]));
+          accepted = true;
+
+          const connection = yield* Effect.sync(() => register(socket, nextId.value));
+
+          yield* persist(connection);
+          yield* syncHeartbeat;
+
+          // SAFETY: a workerd `Response` accepts the `webSocket` upgrade field; the DOM type does not declare it.
+          return new Response(null, {
+            status: 101,
+            webSocket: pair[0],
+          } as ResponseInit & { readonly webSocket: RawWebSocket });
+        }).pipe(
+          Effect.catchCause(() =>
+            (accepted ? close(socket) : Effect.void).pipe(
+              Effect.as(new Response("The agent socket could not be accepted.", { status: 503 })),
+            ),
+          ),
+          Effect.uninterruptible,
+        );
+      });
+
+    const runtimeContext = yield* Effect.context();
+
+    const message = (socket: RawWebSocket, payload: string | ArrayBuffer) =>
+      Effect.gen(function* () {
+        if (closed.has(socket)) return;
+
+        yield* ready.await;
+
+        const connection = bySocket.get(socket);
+
+        if (connection === undefined) return;
+
+        const receiver = Option.getOrUndefined(receive.value);
+
+        if (receiver === undefined) return yield* close(socket);
+
+        const messages = yield* Effect.sync(() =>
+          connection.parser.decode(Predicate.isString(payload) ? payload : new Uint8Array(payload)),
+        );
+
+        // SAFETY: the JSON parser returns RPC protocol messages; `RpcServer` validates each request's schema.
+        const requests = messages as ReadonlyArray<RpcMessage.FromClientEncoded>;
+        let hasRequests = false;
+
+        for (const request of requests) {
+          if (!Predicate.isTagged(request, "Request")) continue;
+
+          if (
+            (!Predicate.isString(request.id) &&
+              !(Predicate.isNumber(request.id) && Number.isFinite(request.id))) ||
+            connection.pending.has(request.id)
+          ) {
+            return yield* close(socket);
+          }
+
+          connection.pending.add(request.id);
+          hasRequests = true;
+        }
+
+        if (hasRequests) {
+          yield* connection.idle.close;
+          yield* persist(connection);
+          yield* syncHeartbeat;
+          yield* Effect.sync(() =>
+            state.waitUntil(
+              Effect.runPromiseWith(runtimeContext)(connection.idle.await).catch(() => undefined),
+            ),
+          );
+        }
+
+        for (const request of requests) {
+          if (!byId.has(connection.id)) return;
+
+          yield* receiver(connection.id, request);
+        }
+      }).pipe(Effect.catchCause(() => close(socket)));
+
+    return {
+      protocol,
+      accept,
+      message,
+      close: (socket, code, reason) => close(socket, code, reason),
+      error: (socket) => close(socket),
+    };
+  });
+
+/**
+ * Build the live-read transport and start its RPC server for the caller's
+ * scope. The caller keeps that scope for the Durable Object's lifetime; the
+ * socket handlers remain callable after hibernation by rebuilding this in the
+ * next activation.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent and state are the resources this starts; a pipeable form would pick one arbitrarily.
+export const hibernatingAgentLive = (
+  agent: AgentHandle,
+  state: CloudflareAgentLiveState,
+  options: HibernatingAgentLiveOptions = {},
+): Effect.Effect<HibernatingAgentLive, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const { path, ...apiOptions } = options;
+    const context = yield* Layer.build(RpcSerialization.layerJson);
+    const serialization = yield* Effect.provideContext(RpcSerialization.RpcSerialization, context);
+    const transport = yield* makeTransport(state, serialization);
+
+    const group: RpcGroup.RpcGroup<AgentRpcs> = AgentApi;
+
+    const server = RpcServer.make(group).pipe(
+      Effect.provide(agentApiLayer(agent, apiOptions)),
+      Effect.provideService(RpcServer.Protocol, transport.protocol),
+    );
+
+    if (options.tracing === undefined) {
+      yield* Effect.forkScoped(server);
+    } else {
+      const context = yield* Layer.build(options.tracing);
+      yield* Effect.forkScoped(Effect.provide(server, context));
+    }
+
+    return {
+      path: path ?? "/api/agent/live",
+      accept: transport.accept,
+      message: transport.message,
+      close: transport.close,
+      error: transport.error,
+    };
+  });

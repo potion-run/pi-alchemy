@@ -60,15 +60,32 @@ has not run: `pnpm install`.
   exports (`PiDurable.ts`, `Agent.ts`, `AgentHost.ts`, `AgentApi.ts`).
   `Protocol.ts` holds the wire schemas `agentHttp` and `AgentApi` share.
   Platform surfaces stay out of the barrel and ship from subpaths:
-  `Cloudflare.ts`, `CloudflareAgentObject.ts`, `Rivet.ts`, `AgentWebSocket.ts`,
-  `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`.
+  `Cloudflare.ts`, `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`,
+  `Rivet.ts`, `AgentWebSocket.ts`, `AgentCli.ts`, `AgentMcp.ts`,
+  `AgentHttpApi.ts`.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
   runtime-only consumers never need that peer.
-- `examples/cloudflare-chat/` — a runnable port of the pi-durable Cloudflare
-  chat app built on this package and alchemy. It has its own install, typecheck,
-  and Workerd test suite; the root gate only formats it.
+- `examples/hello-agent/` — the minimal credential-free example: one
+  `Agent.define`, `MemoryHost`, `PiDurable`, and the in-process `AgentApi`
+  client. It has its own install, typecheck, and Vitest suite; the root gate
+  only formats it.
+- `examples/domain-tools/` — a domain `effect/ai` toolkit as the agent's tools
+  through `Registry.fromToolkit`, with a typed tool result in the transcript.
+  Also credential-free and independently checked.
+- `examples/agent-mcp/` — one agent as MCP tools over stdio and as a generated
+  CLI, both over the same one-shot `AgentApi` calls.
+- `examples/agent-of-agents/` — a supervisor whose tools are another agent's
+  published `AgentApi`, over `Registry.fromRpcGroup` and
+  `agentRpcClientInProcess`.
+- `examples/cloudflare-object/` — the minimal Cloudflare deployment:
+  `CloudflareAgentObject` and `CloudflareAgentWorker`, a Workerd test, and no
+  React. It has its own install, typecheck, and test suite.
+- `examples/` — the ladder: `hello-agent`, `domain-tools`, `agent-mcp`,
+  `agent-of-agents`, `cloudflare-object`, and `cloudflare-chat`. Each has its own
+  install, typecheck, and test suite; the root gate only formats them. See
+  `examples/README.md` for what each proves.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API.
 - `quint/` — the `AgentHostSeam` formal model of the Cloudflare host, its
   `quint test` suite, and the honest record in `quint/README.md`. Outside the
@@ -98,6 +115,10 @@ has not run: `pnpm install`.
 - **Two callers, one Harness.** `acquire` is memoized for the host's lifetime;
   a host that opens a fresh Harness per call loses the conversation. The
   `shares one conversation` test pins it.
+- **Hibernating sockets are rebuilt, not remembered.** Accept with
+  `ctx.acceptWebSocket`, keep only a small schema-versioned attachment, and
+  rebuild the RPC server and its socket registry on wake. In-memory socket maps
+  do not survive hibernation.
 - **One alarm owner.** A host that runs on a Durable Object or a Rivet actor
   arms the platform's single alarm from `onWake`. An object that also schedules
   through alchemy's `makeCallback` or `scheduleEvent` belongs to one of them,

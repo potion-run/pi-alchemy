@@ -15,14 +15,14 @@ Do not open a second `Harness` beside the host's. One host, one conversation, on
 
 ## Choose the host
 
-| Where the agent runs        | Host                                                                                                                                                                         |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A test or local script      | `MemoryHost()`                                                                                                                                                               |
-| A Cloudflare Durable Object | `CloudflareAgentObject(Assistant, { config, fetch })` (preferred), or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
-| A Rivet actor               | `RivetAgentSession(Assistant)` (preferred), or `RivetHost` + `RivetAlarm(Assistant)`                                                                                         |
-| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                            |
+| Where the agent runs        | Host                                                                                                                                                                                |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A test or local script      | `MemoryHost()`                                                                                                                                                                      |
+| A Cloudflare Durable Object | `CloudflareAgentObject(Assistant, { config, fetch, live? })` (preferred), or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
+| A Rivet actor               | `RivetAgentSession(Assistant)` (preferred), or `RivetHost` + `RivetAlarm(Assistant)`                                                                                                |
+| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                                   |
 
-`CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies only `config(env)` and `fetch`. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
+`CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies only `config(env)` and `fetch`. `live: { path }` adds hibernating WebSocket live reads: it accepts with `ctx.acceptWebSocket`, routes `webSocketMessage`/`Close`/`Error` into the Effect RPC server, and restores sockets from attachments after a wake. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
 
 On Rivet, `RivetHost` is a layer value because the actor state is ambient; `RivetAgentSession(Assistant)` opens the whole ceremony in a scope, and `RivetAlarm(Assistant)` mirrors the Cloudflare alarm. Keep `@alchemy.run/rivet` out of the root import: ship from `/Rivet`.
 
@@ -124,17 +124,20 @@ For a view that is always live, prefer `agentClient` + `resumableConversation` i
 
 ## Live reads over a WebSocket
 
-Calls stay on `agentApiHandler`. For a live view that should not hold an HTTP response open, mount the stream surface from `/AgentWebSocket`:
+Calls stay on `agentApiHandler`. For a live view that should not hold an HTTP response open, use the JSON socket transport:
 
 ```ts
+// Cloudflare: Durable Object hibernation, accepted with ctx.acceptWebSocket.
+const AssistantObject = CloudflareAgentObject(Assistant, {
+  config: (env) => ...,
+  live: { path: "/api/agent/live" },
+});
+
+// Node or a custom HTTP server: the direct socket route.
 const live = agentWebSocketHandler(agent, { path: "/api/agent/live" });
-// route the request to live.handler, or in a Durable Object:
-// const pair = new WebSocketPair();
-// ctx.acceptWebSocket(pair[1]);
-// Effect.runPromise(serveAgentWebSocket(agent, pair[1]));
 ```
 
-The client is `agentWebSocketClient("wss://app.example/api/agent/live")`, and `resumableConversation` reconnects it from the newest entry id it saw in a snapshot. A plain request is answered 426; a host that cannot hand over the socket answers 501 rather than hanging.
+The client is `agentWebSocketClient("wss://app.example/api/agent/live")`, and `resumableConversation` reconnects it from the newest entry id it saw in a snapshot. A plain request is answered 426; a fetch-only host that cannot hand over the socket answers 501. `CloudflareAgentObject` is the hibernating path: its sockets survive eviction and the Harness reopens on wake.
 
 ## CLI and MCP
 
