@@ -1,11 +1,31 @@
+import type { Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
+import {
+  MemoryStorage,
+  type CommitResult,
+  type Seq,
+  type Storage,
+  type StorageWrite,
+} from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arr from "effect/Array";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import type * as Schema from "effect/Schema";
+import * as S from "effect/String";
 import * as Agent from "../src/Agent.ts";
+import { agentClient } from "../src/AgentApi.ts";
+import type { AgentHostPlatform } from "../src/AgentHost.ts";
 import type { AgentLiveSocket, AgentLiveSockets } from "../src/AgentLive.ts";
 import { agentObject, type AgentObjectRuntime } from "../src/AgentObject.ts";
-import { AgentLiveError } from "../src/Errors.ts";
+import { agentSession } from "../src/AgentSession.ts";
+import { AgentLiveError, AgentRequestError, AgentStartError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
@@ -72,18 +92,125 @@ const makeSockets = () => {
 };
 
 const runtime = (sockets?: AgentLiveSockets): AgentObjectRuntime => {
+  // Build the host in the object's scope: `Effect.provide` would close the
+  // Harness when `open` returns, before any call can reach it.
   const open = (config: Parameters<AgentObjectRuntime["open"]>[0]) =>
-    Effect.map(PiDurable(config).pipe(Effect.provide(MemoryHost())), (agent) => ({
-      agent,
-      alarm: Effect.void,
-      close: agent.close,
-    }));
+    Effect.gen(function* () {
+      const context = yield* Layer.build(MemoryHost());
+      const agent = yield* PiDurable(config).pipe(Effect.provideContext(context));
+
+      return { agent, alarm: Effect.void, close: agent.close };
+    });
 
   return sockets === undefined ? { open } : { open, sockets };
 };
 
 const liveRequest = () =>
   new Request("https://agent.test/live", { headers: { Upgrade: "websocket" } });
+
+/** A memory storage that refuses its next commit once, which fails the Session as a broken disk does. */
+class RefusingStorage extends MemoryStorage {
+  #refusal: Option.Option<Error> = Option.none();
+
+  refuse(error: Error): void {
+    this.#refusal = Option.some(error);
+  }
+
+  override commit(
+    batches: ReadonlyArray<ReadonlyArray<StorageWrite>>,
+    receive: (index: number, seq: Seq) => void,
+    context: Context,
+  ): Promise<CommitResult> {
+    const failure = Option.getOrUndefined(this.#refusal);
+
+    if (failure === undefined) return super.commit(batches, receive, context);
+
+    this.#refusal = Option.none();
+
+    return Promise.resolve({ stored: 0, refused: failure });
+  }
+}
+
+const testPlatform = (storage: Storage): AgentHostPlatform => ({
+  kind: "memory",
+  openStorage: () => Promise.resolve(storage),
+  alarm: {
+    set: () => Promise.resolve(),
+    get: () => Promise.resolve(null),
+    delete: () => Promise.resolve(),
+  },
+  errors: {
+    start: (what, cause) =>
+      AgentStartError.make({
+        message: `The agent ${what}. The test storage rejected it. Fix: let the test storage accept the commit.`,
+        cause,
+      }),
+    alarm: (cause) =>
+      AgentRequestError.make({
+        message:
+          "The agent could not arm its alarm. The test alarm rejected the write. Fix: stub `set` to resolve.",
+        cause,
+      }),
+    wake: (cause) =>
+      AgentRequestError.make({
+        message:
+          "The agent could not read its wake state. The test storage rejected the read. Fix: keep the test storage open.",
+        cause,
+      }),
+    resume: (cause) =>
+      AgentRequestError.make({
+        message:
+          "The agent could not resume its Harness. The test storage rejected the read. Fix: keep the test storage open.",
+        cause,
+      }),
+    missing: () =>
+      AgentStartError.make({
+        message:
+          "The agent's alarm found no host. The test built no layer. Fix: open the object once with `agentSession`.",
+        cause: new Error("No host memo for this test state"),
+      }),
+    closedHost: () =>
+      AgentStartError.make({
+        message:
+          "The agent's host is closed. The test closed its scope. Fix: open the object once per test.",
+        cause: new Error("The host memo is closed"),
+      }),
+    closedRequest: () =>
+      AgentRequestError.make({
+        message:
+          "The agent's host is closed. The test closed its scope. Fix: open the object once per test.",
+        cause: new Error("The host memo is closed"),
+      }),
+  },
+});
+
+/** A real Harness over a storage the test can break, so a failed Session is the platform's own failure. */
+const breakingRuntime = (storage: RefusingStorage, aborted?: Array<string>): AgentObjectRuntime => {
+  const open = (config: Parameters<AgentObjectRuntime["open"]>[0]) =>
+    agentSession({}, testPlatform(storage), config);
+
+  return aborted === undefined
+    ? { open }
+    : {
+        open,
+        abort: (reason = "") => {
+          aborted.push(reason);
+        },
+      };
+};
+
+/** Routes the typed client's requests into the object's own fetch, so the object's route is what runs. */
+const objectClient = (
+  fetch: (request: Request) => Effect.Effect<Response>,
+): HttpClient.HttpClient =>
+  HttpClient.make((request) =>
+    Effect.gen(function* () {
+      const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
+      const response = yield* fetch(web);
+
+      return HttpClientResponse.fromWeb(request, response);
+    }),
+  );
 
 describe("agentObject", () => {
   it.effect("serves the app's fetch and answers 404 without one", () =>
@@ -161,6 +288,156 @@ describe("agentObject", () => {
       );
 
       expect(failure).toBeInstanceOf(AgentLiveError);
+    }),
+  );
+
+  it.effect("builds `provide` inside the object's scope, before the session opens", () =>
+    Effect.gen(function* () {
+      const events: Array<string> = [];
+
+      const bridge = Layer.effectDiscard(
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            events.push("provide");
+          }),
+          () =>
+            Effect.sync(() => {
+              events.push("release");
+            }),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const base = runtime();
+
+          const core = yield* agentObject(
+            Assistant.config,
+            { provide: bridge },
+            {
+              ...base,
+              open: (config) =>
+                Effect.tap(base.open(config), () =>
+                  Effect.sync(() => {
+                    events.push("open");
+                  }),
+                ),
+            },
+          );
+
+          expect(core.session.agent.conversationId).toBeGreaterThan(0);
+          expect(events).toStrictEqual(["provide", "open"]);
+        }),
+      );
+
+      expect(events).toStrictEqual(["provide", "open", "release"]);
+    }),
+  );
+
+  it.effect("serves `AgentApi` at the api path before the app's fetch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            api: { path: "/api/agent" },
+            fetch: (request) => Response.json({ path: new URL(request.url).pathname }),
+          },
+          runtime(),
+        );
+
+        const client = yield* agentClient("http://test/api/agent", {
+          httpClient: Layer.succeed(HttpClient.HttpClient, objectClient(core.fetch)),
+        });
+
+        const listed = yield* client.Entries.list({
+          conversationId: core.session.agent.conversationId,
+        });
+
+        expect(listed.items).toStrictEqual([]);
+
+        const app = yield* core.fetch(new Request("https://agent.test/health"));
+        const body = yield* Effect.promise(() => app.json());
+
+        expect(body).toStrictEqual({ path: "/health" });
+      }),
+    ),
+  );
+
+  it.effect("logs a failed Harness when the host cannot reset it", () =>
+    Effect.gen(function* () {
+      const storage = new RefusingStorage();
+      const logs: Array<string> = [];
+      const reported = Deferred.makeUnsafe<void>();
+
+      const logger = Logger.make((options) => {
+        const message = String(options.message);
+
+        logs.push(message);
+
+        if (S.includes("cannot reset its instance")(message)) {
+          Deferred.doneUnsafe(reported, Effect.void);
+        }
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const core = yield* agentObject(Assistant.config, {}, breakingRuntime(storage));
+
+          storage.refuse(new Error("disk gone"));
+
+          yield* Effect.exit(
+            core.session.agent.submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text: "lost" } },
+            }),
+          );
+
+          yield* Deferred.await(reported);
+        }),
+      ).pipe(Effect.provide(Logger.layer([logger])));
+
+      expect(Arr.some(logs, (message) => S.includes("cannot reset its instance")(message))).toBe(
+        true,
+      );
+    }),
+  );
+
+  it.effect("replaces the default failed-Harness reset with `onHarnessClosed`", () =>
+    Effect.gen(function* () {
+      const storage = new RefusingStorage();
+      const ends: Array<string> = [];
+      const aborted: Array<string> = [];
+      const reported = Deferred.makeUnsafe<void>();
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const core = yield* agentObject(
+            Assistant.config,
+            {
+              onHarnessClosed: (end) => {
+                ends.push(end.kind);
+                Deferred.doneUnsafe(reported, Effect.void);
+              },
+            },
+            breakingRuntime(storage, aborted),
+          );
+
+          storage.refuse(new Error("disk gone"));
+
+          yield* Effect.exit(
+            core.session.agent.submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text: "lost" } },
+            }),
+          );
+
+          yield* Deferred.await(reported);
+        }),
+      );
+
+      expect(ends).toStrictEqual(["failed"]);
+      expect(aborted).toStrictEqual([]);
     }),
   );
 });

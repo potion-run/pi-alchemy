@@ -1,10 +1,12 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
+import type * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import type { AgentDefinition } from "./Agent.ts";
 import type { AgentConfig, AgentDefinitionRef } from "./AgentHost.ts";
 import {
   agentObject,
+  type AgentObjectApiOptions,
   type AgentObjectCore,
   type AgentObjectOptions,
   type AgentObjectRuntime,
@@ -81,6 +83,16 @@ export interface CloudflareAgentObjectOptions<Env> {
    * Omitted, the object serves no socket; the app's `fetch` owns that surface.
    */
   readonly live?: HibernatingAgentLiveOptions;
+  /**
+   * Built once, inside the object's scope, before the session opens. Compose
+   * the graph yourself: `bridge.layer.pipe(Layer.provide(Handlers))`.
+   */
+  readonly provide?: Layer.Layer<never>;
+  /**
+   * Serve the agent's published `AgentApi` at this path (default
+   * `/api/agent`), so the app's `fetch` owns only its own routes.
+   */
+  readonly api?: AgentObjectApiOptions;
 }
 
 /** The session-owning object an app extends. */
@@ -118,6 +130,10 @@ const coreOptions = <Env>(
   const core: AgentObjectOptions = {};
 
   if (options.live !== undefined) core.live = options.live;
+
+  if (options.provide !== undefined) core.provide = options.provide;
+
+  if (options.api !== undefined) core.api = options.api;
 
   const fetch = options.fetch;
 

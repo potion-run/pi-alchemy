@@ -10,7 +10,7 @@ import {
   type AgentHost,
   type AgentHostPlatform,
 } from "./AgentHost.ts";
-import { agentSession, type AgentSession } from "./AgentSession.ts";
+import { agentSession, type AgentSession, type AgentSessionOptions } from "./AgentSession.ts";
 import { AgentHostConflict, AgentRequestError, AgentStartError } from "./Errors.ts";
 import { toAgentConfig } from "./PiDurable.ts";
 
@@ -164,7 +164,8 @@ export type CloudflareAgentSession = AgentSession;
 export const CloudflareAgentSession = (
   state: CloudflareObjectState,
   config: AgentDefinition | AgentConfig,
-) => agentSession(nativeState(state), cloudflarePlatform(state), config);
+  options: AgentSessionOptions = {},
+) => agentSession(nativeState(state), cloudflarePlatform(state), config, options);
 
 /**
  * What a Durable Object's `alarm()` handler delegates to: re-arm from the

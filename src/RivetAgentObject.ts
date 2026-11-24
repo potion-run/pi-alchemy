@@ -10,11 +10,13 @@ import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import type * as Layer from "effect/Layer";
 import type { AgentDefinition } from "./Agent.ts";
 import type { AgentConfig, AgentDefinitionRef } from "./AgentHost.ts";
 import type { AgentLiveSockets, HibernatingAgentLiveOptions } from "./AgentLive.ts";
 import {
   agentObject,
+  type AgentObjectApiOptions,
   type AgentObjectCore,
   type AgentObjectOptions,
   type AgentObjectRuntime,
@@ -61,6 +63,16 @@ export interface RivetAgentObjectOptions<Methods extends Record<string, unknown>
   readonly onHarnessClosed?: RivetAgentObjectHarnessClosedHandler;
   /** Serve the agent's live reads over a WebSocket at this path. */
   readonly live?: HibernatingAgentLiveOptions;
+  /**
+   * Built once, inside the actor's scope, before the session opens. Compose
+   * the graph yourself: `bridge.layer.pipe(Layer.provide(Handlers))`.
+   */
+  readonly provide?: Layer.Layer<never>;
+  /**
+   * Serve the agent's published `AgentApi` at this path (default
+   * `/api/agent`), so the app's `fetch` owns only its own routes.
+   */
+  readonly api?: AgentObjectApiOptions;
   /** Extra actor methods (RPC), spread beside the lifecycle handlers. */
   readonly methods?: (session: AgentSession) => Methods;
 }
@@ -102,6 +114,10 @@ const coreOptions = <Methods extends Record<string, unknown>>(
   const core: AgentObjectOptions = {};
 
   if (options.live !== undefined) core.live = options.live;
+
+  if (options.provide !== undefined) core.provide = options.provide;
+
+  if (options.api !== undefined) core.api = options.api;
 
   const fetch = options.fetch;
 

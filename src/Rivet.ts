@@ -17,7 +17,7 @@ import {
   type AgentHost,
   type AgentHostPlatform,
 } from "./AgentHost.ts";
-import { agentSession, type AgentSession } from "./AgentSession.ts";
+import { agentSession, type AgentSession, type AgentSessionOptions } from "./AgentSession.ts";
 import { AgentRequestError, AgentStartError } from "./Errors.ts";
 import type { AgentHostConflict } from "./Errors.ts";
 import { toAgentConfig } from "./PiDurable.ts";
@@ -253,8 +253,10 @@ export type RivetAgentSession = AgentSession;
  * HTTP or WebSocket surface; this helper owns only the storage, the Harness,
  * and the single alarm.
  */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the config and options are the resource an activation opens, as `RivetAgentSession(config, options)`; a pipeable form would invent a self for an Effect the runtime runs.
 export const RivetAgentSession = (
   config: AgentDefinition | AgentConfig,
+  options: AgentSessionOptions = {},
 ): Effect.Effect<
   RivetAgentSession,
   AgentStartError | AgentHostConflict | AgentRequestError,
@@ -264,7 +266,7 @@ export const RivetAgentSession = (
     const state = yield* DurableObjectState;
     const platform = yield* rivetPlatform(state);
 
-    return yield* agentSession(state, platform, config);
+    return yield* agentSession(state, platform, config, options);
   });
 
 /**
