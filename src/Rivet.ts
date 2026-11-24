@@ -1,32 +1,26 @@
 import type { DurableObjectStorage } from "@alchemy.run/rivet/DurableObjectState";
 import { DurableObjectState } from "@alchemy.run/rivet/DurableObjectState";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/chord/sqlite";
-import { Harness, type HarnessOptions, type Wake } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import * as Arr from "effect/Array";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
-import * as Scope from "effect/Scope";
-import * as Semaphore from "effect/Semaphore";
+import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import type { AgentDefinition } from "./Agent.ts";
 import {
-  AgentHost,
-  definitionConflict,
+  agentAlarm,
+  agentHostLayer,
   type AgentConfig,
-  type AgentDefinitionRef,
-  type RunningAgent,
+  type AgentHost,
+  type AgentHostPlatform,
 } from "./AgentHost.ts";
-import { AgentHostConflict, AgentRequestError, AgentStartError } from "./Errors.ts";
-import { PiDurable, toAgentConfig, type AgentHandle } from "./PiDurable.ts";
-
-// oxlint-disable-next-line effecttsgo/global-date -- a Rivet actor's schedule is wall-clock epoch milliseconds, the clock the platform fires on; Effect's `Clock` can be test-controlled and would arm a schedule the actor never reaches.
-const wallClock = () => Date.now();
+import { agentSession, type AgentSession } from "./AgentSession.ts";
+import { AgentRequestError, AgentStartError } from "./Errors.ts";
+import type { AgentHostConflict } from "./Errors.ts";
+import { toAgentConfig } from "./PiDurable.ts";
 
 /** One actor activation: its storage and the Effect context its calls must run with. */
 interface ActorStorage {
@@ -131,21 +125,6 @@ const sqliteDatabase = (actor: ActorStorage): SqliteDatabase => {
   };
 };
 
-/**
- * A Rivet actor's single alarm, or none when the agent has no work to wake
- * for. The heartbeat keeps an evicted actor from losing work that can run now;
- * it never fires later than the earliest sleep.
- */
-const alarmTime = (wake: Wake, now: number) => {
-  const heartbeat = wake.active ? now + 60_000 : undefined;
-
-  if (heartbeat === undefined) return wake.at;
-
-  if (wake.at === undefined) return heartbeat;
-
-  return Math.min(heartbeat, wake.at);
-};
-
 const alarmError = (cause: unknown) =>
   AgentRequestError.make({
     message:
@@ -194,230 +173,37 @@ const closedRequestError = () =>
     cause: new Error("The RivetHost memo is closed for this actor state"),
   });
 
-const writeAlarm = (actor: ActorStorage, wake: Wake, now: number): Promise<void> => {
-  const at = alarmTime(wake, now);
-
-  if (at === undefined) {
-    return runInActor(actor, actor.storage.deleteAlarm());
-  }
-
-  return runInActor(actor, actor.storage.setAlarm(at));
-};
-
-const writeFallback = (actor: ActorStorage, now: number): Promise<void> => {
-  const fallback = now + 60_000;
-
-  return runInActor(actor, actor.storage.getAlarm()).then((current) => {
-    if (current !== null && current <= fallback) return undefined;
-
-    return runInActor(actor, actor.storage.setAlarm(fallback));
-  });
-};
-
 /**
- * A host owns one memoized Harness and the scope that closes it. The weak map
- * keys on the actor's `DurableObjectState`, which alchemy builds once per
- * activation, so `RivetHost` and `RivetAlarm` share one Harness and one alarm.
+ * The Rivet half of a hosted agent: the actor's SQLite database, its single
+ * scheduled alarm, and the typed failures an actor reports. The shared host
+ * kernel (`agentHostLayer`) owns everything else.
+ *
+ * The actor has no reset, so a failed alarm write is reported on the next
+ * `RivetAlarm` instead of aborting the activation.
  */
-interface HostMemo {
-  readonly lifetime: Scope.Closeable;
-  readonly gate: Semaphore.Semaphore;
-  readonly running: Ref.Ref<Option.Option<RunningAgent>>;
-  /** The definition the open Harness serves, compared on every later acquire. */
-  readonly hostedDefinition: Ref.Ref<Option.Option<AgentDefinitionRef>>;
-  /** A failed `onWake` has no caller to fail; the next alarm reports it. */
-  readonly wakeFailure: { value: Option.Option<AgentRequestError> };
-  /** Every alarm write for this actor runs through this one queue. */
-  readonly alarmWrites: { tail: Promise<void> };
-  closed: boolean;
-}
+const rivetPlatform = (state: DurableObjectState["Service"]): Effect.Effect<AgentHostPlatform> =>
+  Effect.map(Effect.context<never>(), (context) => {
+    const actor: ActorStorage = { storage: state.storage, context };
 
-const hosts = new WeakMap<DurableObjectState["Service"], HostMemo>();
-
-const memoFor = (state: DurableObjectState["Service"]): HostMemo => {
-  const existing = hosts.get(state);
-
-  if (existing !== undefined) return existing;
-
-  const memo: HostMemo = {
-    lifetime: Scope.makeUnsafe(),
-    gate: Semaphore.makeUnsafe(1),
-    running: Ref.makeUnsafe(Option.none<RunningAgent>()),
-    hostedDefinition: Ref.makeUnsafe(Option.none<AgentDefinitionRef>()),
-    wakeFailure: { value: Option.none() },
-    alarmWrites: { tail: Promise.resolve() },
-    closed: false,
-  };
-
-  hosts.set(state, memo);
-
-  return memo;
-};
-
-/**
- * Append one alarm write to the memo's queue. A later call must not be able to
- * resolve before an earlier one: the actor's scheduler is last-write-wins, and
- * assigning a slow `setAlarm` late would restore an outdated wake.
- */
-const enqueueAlarm = (memo: HostMemo, write: () => Promise<void>): Promise<void> => {
-  const next = memo.alarmWrites.tail.then(
-    () => write(),
-    () => write(),
-  );
-
-  memo.alarmWrites.tail = next.catch(() => undefined);
-
-  return next;
-};
-
-const onWake = (actor: ActorStorage, memo: HostMemo, wake: Wake) => {
-  // `onWake` is synchronous by Harness contract: the actor must be able to
-  // start its alarm write before any later commit runs. A rejection is kept for
-  // the next `RivetAlarm`, which reports it with a typed failure.
-  const at = wallClock();
-  void enqueueAlarm(memo, () => writeAlarm(actor, wake, at)).catch((cause) => {
-    memo.wakeFailure.value = Option.some(alarmError(cause));
+    return {
+      kind: "rivet",
+      openStorage: () => SqliteStorage.open(sqliteDatabase(actor)),
+      alarm: {
+        set: (at) => runInActor(actor, state.storage.setAlarm(at)),
+        get: () => runInActor(actor, state.storage.getAlarm()),
+        delete: () => runInActor(actor, state.storage.deleteAlarm()),
+      },
+      errors: {
+        start: startError,
+        alarm: alarmError,
+        wake: wakeError,
+        resume: resumeError,
+        missing: missingHostError,
+        closedHost: closedHostError,
+        closedRequest: closedRequestError,
+      },
+    };
   });
-};
-
-const toHarnessOptions = (config: AgentConfig, wake: (value: Wake) => void): HarnessOptions => {
-  const base = { models: config.models, registry: config.registry, onWake: wake };
-
-  const withSettings =
-    config.settings === undefined ? base : { ...base, settings: config.settings };
-
-  const withEnv = config.env === undefined ? withSettings : { ...withSettings, env: config.env };
-
-  const withCreated =
-    config.conversationCreated === undefined
-      ? withEnv
-      : { ...withEnv, conversationCreated: config.conversationCreated };
-
-  const withReport =
-    config.onReport === undefined ? withCreated : { ...withCreated, onReport: config.onReport };
-
-  return config.telemetry === undefined
-    ? withReport
-    : { ...withReport, telemetry: config.telemetry };
-};
-
-/**
- * Open storage and the root conversation on the actor. A fallback alarm is
- * armed first so an actor whose open or recovery throws is started again.
- */
-const openRivetAgent = (actor: ActorStorage, memo: HostMemo, config: AgentConfig) =>
-  Effect.gen(function* () {
-    yield* Effect.tryPromise({
-      try: () => enqueueAlarm(memo, () => writeFallback(actor, wallClock())),
-      catch: (cause) => startError("could not arm a fallback wakeup", cause),
-    });
-
-    const storage = yield* Effect.tryPromise({
-      try: () => SqliteStorage.open(sqliteDatabase(actor)),
-      catch: (cause) => startError("could not open its storage", cause),
-    });
-
-    const harness = yield* Effect.tryPromise({
-      try: () =>
-        Harness.open(
-          storage,
-          toHarnessOptions(config, (wake) => onWake(actor, memo, wake)),
-          BACKGROUND_CONTEXT,
-        ),
-      catch: (cause) => startError("could not open its Harness", cause),
-    });
-
-    const conversation = yield* Effect.tryPromise({
-      try: () => harness.root(BACKGROUND_CONTEXT),
-      catch: (cause) => startError("could not create its root conversation", cause),
-    });
-
-    return { harness, conversation };
-  });
-
-const acquire = (actor: ActorStorage, memo: HostMemo, config: AgentConfig) =>
-  memo.gate.withPermits(1)(
-    Effect.gen(function* () {
-      if (memo.closed) {
-        return yield* closedHostError();
-      }
-
-      const existing = yield* Ref.get(memo.running);
-
-      if (Option.isSome(existing)) {
-        const hosted = yield* Ref.get(memo.hostedDefinition);
-        const conflict = definitionConflict(hosted, Option.fromNullishOr(config.definition));
-
-        return Option.isSome(conflict) ? yield* conflict.value : existing.value;
-      }
-
-      const started = yield* Effect.acquireRelease(openRivetAgent(actor, memo, config), (agent) =>
-        // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- a failed close is a defect: no caller can act on it, and the finalizer must stay infallible.
-        Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
-      ).pipe(Scope.provide(memo.lifetime));
-
-      // The scope may have closed while the Harness was opening: `Scope.provide`
-      // then ran the release immediately, so this Harness is already closed.
-      if (memo.closed) return yield* closedHostError();
-
-      yield* Ref.set(memo.hostedDefinition, Option.fromNullishOr(config.definition));
-      yield* Ref.set(memo.running, Option.some(started));
-
-      return started;
-    }),
-  );
-
-const armRunning = (actor: ActorStorage, memo: HostMemo): Effect.Effect<void, AgentRequestError> =>
-  Effect.gen(function* () {
-    if (memo.closed) return yield* closedRequestError();
-
-    const running = yield* Ref.get(memo.running);
-
-    if (Option.isNone(running)) return;
-
-    const wake = yield* Effect.try({
-      try: () => ({ ...running.value.harness.wake(), active: true }),
-      catch: wakeError,
-    });
-
-    const at = wallClock();
-
-    yield* Effect.tryPromise({
-      try: () => enqueueAlarm(memo, () => writeAlarm(actor, wake, at)),
-      catch: (cause) => alarmError(cause),
-    });
-  });
-
-const make = Effect.gen(function* () {
-  const state = yield* DurableObjectState;
-  const context = yield* Effect.context<never>();
-  const actor: ActorStorage = { storage: state.storage, context };
-  const memo = memoFor(state);
-
-  yield* Effect.addFinalizer(() =>
-    Effect.gen(function* () {
-      memo.closed = true;
-
-      if (hosts.get(state) === memo) hosts.delete(state);
-
-      yield* Scope.close(memo.lifetime, Exit.void);
-    }),
-  );
-
-  // The layer may be built before any `acquire`: an actor that never handles a
-  // call still gets started when this fallback fires. `openRivetAgent` repeats
-  // the check before open.
-  yield* Effect.tryPromise({
-    try: () => enqueueAlarm(memo, () => writeFallback(actor, wallClock())),
-    catch: (cause) => startError("could not arm a fallback wakeup", cause),
-  });
-
-  return AgentHost.of({
-    kind: "rivet",
-    acquire: (config) => acquire(actor, memo, config),
-    arm: armRunning(actor, memo),
-  });
-});
 
 /**
  * `AgentHost` over one Rivet actor's SQLite storage.
@@ -433,23 +219,17 @@ const make = Effect.gen(function* () {
  * Agent.layer(Assistant).pipe(Layer.provide(RivetHost));
  * ```
  */
-export const RivetHost: Layer.Layer<AgentHost, AgentStartError, DurableObjectState> =
-  // oxlint-disable-next-line anti-slop-effect/require-service-make-layer -- `AgentHost` is a platform seam: each host module provides it for one process kind, and this layer needs the actor state it closes over, so there is no state-free `make` or static layer to give it.
-  Layer.effect(AgentHost, make);
+export const RivetHost: Layer.Layer<AgentHost, AgentStartError, DurableObjectState> = Layer.unwrap(
+  Effect.gen(function* () {
+    const state = yield* DurableObjectState;
+    const platform = yield* rivetPlatform(state);
+
+    return agentHostLayer(state, platform);
+  }),
+);
 
 /** One open agent on a Rivet actor, and the actor's alarm handler. */
-export interface RivetAgentSession {
-  /** The typed agent handle; one per host, shared by every call. */
-  readonly agent: AgentHandle;
-  /** Re-arm from the committed wake and resume work a lost instance left. */
-  readonly alarm: Effect.Effect<
-    void,
-    AgentStartError | AgentHostConflict | AgentRequestError,
-    DurableObjectState
-  >;
-  /** Close the Harness; the layer's scope also closes it. */
-  readonly close: Effect.Effect<void, AgentRequestError>;
-}
+export type RivetAgentSession = AgentSession;
 
 /**
  * The whole Rivet actor ceremony in one scoped effect: build `RivetHost`,
@@ -481,17 +261,10 @@ export const RivetAgentSession = (
   DurableObjectState | Scope.Scope
 > =>
   Effect.gen(function* () {
-    const scope = yield* Scope.Scope;
-    const normalized = toAgentConfig(config);
-    const context = yield* Layer.buildWithScope(RivetHost, scope);
-    const agent = yield* PiDurable(normalized).pipe(Effect.provideContext(context));
-    const alarm = RivetAlarm(normalized);
+    const state = yield* DurableObjectState;
+    const platform = yield* rivetPlatform(state);
 
-    // Arm before returning: a call can start work as soon as the agent is
-    // reachable, and the host's `onWake` runs after that commit.
-    yield* alarm;
-
-    return { agent, alarm, close: agent.close };
+    return yield* agentSession(state, platform, config);
   });
 
 /**
@@ -514,55 +287,7 @@ export const RivetAlarm = (
 > =>
   Effect.gen(function* () {
     const state = yield* DurableObjectState;
-    const context = yield* Effect.context<never>();
-    const actor: ActorStorage = { storage: state.storage, context };
-    const memo = hosts.get(state);
+    const platform = yield* rivetPlatform(state);
 
-    if (memo === undefined) {
-      return yield* missingHostError();
-    }
-
-    if (memo.closed) {
-      return yield* closedHostError();
-    }
-
-    const pending = memo.wakeFailure.value;
-
-    if (Option.isSome(pending)) {
-      memo.wakeFailure.value = Option.none();
-
-      return yield* pending.value;
-    }
-
-    const started = yield* acquire(actor, memo, toAgentConfig(config));
-
-    const wake = yield* Effect.try({
-      try: () => started.harness.wake(),
-      catch: wakeError,
-    });
-
-    // Arm the recovery heartbeat before `resume()` can start work: the spec
-    // requires a host call that can make an idle Session active to hand the
-    // next wakeup to the platform first, because `onWake` runs after the commit
-    // and is not awaited. An early alarm is harmless; a missing one strands the
-    // work its eviction cut off.
-    yield* Effect.tryPromise({
-      try: () =>
-        enqueueAlarm(memo, () => writeAlarm(actor, { ...wake, active: true }, wallClock())),
-      catch: (cause) => alarmError(cause),
-    });
-
-    yield* Effect.try({
-      try: () => started.harness.resume(),
-      catch: resumeError,
-    });
-
-    // `resume()` can leave the pre-resume heartbeat armed with nothing to do:
-    // `onWake` reports only a changed wake, and an idle resume changes nothing.
-    // Settle the schedule to the wake after the call, deleting it when work is
-    // done.
-    yield* Effect.tryPromise({
-      try: () => enqueueAlarm(memo, () => writeAlarm(actor, started.harness.wake(), wallClock())),
-      catch: (cause) => alarmError(cause),
-    });
+    return yield* agentAlarm(state, platform, toAgentConfig(config));
   });

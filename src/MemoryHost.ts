@@ -9,6 +9,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import {
   AgentHost,
+  agentHarnessOptions,
   definitionConflict,
   type AgentConfig,
   type AgentDefinitionRef,
@@ -27,23 +28,7 @@ export interface MemoryHostOptions {
 }
 
 const toHarnessOptions = (config: AgentConfig, host: MemoryHostOptions) => {
-  const base = { models: config.models, registry: config.registry };
-
-  const withSettings =
-    config.settings === undefined ? base : { ...base, settings: config.settings };
-
-  const withEnv = config.env === undefined ? withSettings : { ...withSettings, env: config.env };
-
-  const withCreated =
-    config.conversationCreated === undefined
-      ? withEnv
-      : { ...withEnv, conversationCreated: config.conversationCreated };
-
-  const withReport =
-    config.onReport === undefined ? withCreated : { ...withCreated, onReport: config.onReport };
-
-  const withTelemetry =
-    config.telemetry === undefined ? withReport : { ...withReport, telemetry: config.telemetry };
+  const withTelemetry = agentHarnessOptions(config);
 
   const withNow = host.now === undefined ? withTelemetry : { ...withTelemetry, now: host.now };
 

@@ -1,8 +1,20 @@
-import type { Conversation, Harness, HarnessOptions } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  Harness,
+  type Conversation,
+  type HarnessOptions,
+  type Storage,
+  type Wake,
+} from "@earendil-works/pi-durable";
 import * as Context from "effect/Context";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { AgentHostConflict, type AgentRequestError, type AgentStartError } from "./Errors.ts";
+import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import { AgentHostConflict, AgentRequestError, AgentStartError } from "./Errors.ts";
 
 /** The identity of one `Agent.define` call, carried by the config its callers ask a host to serve. */
 export interface AgentDefinitionRef {
@@ -117,3 +129,380 @@ export const definitionConflict = (
 
   return Option.some(conflictError(hosted, asked));
 };
+
+// ---------------------------------------------------------------- the host kernel
+
+/**
+ * A platform's single alarm register, and the reset it can force. Cloudflare
+ * supplies both; a Rivet actor has the register and no reset.
+ */
+export interface AgentHostAlarm {
+  set(at: number): Promise<void>;
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- `getAlarm()` is the platform's native contract, where `null` means unset; the kernel passes it through unchanged.
+  get(): Promise<number | null>;
+  delete(): Promise<void>;
+  abort?(reason?: string): void;
+}
+
+/** The typed failures a platform's host reports, worded for that platform. */
+export interface AgentHostErrors {
+  readonly start: (what: string, cause: unknown) => AgentStartError;
+  readonly alarm: (cause: unknown) => AgentRequestError;
+  readonly wake: (cause: unknown) => AgentRequestError;
+  readonly resume: (cause: unknown) => AgentRequestError;
+  readonly missing: () => AgentStartError;
+  readonly closedHost: () => AgentStartError;
+  readonly closedRequest: () => AgentRequestError;
+}
+
+/**
+ * What one platform supplies to host an agent on its process: how to open the
+ * conversation's storage, its single alarm, and how to word a failure. The
+ * memoization, wake order, and fallback alarm below are shared by every host.
+ */
+export interface AgentHostPlatform {
+  readonly kind: AgentHostKind;
+  /** Open the Harness's durable storage. */
+  readonly openStorage: () => Promise<Storage>;
+  readonly alarm: AgentHostAlarm;
+  readonly errors: AgentHostErrors;
+}
+
+/**
+ * A host owns one memoized Harness and the scope that closes it. The weak map
+ * keys on the platform's instance state, so the host layer and the alarm
+ * handler share one Harness and one register.
+ */
+interface HostMemo {
+  readonly lifetime: Scope.Closeable;
+  readonly gate: Semaphore.Semaphore;
+  readonly running: Ref.Ref<Option.Option<RunningAgent>>;
+  /** The definition the open Harness serves, compared on every later acquire. */
+  readonly hostedDefinition: Ref.Ref<Option.Option<AgentDefinitionRef>>;
+  /** A failed `onWake` has no caller to fail; the next alarm reports it. */
+  readonly wakeFailure: { value: Option.Option<AgentRequestError> };
+  /** Every alarm write for this instance runs through this one queue. */
+  readonly alarmWrites: { tail: Promise<void> };
+  closed: boolean;
+}
+
+const hosts = new WeakMap<object, HostMemo>();
+
+// oxlint-disable-next-line effecttsgo/global-date -- an alarm is wall-clock epoch milliseconds, the clock the platform fires on; Effect's `Clock` can be test-controlled and would arm an alarm the object never reaches.
+const alarmClock = () => Date.now();
+
+const memoFor = <Key extends object>(key: Key): HostMemo => {
+  const existing = hosts.get(key);
+
+  if (existing !== undefined) return existing;
+
+  const memo: HostMemo = {
+    lifetime: Scope.makeUnsafe(),
+    gate: Semaphore.makeUnsafe(1),
+    running: Ref.makeUnsafe(Option.none<RunningAgent>()),
+    hostedDefinition: Ref.makeUnsafe(Option.none<AgentDefinitionRef>()),
+    wakeFailure: { value: Option.none() },
+    alarmWrites: { tail: Promise.resolve() },
+    closed: false,
+  };
+
+  hosts.set(key, memo);
+
+  return memo;
+};
+
+/**
+ * Append one alarm write to the memo's queue. A later call must not be able to
+ * resolve before an earlier one: the platform's register is last-write-wins,
+ * and a slow `setAlarm` resolving late would restore an outdated wake.
+ */
+const enqueueAlarm = (memo: HostMemo, write: () => Promise<void>): Promise<void> => {
+  const next = memo.alarmWrites.tail.then(
+    () => write(),
+    () => write(),
+  );
+
+  memo.alarmWrites.tail = next.catch(() => undefined);
+
+  return next;
+};
+
+const alarmTime = (wake: Wake, now: number) => {
+  const heartbeat = wake.active ? now + 60_000 : undefined;
+
+  if (heartbeat === undefined) return wake.at;
+
+  if (wake.at === undefined) return heartbeat;
+
+  return Math.min(heartbeat, wake.at);
+};
+
+const writeAlarm = (alarm: AgentHostAlarm, wake: Wake, now: number): Promise<void> => {
+  const at = alarmTime(wake, now);
+
+  if (at === undefined) return alarm.delete();
+
+  return alarm.set(at);
+};
+
+const writeFallback = (alarm: AgentHostAlarm, now: number): Promise<void> => {
+  const fallback = now + 60_000;
+
+  return alarm.get().then((current) => {
+    if (current !== null && current <= fallback) return undefined;
+
+    return alarm.set(fallback);
+  });
+};
+
+const onWake = (memo: HostMemo, platform: AgentHostPlatform, wake: Wake) => {
+  // `onWake` is synchronous by Harness contract: the object must be able to
+  // start its alarm write before any later commit runs. A rejection is kept for
+  // the next alarm, which reports it with a typed failure; a platform that can
+  // reset itself does, so a new instance arms from committed state.
+  const at = alarmClock();
+
+  void enqueueAlarm(memo, () => writeAlarm(platform.alarm, wake, at)).catch((cause) => {
+    memo.wakeFailure.value = Option.some(platform.errors.alarm(cause));
+
+    try {
+      platform.alarm.abort?.("Alarm write failed");
+    } catch {
+      // Platform abort is best-effort; the recorded typed failure stays observable.
+    }
+  });
+};
+
+/**
+ * The Harness options a config asks for, plus the host's wake callback. A host
+ * with extra options (Memory's clock and timers) starts from this and adds.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the config and optional wake are the whole input; a pipeable form would make one of them the `this`.
+export const agentHarnessOptions = (
+  config: AgentConfig,
+  wake?: (value: Wake) => void,
+): HarnessOptions => {
+  const base =
+    wake === undefined
+      ? { models: config.models, registry: config.registry }
+      : { models: config.models, registry: config.registry, onWake: wake };
+
+  const withSettings =
+    config.settings === undefined ? base : { ...base, settings: config.settings };
+
+  const withEnv = config.env === undefined ? withSettings : { ...withSettings, env: config.env };
+
+  const withCreated =
+    config.conversationCreated === undefined
+      ? withEnv
+      : { ...withEnv, conversationCreated: config.conversationCreated };
+
+  const withReport =
+    config.onReport === undefined ? withCreated : { ...withCreated, onReport: config.onReport };
+
+  return config.telemetry === undefined
+    ? withReport
+    : { ...withReport, telemetry: config.telemetry };
+};
+
+/**
+ * Open storage and the root conversation on the platform instance. A fallback
+ * alarm is armed first so an instance whose open or recovery throws is started
+ * again.
+ */
+const openAgent = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfig) =>
+  Effect.gen(function* () {
+    yield* Effect.tryPromise({
+      try: () => enqueueAlarm(memo, () => writeFallback(platform.alarm, alarmClock())),
+      catch: (cause) => platform.errors.start("could not arm a fallback wakeup", cause),
+    });
+
+    const storage = yield* Effect.tryPromise({
+      try: platform.openStorage,
+      catch: (cause) => platform.errors.start("could not open its storage", cause),
+    });
+
+    const harness = yield* Effect.tryPromise({
+      try: () =>
+        Harness.open(
+          storage,
+          agentHarnessOptions(config, (wake) => onWake(memo, platform, wake)),
+          BACKGROUND_CONTEXT,
+        ),
+      catch: (cause) => platform.errors.start("could not open its Harness", cause),
+    });
+
+    const conversation = yield* Effect.tryPromise({
+      try: () => harness.root(BACKGROUND_CONTEXT),
+      catch: (cause) => platform.errors.start("could not create its root conversation", cause),
+    });
+
+    return { harness, conversation };
+  });
+
+const acquire = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfig) =>
+  memo.gate.withPermits(1)(
+    Effect.gen(function* () {
+      if (memo.closed) {
+        return yield* platform.errors.closedHost();
+      }
+
+      const existing = yield* Ref.get(memo.running);
+
+      if (Option.isSome(existing)) {
+        const hosted = yield* Ref.get(memo.hostedDefinition);
+        const conflict = definitionConflict(hosted, Option.fromNullishOr(config.definition));
+
+        return Option.isSome(conflict) ? yield* conflict.value : existing.value;
+      }
+
+      const started = yield* Effect.acquireRelease(openAgent(memo, platform, config), (agent) =>
+        // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- a failed close is a defect: no caller can act on it, and the finalizer must stay infallible.
+        Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
+      ).pipe(Scope.provide(memo.lifetime));
+
+      // The scope may have closed while the Harness was opening: `Scope.provide`
+      // then ran the release immediately, so this Harness is already closed.
+      if (memo.closed) return yield* platform.errors.closedHost();
+
+      yield* Ref.set(memo.hostedDefinition, Option.fromNullishOr(config.definition));
+      yield* Ref.set(memo.running, Option.some(started));
+
+      return started;
+    }),
+  );
+
+const armRunning = (
+  memo: HostMemo,
+  platform: AgentHostPlatform,
+): Effect.Effect<void, AgentRequestError> =>
+  Effect.gen(function* () {
+    if (memo.closed) return yield* platform.errors.closedRequest();
+
+    const running = yield* Ref.get(memo.running);
+
+    if (Option.isNone(running)) return;
+
+    const wake = yield* Effect.try({
+      try: () => ({ ...running.value.harness.wake(), active: true }),
+      catch: platform.errors.wake,
+    });
+
+    const at = alarmClock();
+
+    yield* Effect.tryPromise({
+      try: () => enqueueAlarm(memo, () => writeAlarm(platform.alarm, wake, at)),
+      catch: platform.errors.alarm,
+    });
+  });
+
+/**
+ * The `AgentHost` layer for one platform instance, memoized by `key` (the
+ * Durable Object state or actor state). Every host module supplies its own
+ * `platform`; the memoization, wake order, and fallback alarm are shared, so a
+ * capability added to one host is added to all of them.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the instance key and its platform are the resource this layer closes over; a pipeable form would invent a self.
+export const agentHostLayer = <Key extends object>(
+  key: Key,
+  platform: AgentHostPlatform,
+): Layer.Layer<AgentHost, AgentStartError> =>
+  // oxlint-disable-next-line anti-slop-effect/require-service-make-layer -- `AgentHost` is a platform seam: each host supplies the platform it closes over, so there is no state-free static layer to give it; this is that layer's `make`.
+  Layer.effect(
+    AgentHost,
+    Effect.gen(function* () {
+      const memo = memoFor(key);
+
+      yield* Effect.addFinalizer(() =>
+        Effect.gen(function* () {
+          memo.closed = true;
+
+          if (hosts.get(key) === memo) hosts.delete(key);
+
+          yield* Scope.close(memo.lifetime, Exit.void);
+        }),
+      );
+
+      // The layer is built before any `acquire`: an instance that never handles
+      // a call still gets restarted when this fallback fires. `openAgent`
+      // repeats the check before open.
+      yield* Effect.tryPromise({
+        try: () => enqueueAlarm(memo, () => writeFallback(platform.alarm, alarmClock())),
+        catch: (cause) => platform.errors.start("could not arm a fallback wakeup", cause),
+      });
+
+      return AgentHost.of({
+        kind: platform.kind,
+        acquire: (config) => acquire(memo, platform, config),
+        arm: armRunning(memo, platform),
+      });
+    }),
+  );
+
+/**
+ * What an instance's `alarm()` delegates to: re-arm from the memoized host's
+ * current wake, then resume work a lost instance left behind.
+ *
+ * The `platform` is the caller's, not the host's: an alarm runs in its own
+ * event context, and the writes must use that context.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the instance key, its platform, and the config are the whole input; a pipeable form would pick one arbitrarily.
+export const agentAlarm = <Key extends object>(
+  key: Key,
+  platform: AgentHostPlatform,
+  config: AgentConfig,
+): Effect.Effect<void, AgentStartError | AgentHostConflict | AgentRequestError> =>
+  Effect.gen(function* () {
+    const memo = hosts.get(key);
+
+    if (memo === undefined) {
+      return yield* platform.errors.missing();
+    }
+
+    if (memo.closed) {
+      return yield* platform.errors.closedHost();
+    }
+
+    const pending = memo.wakeFailure.value;
+
+    if (Option.isSome(pending)) {
+      memo.wakeFailure.value = Option.none();
+
+      return yield* pending.value;
+    }
+
+    const started = yield* acquire(memo, platform, config);
+
+    const wake = yield* Effect.try({
+      try: () => started.harness.wake(),
+      catch: platform.errors.wake,
+    });
+
+    // Arm the recovery heartbeat before `resume()` can start work: the spec
+    // requires a host call that can make an idle Session active to hand the
+    // next wakeup to the platform first, because `onWake` runs after the commit
+    // and is not awaited. An early alarm is harmless; a missing one strands the
+    // work its eviction cut off.
+    yield* Effect.tryPromise({
+      try: () =>
+        enqueueAlarm(memo, () =>
+          writeAlarm(platform.alarm, { ...wake, active: true }, alarmClock()),
+        ),
+      catch: platform.errors.alarm,
+    });
+
+    yield* Effect.try({
+      try: () => started.harness.resume(),
+      catch: platform.errors.resume,
+    });
+
+    // `resume()` can leave the pre-resume heartbeat armed with nothing to do:
+    // `onWake` reports only a changed wake, and an idle resume changes nothing.
+    // Settle the schedule to the wake after the call, deleting it when work is
+    // done.
+    yield* Effect.tryPromise({
+      try: () =>
+        enqueueAlarm(memo, () => writeAlarm(platform.alarm, started.harness.wake(), alarmClock())),
+      catch: platform.errors.alarm,
+    });
+  });

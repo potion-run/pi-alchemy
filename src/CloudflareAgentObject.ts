@@ -1,14 +1,19 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import type { AgentDefinition } from "./Agent.ts";
 import type { AgentConfig, AgentDefinitionRef } from "./AgentHost.ts";
-import { type AgentObjectState, CloudflareAgentSession } from "./Cloudflare.ts";
 import {
-  hibernatingAgentLive,
+  agentObject,
+  type AgentObjectCore,
+  type AgentObjectOptions,
+  type AgentObjectRuntime,
+} from "./AgentObject.ts";
+import type { AgentSession } from "./AgentSession.ts";
+import { CloudflareAgentSession, type AgentObjectState } from "./Cloudflare.ts";
+import {
+  cloudflareAgentSockets,
   type CloudflareAgentLiveState,
-  type HibernatingAgentLive,
   type HibernatingAgentLiveOptions,
   type RawWebSocket,
 } from "./CloudflareAgentLive.ts";
@@ -33,7 +38,7 @@ export type CloudflareAgentObjectConfig<Env> = (
 /** The session and bindings an app's fetch handler receives. */
 export interface CloudflareAgentObjectRoute<Env> {
   readonly env: Env;
-  readonly session: CloudflareAgentSession;
+  readonly session: AgentSession;
 }
 
 /** An app's request handler; a class that needs no HTTP surface omits it and answers 404. */
@@ -83,8 +88,8 @@ export interface CloudflareAgentObjectInstance<Env> {
   readonly ctx: CloudflareAgentObjectContext;
   readonly env: Env;
   /** Opens in the constructor's `blockConcurrencyWhile`; rejects if the host fails to start. */
-  readonly session: Promise<CloudflareAgentSession>;
-  /** Delegates to `CloudflareAgentSession.alarm`. */
+  readonly session: Promise<AgentSession>;
+  /** Delegates to the shared object's alarm handler. */
   alarm(): Promise<void>;
   /** The app's `fetch` handler, or 404. */
   fetch(request: Request): Promise<Response>;
@@ -105,21 +110,49 @@ const resolvedConfig = (definition: AgentDefinition, config: AgentConfig): Agent
   definition: definitionRef(definition),
 });
 
-const withHarnessClosed = <Env>(options: CloudflareAgentObjectOptions<Env>) =>
-  options.onHarnessClosed === undefined
-    ? (end: SessionEnd, context: CloudflareAgentObjectHarnessClosed<Env>) => {
-        if (end.kind !== "failed") return;
+const coreOptions = <Env>(
+  ctx: CloudflareAgentObjectContext,
+  env: Env,
+  options: CloudflareAgentObjectOptions<Env>,
+): AgentObjectOptions => {
+  const core: AgentObjectOptions = {};
 
-        context.abort("Harness failed");
-      }
-    : options.onHarnessClosed;
+  if (options.live !== undefined) core.live = options.live;
+
+  const fetch = options.fetch;
+
+  if (fetch !== undefined) core.fetch = (request, session) => fetch(request, { env, session });
+
+  const closed = options.onHarnessClosed;
+
+  if (closed !== undefined) {
+    core.onHarnessClosed = (end) =>
+      closed(end, {
+        env,
+        abort: (reason) => ctx.abort?.(reason),
+      });
+  }
+
+  return core;
+};
+
+const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => ({
+  // SAFETY: a live route asks for the hibernating WebSocket API, which a workerd Durable Object state provides. A class that never sets `live` never reads it.
+  sockets: cloudflareAgentSockets(ctx as CloudflareAgentObjectContext & CloudflareAgentLiveState),
+  open: (config) => CloudflareAgentSession(ctx, config),
+  abort: (reason) => ctx.abort?.(reason),
+});
 
 /**
  * The whole Durable Object ceremony in one class factory: resolve the agent's
- * config from `env`, open `CloudflareAgentSession` inside the constructor's
+ * config from `env`, open the shared agent object inside the constructor's
  * `blockConcurrencyWhile`, keep the scope for the object's lifetime, delegate
- * `alarm()` to the session, and reset the object when the Harness ends
- * `failed`.
+ * `alarm()` to it, and reset the object when the Harness ends `failed`.
+ *
+ * The behavior is the shared {@link agentObject} in `AgentObject.ts`; this
+ * factory adapts Cloudflare's constructor and handler shape
+ * (`blockConcurrencyWhile`, `fetch`, `alarm`, `webSocket*`). Its Rivet peer is
+ * `RivetAgentObject`.
  *
  * The `env` type argument is explicit because the factory has no other place
  * to read it from; everything else is inferred.
@@ -152,144 +185,70 @@ const withHarnessClosed = <Env>(options: CloudflareAgentObjectOptions<Env>) =>
 export const CloudflareAgentObject = <Env, const Name extends string = string>(
   definition: AgentDefinition<Name>,
   options: CloudflareAgentObjectOptions<Env> = {},
-): CloudflareAgentObjectClass<Env> => {
-  const onHarnessClosed = withHarnessClosed(options);
-
-  return class {
+): CloudflareAgentObjectClass<Env> =>
+  class {
     readonly ctx: CloudflareAgentObjectContext;
     readonly env: Env;
-    readonly #ready: Promise<CloudflareAgentSession>;
-    readonly #live = { value: Option.none<HibernatingAgentLive>() };
+    readonly #core: Promise<AgentObjectCore>;
 
     constructor(ctx: CloudflareAgentObjectContext, env: Env) {
       this.ctx = ctx;
       this.env = env;
-      this.#ready = ctx.blockConcurrencyWhile(() => this.#start(ctx, env));
 
-      // A failed Harness has no caller to fail. Reset the object so the next
-      // event reopens it from committed storage. `closed` also settles on a
-      // normal close; only a failure is a platform reset.
-      void this.#ready
-        .then(
-          (session) => session.agent.harness.closed,
-          () => undefined,
-        )
-        .then((end) => {
-          if (end === undefined) return;
+      const chosen = options.config?.(env) ?? definition.config;
+      const config = Effect.isEffect(chosen) ? chosen : Effect.succeed(chosen);
+      const resolved = Effect.map(config, (value) => resolvedConfig(definition, value));
 
-          onHarnessClosed(end, {
-            env: this.env,
-            abort: (reason) => this.ctx.abort?.(reason),
-          });
-        });
+      // The scope lives with the object: the Harness is closed by the platform's
+      // teardown, never by a request.
+      const scope = Scope.makeUnsafe();
+
+      this.#core = ctx.blockConcurrencyWhile(() =>
+        // oxlint-disable-next-line enfect/effect-run-in-body -- the object constructor's `blockConcurrencyWhile` callback is the platform boundary; workerd will not await an Effect, so the object is run to a promise here.
+        Effect.runPromise(
+          Effect.flatMap(resolved, (value) =>
+            agentObject(value, coreOptions(ctx, env, options), coreRuntime(ctx)),
+          ).pipe(Scope.provide(scope)),
+        ),
+      );
     }
 
-    get session(): Promise<CloudflareAgentSession> {
-      return this.#ready;
+    get session(): Promise<AgentSession> {
+      return this.#core.then((core) => core.session);
     }
 
     alarm(): Promise<void> {
-      // The session owns the object's single alarm; a second owner here would
-      // overwrite the wake this one commits.
-      return this.#ready.then((session) =>
+      return this.#core.then((core) =>
         // oxlint-disable-next-line enfect/effect-run-in-body -- a Durable Object's `alarm()` is the platform boundary: workerd calls a promise handler and owns no Effect runtime, so this is where the Effect run belongs.
-        Effect.runPromise(session.alarm),
+        Effect.runPromise(core.alarm),
       );
     }
 
     fetch(request: Request): Promise<Response> {
-      return this.#ready.then((session) => {
-        const live = Option.getOrUndefined(this.#live.value);
-
-        if (live !== undefined && new URL(request.url).pathname === live.path) {
-          // oxlint-disable-next-line enfect/effect-run-in-body -- a Durable Object's `fetch` is the platform boundary; workerd calls a promise handler.
-          return Effect.runPromise(live.accept(request));
-        }
-
-        if (options.fetch === undefined) {
-          return new Response("Not found", { status: 404 });
-        }
-
-        return options.fetch(request, { env: this.env, session });
-      });
+      return this.#core.then((core) =>
+        // oxlint-disable-next-line enfect/effect-run-in-body -- a Durable Object's `fetch` is the platform boundary; workerd calls a promise handler.
+        Effect.runPromise(core.fetch(request)),
+      );
     }
 
     webSocketMessage(socket: RawWebSocket, message: string | ArrayBuffer): Promise<void> {
-      return this.#ready.then(() => {
-        const live = Option.getOrUndefined(this.#live.value);
-
-        if (live === undefined) return;
-
+      return this.#core.then((core) =>
         // oxlint-disable-next-line enfect/effect-run-in-body -- `webSocketMessage` is the platform boundary; workerd calls a promise handler.
-        return Effect.runPromise(live.message(socket, message));
-      });
+        Effect.runPromise(core.webSocketMessage(socket, message)),
+      );
     }
 
     webSocketClose(socket: RawWebSocket, code: number, reason: string): Promise<void> {
-      return this.#ready.then(() => {
-        const live = Option.getOrUndefined(this.#live.value);
-
-        if (live === undefined) return;
-
+      return this.#core.then((core) =>
         // oxlint-disable-next-line enfect/effect-run-in-body -- `webSocketClose` is the platform boundary; workerd calls a promise handler.
-        return Effect.runPromise(live.close(socket, code, reason));
-      });
+        Effect.runPromise(core.webSocketClose(socket, code, reason)),
+      );
     }
 
     webSocketError(socket: RawWebSocket, error: Error): Promise<void> {
-      return this.#ready.then(() => {
-        const live = Option.getOrUndefined(this.#live.value);
-
-        if (live === undefined) return;
-
+      return this.#core.then((core) =>
         // oxlint-disable-next-line enfect/effect-run-in-body -- `webSocketError` is the platform boundary; workerd calls a promise handler.
-        return Effect.runPromise(live.error(socket, error));
-      });
+        Effect.runPromise(core.webSocketError(socket, error)),
+      );
     }
-
-    readonly #start = (
-      ctx: CloudflareAgentObjectContext,
-      env: Env,
-    ): Promise<CloudflareAgentSession> =>
-      this.#open(ctx, env).then((session) => {
-        if (options.live === undefined) return session;
-
-        // SAFETY: `options.live` asks for the hibernating WebSocket API, which a workerd Durable Object state provides.
-        const state = ctx as CloudflareAgentObjectContext & CloudflareAgentLiveState;
-
-        return this.#openLive(session, state, options.live).then((live) => {
-          this.#live.value = Option.some(live);
-
-          return session;
-        });
-      });
-
-    readonly #openLive = (
-      session: CloudflareAgentSession,
-      ctx: CloudflareAgentLiveState,
-      live: HibernatingAgentLiveOptions,
-    ): Promise<HibernatingAgentLive> =>
-      // oxlint-disable-next-line enfect/effect-run-in-body -- the object constructor's `blockConcurrencyWhile` callback is the platform boundary; the scope below is owned by the object for its lifetime.
-      Effect.runPromise(
-        hibernatingAgentLive(session.agent, ctx, live).pipe(Scope.provide(Scope.makeUnsafe())),
-      );
-
-    readonly #open = (
-      ctx: CloudflareAgentObjectContext,
-      env: Env,
-    ): Promise<CloudflareAgentSession> => {
-      const chosen = options.config?.(env) ?? definition.config;
-
-      const config = Effect.isEffect(chosen) ? chosen : Effect.succeed(chosen);
-
-      const resolved = Effect.map(config, (value) => resolvedConfig(definition, value));
-
-      // oxlint-disable-next-line enfect/effect-run-in-body -- the object constructor's `blockConcurrencyWhile` callback is the platform boundary; workerd will not await an Effect, so the host must be run to a promise here. The scope below is owned by the object for its lifetime.
-      return Effect.runPromise(
-        Effect.flatMap(resolved, (value) =>
-          CloudflareAgentSession(ctx, value).pipe(Scope.provide(Scope.makeUnsafe())),
-        ),
-      );
-    };
   };
-};

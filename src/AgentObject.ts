@@ -1,0 +1,170 @@
+import type { SessionEnd } from "@earendil-works/pi-durable";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type * as Scope from "effect/Scope";
+import type { AgentConfig } from "./AgentHost.ts";
+import {
+  hibernatingAgentLive,
+  type AgentLiveSocket,
+  type AgentLiveSockets,
+  type HibernatingAgentLive,
+  type HibernatingAgentLiveOptions,
+} from "./AgentLive.ts";
+import type { AgentSession } from "./AgentSession.ts";
+import {
+  AgentLiveError,
+  type AgentHostConflict,
+  type AgentRequestError,
+  type AgentStartError,
+} from "./Errors.ts";
+
+/** Everything opening an object's session can fail with. */
+export type AgentObjectError =
+  | AgentStartError
+  | AgentHostConflict
+  | AgentRequestError
+  | AgentLiveError;
+
+/**
+ * What a platform supplies to serve one agent object: how to open its session,
+ * its live sockets, and its reset. The object ceremony below is shared by
+ * every host; a host only adapts its own constructor and handler shape.
+ */
+export interface AgentObjectRuntime<R = never> {
+  /** Open the object's session. The caller owns the scope the Harness lives in. */
+  readonly open: (
+    config: AgentConfig,
+  ) => Effect.Effect<AgentSession, AgentObjectError, Scope.Scope | R>;
+  /**
+   * The platform's live sockets. Omitted, an object asked for `live` fails at
+   * construction instead of silently serving no socket.
+   */
+  readonly sockets?: AgentLiveSockets;
+  /** The platform's reset for a failed Harness. Omitted, the failure is logged. */
+  readonly abort?: (reason?: string) => void;
+  /**
+   * The instance's alarm handler. Omitted, the session's. A host whose alarm
+   * runs in its own event context supplies an Effect that reads it then.
+   */
+  readonly alarm?: (config: AgentConfig) => Effect.Effect<void, AgentObjectError, R>;
+}
+
+/** What an app may add to an object. */
+export interface AgentObjectOptions {
+  /** The app's HTTP surface. Omitted, every request answers 404. */
+  fetch?: (request: Request, session: AgentSession) => Response | Promise<Response>;
+  /** Replaces the default failed-Harness policy (reset, or log when the host cannot reset). */
+  onHarnessClosed?: (end: SessionEnd, session: AgentSession) => void;
+  /** Serve the agent's live reads over a WebSocket at this path. */
+  live?: HibernatingAgentLiveOptions;
+}
+
+/** The handlers a platform constructor forwards to. */
+export interface AgentObjectCore<R = never> {
+  readonly session: AgentSession;
+  readonly alarm: Effect.Effect<void, AgentObjectError, R>;
+  readonly fetch: (request: Request) => Effect.Effect<Response>;
+  readonly webSocketMessage: (
+    socket: AgentLiveSocket,
+    message: string | ArrayBuffer | Uint8Array,
+  ) => Effect.Effect<void>;
+  readonly webSocketClose: (
+    socket: AgentLiveSocket,
+    code: number,
+    reason: string,
+  ) => Effect.Effect<void>;
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- the platform hands a socket failure over unparsed; this transport only closes the socket and never reads the value.
+  readonly webSocketError: (socket: AgentLiveSocket, error: unknown) => Effect.Effect<void>;
+}
+
+const liveUnavailable = () =>
+  AgentLiveError.make({
+    message:
+      "The agent object cannot serve live reads. This host provides no WebSocket surface. Fix: omit `live`, or open the object on a host with sockets (`CloudflareAgentObject` or `RivetAgentObject`).",
+    cause: new Error("No AgentLiveSockets for this host"),
+  });
+
+/**
+ * The whole object ceremony, independent of the platform's constructor shape:
+ * resolve the config, open the session, restore live sockets, route the
+ * lifecycle handlers, and apply the failed-Harness policy. A Durable Object
+ * class and a Rivet actor both return these handlers; only the scope and the
+ * platform adapter differ.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the config, options, and platform runtime are the whole input; a pipeable form would pick one arbitrarily.
+export const agentObject = <R = never>(
+  config: AgentConfig,
+  options: AgentObjectOptions,
+  runtime: AgentObjectRuntime<R>,
+): Effect.Effect<AgentObjectCore<R>, AgentObjectError, Scope.Scope | R> =>
+  Effect.gen(function* () {
+    const session = yield* runtime.open(config);
+
+    let live: Option.Option<HibernatingAgentLive> = Option.none();
+
+    if (options.live !== undefined) {
+      const sockets = runtime.sockets;
+
+      if (sockets === undefined) return yield* liveUnavailable();
+
+      const started = yield* hibernatingAgentLive(session.agent, sockets, options.live);
+      live = Option.some(started);
+    }
+
+    yield* Effect.forkScoped(
+      // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- `harness.closed` is a settled promise that never rejects; a rejection would be a Harness defect, not a caller-recoverable failure.
+      Effect.promise(() => session.agent.harness.closed).pipe(
+        Effect.flatMap((end) =>
+          Effect.suspend(() => {
+            if (options.onHarnessClosed !== undefined) {
+              options.onHarnessClosed(end, session);
+
+              return Effect.void;
+            }
+
+            if (end.kind !== "failed") return Effect.void;
+
+            if (runtime.abort !== undefined) {
+              runtime.abort("Harness failed");
+
+              return Effect.void;
+            }
+
+            return Effect.logError(
+              "The agent Harness failed and this host cannot reset its instance. Fix: replace `onHarnessClosed` to restart it, or let the platform restart the instance.",
+            );
+          }),
+        ),
+        Effect.ignoreCause,
+      ),
+    );
+
+    const current = Option.getOrUndefined(live);
+    const alarm = runtime.alarm?.(config) ?? session.alarm;
+
+    return {
+      session,
+      alarm,
+      fetch: (request) =>
+        Effect.gen(function* () {
+          const served = Option.getOrUndefined(live);
+
+          if (served !== undefined && new URL(request.url).pathname === served.path) {
+            return yield* served.accept(request);
+          }
+
+          const handler = options.fetch;
+
+          if (handler === undefined) return new Response("Not found", { status: 404 });
+
+          // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the app's handler is a platform boundary: a throw is a defect the platform reports, not a typed agent failure.
+          return yield* Effect.promise(() => Promise.resolve(handler(request, session)));
+        }),
+      webSocketMessage: (socket, message) =>
+        current === undefined ? Effect.void : current.message(socket, message),
+      webSocketClose: (socket, code, reason) =>
+        current === undefined ? Effect.void : current.close(socket, code, reason),
+      webSocketError: (socket, error) =>
+        current === undefined ? Effect.void : current.error(socket, error),
+    };
+  });

@@ -54,7 +54,10 @@ export {
   AgentHost,
   type AgentConfig,
   type AgentDefinitionRef,
+  type AgentHostAlarm,
+  type AgentHostErrors,
   type AgentHostKind,
+  type AgentHostPlatform,
   type AgentHostService,
   type RunningAgent,
 } from "./AgentHost.ts";
@@ -62,6 +65,7 @@ export {
 export {
   AgentApiConfigError,
   AgentHostConflict,
+  AgentLiveError,
   AgentModelError,
   AgentRequestError,
   AgentStartError,
@@ -72,6 +76,24 @@ export {
 } from "./Errors.ts";
 
 export { agentHttp } from "./Http.ts";
+
+export {
+  agentObject,
+  type AgentObjectCore,
+  type AgentObjectError,
+  type AgentObjectOptions,
+  type AgentObjectRuntime,
+} from "./AgentObject.ts";
+
+export {
+  hibernatingAgentLive,
+  type AgentLiveSocket,
+  type AgentLiveSockets,
+  type HibernatingAgentLive,
+  type HibernatingAgentLiveOptions,
+} from "./AgentLive.ts";
+
+export { agentSession, type AgentSession } from "./AgentSession.ts";
 
 export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
 

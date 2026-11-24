@@ -118,12 +118,28 @@ export class AgentApiConfigError extends Schema.TaggedError<
   cause: Schema.Defect(),
 }) {}
 
+/**
+ * The requested live-read surface cannot be served: this host has no
+ * WebSocket capability, so accepting `live` would silently publish no socket.
+ *
+ * Cloudflare Durable Objects and Rivet actors both provide one; a host that
+ * does not must omit `live` or reject at construction.
+ */
+export class AgentLiveError extends Schema.TaggedError<
+  AgentLiveError,
+  { readonly brand: unique symbol }
+>()("AgentLiveError", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
 /** Every failure this package can produce. */
 export type AgentError =
   | AgentStartError
   | AgentHostConflict
   | AgentRequestError
   | AgentApiConfigError
+  | AgentLiveError
   | SandboxEnvError
   | AgentModelError
   | AgentToolkitError

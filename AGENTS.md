@@ -10,7 +10,7 @@ populates the mirrors).
 
 ## The seam
 
-Two halves, and every change lands in one of them:
+Two halves, joined by a shared host kernel; every change lands in one of them:
 
 - **`PiDurable(options)`** (`src/PiDurable.ts`) — reads the ambient `AgentHost`,
   acquires the conversation's Harness, returns a typed handle. Owns no process,
@@ -26,6 +26,15 @@ one canonical `make`, so each host module (`MemoryHost`, `Cloudflare`) carries
 its own `require-service-make-layer` disable, naming the process state its
 layer closes over. Anywhere else, give the service a `make` and a static
 layer.
+
+The host kernel is shared, like alchemy's `Domain`:
+`agentHostLayer(key, platform)` owns memoization, wake ordering, and the
+fallback alarm; `AgentSession` opens one session and its single alarm;
+`agentObject` owns the live handlers and the failed-Harness policy; and
+`hibernatingAgentLive` is the transport. Each platform supplies an
+`AgentHostPlatform` (storage, alarm, reset) and `AgentLiveSockets` (accept,
+list, attachments); the Cloudflare and Rivet modules only adapt their
+constructor shape. Do not re-implement any of that per host.
 
 ## The gate
 
@@ -61,8 +70,10 @@ has not run: `pnpm install`.
   `Protocol.ts` holds the wire schemas `agentHttp` and `AgentApi` share.
   Platform surfaces stay out of the barrel and ship from subpaths:
   `Cloudflare.ts`, `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`,
-  `Rivet.ts`, `AgentWebSocket.ts`, `AgentCli.ts`, `AgentMcp.ts`,
-  `AgentHttpApi.ts`.
+  `Rivet.ts`, `RivetAgentObject.ts`, `AgentWebSocket.ts`, `AgentCli.ts`,
+  `AgentMcp.ts`, `AgentHttpApi.ts`. The shared object core is neutral and stays
+  in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
+  `AgentLive.ts`.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
@@ -82,10 +93,14 @@ has not run: `pnpm install`.
 - `examples/cloudflare-object/` — the minimal Cloudflare deployment:
   `CloudflareAgentObject` and `CloudflareAgentWorker`, a Workerd test, and no
   React. It has its own install, typecheck, and test suite.
+- `examples/rivet-object/` — the same shared object behind
+  `RivetAgentObject`, driven by a fake actor activation over `node:sqlite`, so
+  the peer is proved without a pool. It has its own install, typecheck, and
+  test suite.
 - `examples/` — the ladder: `hello-agent`, `domain-tools`, `agent-mcp`,
-  `agent-of-agents`, `cloudflare-object`, and `cloudflare-chat`. Each has its own
-  install, typecheck, and test suite; the root gate only formats them. See
-  `examples/README.md` for what each proves.
+  `agent-of-agents`, `cloudflare-object`, `cloudflare-chat`, and
+  `rivet-object`. Each has its own install, typecheck, and test suite; the root
+  gate only formats them. See `examples/README.md` for what each proves.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API.
 - `quint/` — the `AgentHostSeam` formal model of the Cloudflare host, its
   `quint test` suite, and the honest record in `quint/README.md`. Outside the
@@ -115,10 +130,12 @@ has not run: `pnpm install`.
 - **Two callers, one Harness.** `acquire` is memoized for the host's lifetime;
   a host that opens a fresh Harness per call loses the conversation. The
   `shares one conversation` test pins it.
-- **Hibernating sockets are rebuilt, not remembered.** Accept with
-  `ctx.acceptWebSocket`, keep only a small schema-versioned attachment, and
-  rebuild the RPC server and its socket registry on wake. In-memory socket maps
-  do not survive hibernation.
+- **Hibernating sockets are rebuilt, not remembered.** The transport asks
+  `AgentLiveSockets` to accept (Cloudflare's `ctx.acceptWebSocket`, Rivet's
+  gateway upgrade), keeps only a small schema-versioned attachment, and rebuilds
+  the RPC server and its socket registry from `all()` on wake. In-memory socket
+  maps do not survive hibernation, and a host without sockets rejects `live`
+  with `AgentLiveError` instead of silently serving none.
 - **One alarm owner.** A host that runs on a Durable Object or a Rivet actor
   arms the platform's single alarm from `onWake`. An object that also schedules
   through alchemy's `makeCallback` or `scheduleEvent` belongs to one of them,

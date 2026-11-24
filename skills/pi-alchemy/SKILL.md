@@ -1,6 +1,6 @@
 ---
 name: pi-alchemy
-description: Host a pi-durable agent behind alchemy-shaped Effect layers, publish it as a typed Api, and drive it from an alchemy frontend. Use when wiring PiDurable, AgentHost, CloudflareHost/CloudflareAlarm, CloudflareAgentWorker, AgentApi, AgentClient, or Registry.fromToolkit/fromRpcGroup, or when a browser, MCP server, CLI, or another Worker needs to reach an agent.
+description: Host a pi-durable agent behind alchemy-shaped Effect layers, publish it as a typed Api, and drive it from an alchemy frontend. Use when wiring PiDurable, AgentHost, CloudflareAgentObject, RivetAgentObject, CloudflareAgentWorker, AgentApi, AgentClient, or Registry.fromToolkit/fromRpcGroup, or when a browser, MCP server, CLI, or another Worker needs to reach an agent.
 ---
 
 # Building an agent with pi-alchemy
@@ -9,7 +9,7 @@ description: Host a pi-durable agent behind alchemy-shaped Effect layers, publis
 
 - **The definition**: `Agent.define("Assistant", { models, registry, ... })` names what the agent is, with no platform import. `Agent.layer(Assistant)` acquires it once for a layer's lifetime and exposes it as `AgentRuntime`.
 - **The seam**: `PiDurable(definition | options)` reads the ambient `AgentHost`, acquires the conversation's Harness, and returns an `AgentHandle`. It owns no process, storage, or transport.
-- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, definition)` for a Durable Object, and `RivetHost` / `RivetAgentSession(definition)` / `RivetAlarm(definition)` for a Rivet actor. A host opens storage, wires `onWake`, and closes the Harness when its scope closes.
+- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, definition)` for a Durable Object, and `RivetHost` / `RivetAgentSession(definition)` / `RivetAlarm(definition)` for a Rivet actor. A host opens storage, wires `onWake`, and closes the Harness when its scope closes. The object ceremony is shared: `AgentSession` opens one session and its single alarm, `agentObject` owns the handlers and failed-Harness policy, and `hibernatingAgentLive` is the socket transport. A platform supplies `AgentHostPlatform` and `AgentLiveSockets`; do not re-implement the ceremony per host.
 
 Do not open a second `Harness` beside the host's. One host, one conversation, one alarm owner. One host also serves one definition: a second, different definition fails with `AgentHostConflict`, because the registry and settings are Harness-wide.
 
@@ -19,12 +19,12 @@ Do not open a second `Harness` beside the host's. One host, one conversation, on
 | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A test or local script      | `MemoryHost()`                                                                                                                                                                      |
 | A Cloudflare Durable Object | `CloudflareAgentObject(Assistant, { config, fetch, live? })` (preferred), or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
-| A Rivet actor               | `RivetAgentSession(Assistant)` (preferred), or `RivetHost` + `RivetAlarm(Assistant)`                                                                                                |
+| A Rivet actor               | `RivetAgentObject(Assistant, { methods, fetch, live? })` (preferred), or `RivetAgentSession(Assistant)`, or `RivetHost` + `RivetAlarm(Assistant)`                                   |
 | A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                                   |
 
 `CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies only `config(env)` and `fetch`. `live: { path }` adds hibernating WebSocket live reads: it accepts with `ctx.acceptWebSocket`, routes `webSocketMessage`/`Close`/`Error` into the Effect RPC server, and restores sockets from attachments after a wake. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
 
-On Rivet, `RivetHost` is a layer value because the actor state is ambient; `RivetAgentSession(Assistant)` opens the whole ceremony in a scope, and `RivetAlarm(Assistant)` mirrors the Cloudflare alarm. Keep `@alchemy.run/rivet` out of the root import: ship from `/Rivet`.
+On Rivet, `RivetAgentObject(Assistant, options)` returns the actor record for `Rivet.DurableObject(id, props, RivetAgentObject(Assistant))`; it runs the same `agentObject` as `CloudflareAgentObject` and only changes the constructor shape. It has no instance reset, so an app that recovers a failed Harness supplies `onHarnessClosed`. `RivetHost` is a layer value because the actor state is ambient; `RivetAgentSession(Assistant)` opens the whole ceremony in a scope, and `RivetAlarm(Assistant)` mirrors the Cloudflare alarm. Keep `@alchemy.run/rivet` out of the root import: ship from `/Rivet` or `/RivetAgentObject`.
 
 ```ts
 const Assistant = Agent.define("Assistant", { models });
@@ -133,11 +133,16 @@ const AssistantObject = CloudflareAgentObject(Assistant, {
   live: { path: "/api/agent/live" },
 });
 
+// Rivet: the same live route, accepted through the control plane's gateway.
+const AssistantActor = RivetAgentObject(Assistant, {
+  live: { path: "/api/agent/live" },
+});
+
 // Node or a custom HTTP server: the direct socket route.
 const live = agentWebSocketHandler(agent, { path: "/api/agent/live" });
 ```
 
-The client is `agentWebSocketClient("wss://app.example/api/agent/live")`, and `resumableConversation` reconnects it from the newest entry id it saw in a snapshot. A plain request is answered 426; a fetch-only host that cannot hand over the socket answers 501. `CloudflareAgentObject` is the hibernating path: its sockets survive eviction and the Harness reopens on wake.
+The client is `agentWebSocketClient("wss://app.example/api/agent/live")`, and `resumableConversation` reconnects it from the newest entry id it saw in a snapshot. A plain request is answered 426; a fetch-only host that cannot hand over the socket answers 501. `CloudflareAgentObject` is the hibernating path: its sockets survive eviction and the Harness reopens on wake. `RivetAgentObject` serves the same route through the gateway; the actor stays awake while a socket is open, so there is no hibernation to survive, and reconnect is the restart path.
 
 ## CLI and MCP
 

@@ -17,15 +17,18 @@ import {
   type TaskId,
 } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Agent from "../src/Agent.ts";
 import type { AgentHost } from "../src/AgentHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 import { RivetAgentSession, RivetAlarm, RivetHost } from "../src/Rivet.ts";
+import { RivetAgentObject } from "../src/RivetAgentObject.ts";
 
 const models = createModels();
 
@@ -398,6 +401,57 @@ describe("RivetHost", () => {
 
       expect(failure._tag).toBe("AgentStartError");
       expect(failure.message).toContain("RivetHost");
+    }),
+  );
+});
+
+describe("RivetAgentObject", () => {
+  it.effect("opens one session and serves the actor's methods and fetch", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+
+      const build = yield* RivetAgentObject(Assistant, {
+        methods: (session) => ({
+          note: (text: string) =>
+            session.agent.submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text } },
+            }),
+          entries: () => session.agent.entries(),
+        }),
+        fetch: (request) => Response.json({ path: new URL(request.url).pathname }),
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const record = yield* Effect.provideService(build, DurableObjectState, actor.state);
+
+          yield* record.note("runtime");
+
+          const entries = yield* record.entries();
+
+          expect(entries[0]?.kind).toBe("app.note");
+          expect(entries[0]?.data).toStrictEqual({ text: "runtime" });
+
+          if (record.fetch === undefined) throw new Error("the object served no fetch");
+
+          const response = yield* record.fetch.pipe(
+            Effect.provideService(
+              HttpServerRequest.HttpServerRequest,
+              HttpServerRequest.fromWeb(new Request("https://agent.test/ping")),
+            ),
+            Effect.provideService(DurableObjectState, actor.state),
+          );
+
+          expect(response.status).toBe(200);
+
+          if (record.alarm === undefined) throw new Error("the object served no alarm");
+
+          // The actor runtime provides the state to every handler; the test does the
+          // same for the alarm call.
+          yield* record.alarm().pipe(Effect.provideService(DurableObjectState, actor.state));
+        }),
+      ).pipe(Effect.provide(RuntimeContext.phantom));
     }),
   );
 });

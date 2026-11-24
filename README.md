@@ -23,6 +23,13 @@ Two halves, the same seam alchemy uses for its own integrations:
   it on a Rivet actor the same way. Hosts stay a `Layer.provide`, never a
   `provider` option: the constructor inputs and deploy declarations differ per
   platform.
+- **`AgentSession` / `agentObject` / `hibernatingAgentLive`** — the shared
+  ceremony behind both object hosts. `AgentSession` opens one session per
+  platform instance and owns its single alarm; `agentObject` adds the live
+  socket handlers and the failed-Harness policy; `hibernatingAgentLive` is the
+  transport. A host supplies an `AgentHostPlatform` (storage, alarm, reset) and
+  `AgentLiveSockets` (accept, list, attachments), so Cloudflare and Rivet only
+  adapt their constructor shape.
 
 ## Status
 
@@ -94,12 +101,12 @@ Two halves, the same seam alchemy uses for its own integrations:
 - `CloudflareAgentSession(state, definition)` from `/Cloudflare` — opens the host,
   acquires the agent, and arms the object's single alarm in one scoped effect;
 - `CloudflareAgentObject(Assistant, options)` from `/CloudflareAgentObject` — the
-  Durable Object class itself: config from `env`, `CloudflareAgentSession` inside
-  `blockConcurrencyWhile`, the scope and alarm kept for the object's lifetime,
-  and a failed Harness resetting the object by default. The app supplies only
-  `fetch`. `live: { path }` adds hibernating WebSocket live reads: the object
-  accepts with `ctx.acceptWebSocket`, restores sockets from attachments after a
-  wake, and reopens the Harness only when it has work;
+  Durable Object class itself: config from `env`, the shared `agentObject`
+  inside `blockConcurrencyWhile`, the scope and alarm kept for the object's
+  lifetime, and a failed Harness resetting the object by default. The app
+  supplies only `fetch`. `live: { path }` adds hibernating WebSocket live reads:
+  the object accepts with `ctx.acceptWebSocket`, restores sockets from
+  attachments after a wake, and reopens the Harness only when it has work;
 - `agentWebSocketHandler(agent)` / `agentWebSocketClient(url)` /
   `serveAgentWebSocket(agent, socket)` from `/AgentWebSocket` — the stream
   surface over a WebSocket: `Conversation.watch`, `Activity.watch`, and
@@ -118,6 +125,12 @@ Two halves, the same seam alchemy uses for its own integrations:
   one memoized Harness per activation, one serialized alarm writer, and the
   same resume order as `CloudflareAlarm`. It ships from the subpath because
   `@alchemy.run/rivet` is an optional peer;
+- `RivetAgentObject(Assistant, options)` from `/RivetAgentObject` — the actor
+  record for `Rivet.DurableObject(id, props, RivetAgentObject(Assistant))`, with
+  the app's `methods`, `fetch`, and `live` path. It runs the same shared
+  `agentObject` as `CloudflareAgentObject`; the Rivet adapter accepts live reads
+  through the control plane's gateway and has no instance reset, so an app that
+  recovers a failed Harness supplies `onHarnessClosed`;
 - `agentHttpApi(group, { agent, expose })` from `/AgentHttpApi` — the same
   one-shot calls as a REST/OpenAPI facade over plain HTTP JSON, with typed
   status mapping and `authorize` preserved. Streams are rejected at
@@ -628,16 +641,18 @@ pnpm --dir examples/agent-mcp server
 pnpm --dir examples/agent-of-agents start
 pnpm --dir examples/cloudflare-object dev
 pnpm --dir examples/cloudflare-chat dev
+pnpm --dir examples/rivet-object test
 ```
 
 ## Why the barrel has no alchemy
 
 The root entry carries no optional peer. Modules that reach a platform ship
-from subpaths (`@potion.run/pi-alchemy/Cloudflare`, `/CloudflareAgentWorker`,
-`/AgentWorker`, `/E2B`, `/Daytona`, `/Domain`), so an Effect test that only
-needs `MemoryHost` never
-installs alchemy, and alchemy never installs into a runtime-only consumer. Same
-doctrine as alchemy's own optional-peer drivers.
+from subpaths (`@potion.run/pi-alchemy/Cloudflare`, `/CloudflareAgentObject`,
+`/CloudflareAgentWorker`, `/Rivet`, `/RivetAgentObject`, `/AgentWorker`,
+`/E2B`, `/Daytona`, `/Domain`), so an Effect test that only needs `MemoryHost`
+never installs alchemy, and alchemy never installs into a runtime-only
+consumer. `AgentObject` and `AgentLive` carry no peer, so the shared seam stays
+in the barrel. Same doctrine as alchemy's own optional-peer drivers.
 
 ## License
 
