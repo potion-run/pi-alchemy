@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+dist/
+.env*
+
+# Derived from ../../src/CloudflareAgentWorker.ts by vitest.config.ts.
+wrangler.test.jsonc

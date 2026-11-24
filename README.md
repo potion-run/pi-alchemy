@@ -697,9 +697,17 @@ Cloudflare deployment: `CloudflareAgentObject` for the Durable Object ceremony
 and `CloudflareAgentWorker` for the namespace, secret, and site. It has a real
 Workerd test, including eviction and SQLite recovery.
 
+[`examples/cloudflare-foldkit-chat`](./examples/cloudflare-foldkit-chat) is the
+same published `AgentApi` as a Foldkit client: `agentFoldkit(ChatApi)` gives the
+Commands and the folded conversation Subscription, `ChatApi.layerClientHttp` is
+the page's only transport, and `CloudflareAgentWorker` hosts the site and the
+object. It has no React and a Workerd test that submits through the Worker,
+evicts the object, and reads the note back.
+
 [`examples/`](./examples/README.md) is a ladder from the smallest definition to
 a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,
-`agent-of-agents`, `cloudflare-object`, and `cloudflare-chat`.
+`agent-of-agents`, `cloudflare-object`, `cloudflare-foldkit-chat`, and
+`cloudflare-chat`.
 
 [`examples/cloudflare-chat`](./examples/cloudflare-chat) is the
 [`pi-durable-cloudflare`](https://github.com/earendil-works/pi-durable-cloudflare)

@@ -101,9 +101,10 @@ has not run: `pnpm install`.
   the peer is proved without a pool. It has its own install, typecheck, and
   test suite.
 - `examples/` — the ladder: `hello-agent`, `domain-tools`, `agent-mcp`,
-  `agent-of-agents`, `cloudflare-object`, `cloudflare-chat`, and
-  `rivet-object`. Each has its own install, typecheck, and test suite; the root
-  gate only formats them. See `examples/README.md` for what each proves.
+  `agent-of-agents`, `cloudflare-object`, `cloudflare-foldkit-chat`,
+  `cloudflare-chat`, and `rivet-object`. Each has its own install, typecheck,
+  and test suite; the root gate only formats them. See `examples/README.md` for
+  what each proves.
 - `docs/` — the consumer testing guide and `docs/snippets/*.ts`, real modules
   typechecked by `pnpm check:snippets`; `GLOSSARY.md` is the one vocabulary.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
