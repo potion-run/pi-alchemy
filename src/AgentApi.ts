@@ -300,6 +300,33 @@ const FullAgentApi = RpcGroup.make(
 /** Every tag the full agent language publishes. */
 export type AgentApiTag = RpcGroup.Rpcs<typeof FullAgentApi>["_tag"];
 
+/**
+ * What each call does, for the surfaces that publish only a name: `AgentCli`'s
+ * subcommand help and `AgentMcp`'s tool descriptions. It lives beside the RPC
+ * declarations so a new call's description is added with the call.
+ */
+export const AgentApiDescriptions: Readonly<Record<AgentApiTag, string>> = {
+  Submit:
+    "Admit one submission. A `commandId` becomes the durable `requestId`, so a retry is idempotent.",
+  CreateConversation:
+    "Create an ownerless conversation. With a `commandId`, a retry returns the conversation the first call created.",
+  ForkConversation:
+    "Fork a conversation at one visible entry. With a `commandId`, a retry returns the fork the first call created.",
+  "Submission.status":
+    "Read the durable record of one submission, as a client renders its acknowledgement.",
+  "Submission.wait":
+    "Wait for one submission to settle across a host reopen, then return its record.",
+  "Agent.get": "Read a conversation's configured model, thinking level, and offered tools.",
+  "Conversation.watch": "Watch one conversation: a snapshot, then each committed change.",
+  "Conversation.configure":
+    "Change a conversation's stored model and thinking level. `null` clears a field; an absent field leaves it as it is.",
+  "Activity.watch": "Watch the live task graph of every conversation this host owns.",
+  "Entries.list": "List one page of a conversation's fork-aware history.",
+  "Conversations.list": "List every conversation this host owns, oldest first.",
+  "Conversations.watch":
+    "Watch the conversation list: a snapshot, then each committed conversation.",
+};
+
 export interface AgentApiSubsetOptions<Expose extends ReadonlyArray<AgentApiTag>> {
   /** The calls to publish. Nothing is exposed unless it is named. */
   readonly expose: Expose;
