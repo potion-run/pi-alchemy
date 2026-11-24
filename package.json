@@ -50,7 +50,7 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "build:package": "node scripts/build.ts",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types && pnpm check:snippets",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types && pnpm check:snippets && pnpm test",
     "fix": "oxlint -c oxlint.config.ts --fix && oxfmt",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
@@ -65,7 +65,9 @@
     "verify:seam": "quint typecheck quint/AgentHostSeam.qnt && quint typecheck quint/AgentHostSeamTest.qnt && quint run quint/AgentHostSeam.qnt --main=seam --max-steps 14 --max-samples 1000 --invariants memoizedHarness --invariants alarmTracksWake --invariants scopeOwnsHarness --witnesses twoCallersShareHarness --witnesses crashRecoveredByAlarm --witnesses scopeClosedReached --witnesses wakeRecommitted && quint test quint/AgentHostSeamTest.qnt",
     "vendor:agent-sources": "./scripts/vendor-agent-sources.sh",
     "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing && skills-npm",
-    "check:snippets": "tsrs -p docs/tsconfig.json"
+    "check:snippets": "tsrs -p docs/tsconfig.json",
+    "test:coverage": "vitest run --coverage --config vitest.coverage.config.ts",
+    "test:deploy": "vitest run --config vitest.deploy.config.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.0",
@@ -91,6 +93,7 @@
     "@oxlint/plugins": "1.94.0",
     "@types/node": "26.6.6",
     "@typescript-eslint/parser": "8.73.0",
+    "@vitest/coverage-v8": "5.1.1",
     "alchemy": "2.0.0-beta.87",
     "changelogen": "0.6.2",
     "effect": "4.1.4",

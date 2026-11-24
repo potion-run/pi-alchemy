@@ -28,6 +28,7 @@ import {
 } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
+import { apiConformance } from "./fixtures/ApiConformance.ts";
 
 const models = createModels();
 
@@ -526,5 +527,18 @@ describe("AgentApi", () => {
         expect(clearedLevel.thinkingLevel).toBe("off");
       }),
     );
+
+    for (const testCase of apiConformance()) {
+      it.effect(`over HTTP: ${testCase.name}`, () =>
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+          const { client, dispose } = yield* openClient(agent);
+
+          yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
+
+          yield* testCase.run({ client, root: agent.conversationId });
+        }),
+      );
+    }
   });
 });

@@ -11,6 +11,7 @@ import * as Stream from "effect/Stream";
 import { AgentApi } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
+import { apiConformance } from "./fixtures/ApiConformance.ts";
 
 const models = createModels();
 
@@ -96,6 +97,23 @@ describe("AgentApi.clientInProcess", () => {
         }),
       ),
     );
+  });
+});
+
+describe("AgentApi.clientInProcess conformance", () => {
+  it.layer(MemoryHost(), { buildPerTest: true })((it) => {
+    for (const testCase of apiConformance()) {
+      it.effect(testCase.name, () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const agent = yield* PiDurable({ models });
+            const client = yield* AgentApi.clientInProcess(agent);
+
+            yield* testCase.run({ client, root: agent.conversationId });
+          }),
+        ),
+      );
+    }
   });
 });
 

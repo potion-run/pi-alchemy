@@ -314,7 +314,7 @@ if (problems.length > 0) throw new Error(problems.map((p) => p.message).join("\n
 ```
 
 ```sh
-pnpm check     # lint, format, typecheck, typed diagnostics
+pnpm check     # lint, format, typecheck, typed diagnostics, doc snippets
 pnpm test      # a real Harness through MemoryHost
 pnpm build
 ```

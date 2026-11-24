@@ -58,6 +58,69 @@ conversation through `submitTo`/`entriesPage`. Declare `capabilities` only for a
 host that genuinely cannot express one; the suite exists to find the host that
 can and does not.
 
+## Run the same contract on every transport
+
+The published `AgentApi` is one language, so its behaviour must not depend on
+whether a call arrives in process, over HTTP, or over a WebSocket. Drive the
+same cases through each typed client and assert on what the client returns:
+
+- `AgentApi.clientInProcess(agent)` for a tool or another agent;
+- `AgentApi.clientHttp(url)` behind `agentApiHandler` for a Worker or server;
+- `agentWebSocketClient(url, …)` for a hibernating browser socket.
+
+The cases in `test/fixtures/ApiConformance.ts` are the reference: commit and
+read back a write, settle a submission idempotently, create and fork with a
+`commandId`, configure the conversation, map an unknown conversation to
+`AgentApiError`, and open a live read with a snapshot. A transport that passes
+only the first case has not implemented the language.
+
+## Restart a host over its own storage
+
+A durable host's central promise is that a new activation over the same storage
+serves the same conversation. The crash section below proves the seam ordering
+with failpoints; the host suites also reopen a real adapter:
+
+1. open the host in a scope and commit a write and a sleeping task;
+2. close the scope, which closes the Harness;
+3. build a fresh host over the same Durable Object state (or the same Rivet
+   actor database) and acquire again;
+4. assert the committed transcript is intact and the alarm is armed at or
+   before the committed sleep.
+
+`test/Cloudflare.test.ts` and `test/Rivet.test.ts` carry these cases.
+`test/CloudflareObject.runtime.test.ts` runs the same promise on Workerd: it
+commits, evicts the object, wakes it, and reads the pre-eviction transcript
+back. A restart that only shares a conversation id is not enough; the entries
+must be the ones the first activation committed.
+
+## Deploy the whole loop
+
+The fakes prove the host; only a deploy proves the packaging. `pnpm test:deploy`
+runs `alchemy deploy` on `test/deploy/fixtures/Stack.ts` (one
+`CloudflareAgentWorker`, the Api and live routes), calls the deployed Worker
+through the typed client, opens a live socket, and runs `alchemy destroy` for the
+scratch stage. It is opt-in: without `CLOUDFLARE_API_TOKEN`,
+`CLOUDFLARE_ACCOUNT_ID`, and `OPENAI_API_KEY` the suite is skipped. Passive calls
+never reach the model, so the OpenAI key only satisfies the Worker secret.
+
+```sh
+CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... OPENAI_API_KEY=... \
+  pnpm test:deploy
+```
+
+`PI_ALCHEMY_DEPLOY_STAGE` pins a stage, and `NO_DESTROY=1` keeps the deployed
+stack for inspection. The suite destroys the stage before deploying too, so an
+interrupted run is reclaimed. Keep the live set small: a deploy costs minutes and
+a real account.
+
+## Enforce a coverage floor
+
+`pnpm test:coverage` measures the Node suite and fails below the floor in
+`vitest.coverage.config.ts`. The Workerd suite runs in a different runtime and is
+not merged into the report, so the floor is about the shared kernel, the Api, the
+object core, and the sandbox adapters. Treat an uncovered branch in those modules
+as a missing case, not as a threshold to lower.
+
 ## Crash a host on purpose
 
 `HostFailpointLocations` names the seam steps where a process can die. A
