@@ -9,7 +9,7 @@ description: Host a pi-durable agent behind alchemy-shaped Effect layers, publis
 
 - **The definition**: `Agent.define("Assistant", { models, registry, ... })` names what the agent is, with no platform import. `Agent.layer(Assistant)` acquires it once for a layer's lifetime and exposes it as `AgentRuntime`.
 - **The seam**: `PiDurable(definition | options)` reads the ambient `AgentHost`, acquires the conversation's Harness, and returns an `AgentHandle`. It owns no process, storage, or transport.
-- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, definition)` for a Durable Object, and a Rivet actor when it lands. A host opens storage, wires `onWake`, and closes the Harness when its scope closes.
+- **The host**: `MemoryHost()` for tests, `CloudflareHost(state)` / `CloudflareAlarm(state, definition)` for a Durable Object, and `RivetHost` / `RivetAgentSession(definition)` / `RivetAlarm(definition)` for a Rivet actor. A host opens storage, wires `onWake`, and closes the Harness when its scope closes.
 
 Do not open a second `Harness` beside the host's. One host, one conversation, one alarm owner. One host also serves one definition: a second, different definition fails with `AgentHostConflict`, because the registry and settings are Harness-wide.
 

@@ -129,7 +129,8 @@ tracer for the RPC server and its handlers. `agentTelemetry({ tracer })` turns
 that tracer into the `HarnessOptions.telemetry` adapter the Harness needs, so
 durable admissions, phases, tools, and reports join the caller's trace;
 `PiDurable({ telemetry })`/`AgentConfig.telemetry` passes it through. The
-example still leaves it unset because it ships no adapter.
+example builds one OTLP tracer and shares it between `agentApiHandler` and
+`agentTelemetry`, so a click, its `Submit`, and the durable run are one trace.
 
 The Cloudflare host has a real-Workerd runtime test (`pnpm test:cloudflare`),
 including `CloudflareAgentObject`, and a Quint model of its seam
@@ -582,10 +583,9 @@ Telemetry is wired in the example, not in the package: the browser's OTLP
 tracer exports to `/api/telemetry/v1/traces`, the Worker relays each batch to
 the deployment's collector, and the Session passes a server tracer to
 `agentApiHandler`, so a browser span and the `Submit` handler it causes share
-the RPC trace context. The agent's own durable run and tool spans need
-pi-durable's `HarnessOptions.telemetry` adapter, which `PiDurable({ telemetry })`
-passes through; the example ships no adapter, so its durable work stays outside
-that trace.
+the RPC trace context. The agent's own durable run and tool spans use the same
+tracer through `agentTelemetry({ tracer, serviceName })`, so the durable work
+joins that trace too.
 
 ```sh
 pnpm install
