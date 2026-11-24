@@ -181,6 +181,6 @@ owner sign-off.
   `UPSTREAM.md` current.
 - Ask first: adding or changing a dependency or pin, changing the publish map or
   `files`, disabling a lint rule repo-wide, and adding a host that owns a new
-  kind of process (Rivet, or any platform beyond the landed Memory and
-  Cloudflare hosts).
+  kind of process (any platform beyond the landed Memory, Cloudflare, and Rivet
+  hosts).
 - Never: commit `.agent_sources/github.com/`, secrets, or generated `lib/`.
