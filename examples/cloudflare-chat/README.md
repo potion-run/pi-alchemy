@@ -79,7 +79,7 @@ imports the workspace package through its published export map.
   page renders its `AsyncResult` with `useAtom` instead of a hand-written
   loading flag.
 - [`src/client/`](./src/client/) — the React client. `usePiSession` reads through
-  `agentClient` (`Conversations.watch`, `resumableConversation`,
+  `ChatApi.clientHttp` (`Conversations.watch`, `resumableConversation`,
   `Activity.watch`, `Entries.list`), mutates through `makeAgentAtoms`
   (`Submit`, `CreateConversation`, `ForkConversation`), and opens the small
   presence `WebSocket` for typing. It applies view operations with
@@ -87,7 +87,7 @@ imports the workspace package through its published export map.
 
 ## Telemetry
 
-The browser runs one OTLP tracer (`src/client/telemetry.ts`): the `agentClient`
+The browser runs one OTLP tracer (`src/client/telemetry.ts`): the client's
 streams, the one-shot reads, and every atom mutation share it, so a click and
 its `Submit` RPC carry one trace id. Spans export as OTLP/JSON to the app's own
 origin, `POST /api/telemetry/v1/traces`, and `src/worker.ts` relays each batch

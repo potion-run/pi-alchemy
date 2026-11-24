@@ -209,7 +209,7 @@ const publishedOf = (
   for (const tag of expose) {
     if (streamTags.includes(tag)) {
       throw configError(
-        `The agent HTTP facade cannot publish "${tag}". It is a live read, and \`agentHttpApi\` publishes one-shot calls only; a stream has no single JSON body. Fix: use \`agentClient\` for live reads, or expose one of ${valid}.`,
+        `The agent HTTP facade cannot publish "${tag}". It is a live read, and \`agentHttpApi\` publishes one-shot calls only; a stream has no single JSON body. Fix: use \`AgentApi.client\` for live reads, or expose one of ${valid}.`,
       );
     }
 

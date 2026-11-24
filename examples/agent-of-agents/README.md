@@ -2,7 +2,7 @@
 
 A supervisor agent whose tools are another agent's published `AgentApi`. The
 worker has its own host and conversation; the supervisor reaches it through
-`Registry.fromRpcGroup` and `agentRpcClientInProcess`, exactly as it would reach
+`Registry.fromRpcGroup` and `AgentApi.clientInProcess`, exactly as it would reach
 a deployed agent over a network client.
 
 ```sh
@@ -24,7 +24,7 @@ The models are scripted, so this runs without an API key.
 
 - Two definitions, two hosts. The worker and the supervisor each open their own
   `MemoryHost` and conversation; one host never serves two definitions.
-- `agentRpcClientInProcess(worker)` is the same flat `AgentApi` client a network
+- `AgentApi.clientInProcess(worker)` is the same flat `AgentApi` client a network
   bridge uses. `Registry.fromRpcGroup` turns only the exposed calls into tools,
   so the supervisor cannot reach a call the app did not publish.
 - `Agent_Submit` and `Agent_Submission_wait` in the supervisor's transcript are
@@ -44,8 +44,8 @@ The models are scripted, so this runs without an API key.
 
 ## The network form
 
-The example uses `agentRpcClientInProcess` so it needs no server. For a worker
-in another process, replace it with `agentRpcClient(url)`; the `Registry.fromRpcGroup`
+The example uses `AgentApi.clientInProcess` so it needs no server. For a worker
+in another process, replace it with `AgentApi.clientHttp(url)`; the `Registry.fromRpcGroup`
 call and the supervisor definition stay the same. The client carries per-call
 headers, so the remote worker's `authorize` sees the supervisor's caller.
 

@@ -45,7 +45,7 @@ export interface AgentWebSocketOptions extends AgentApiOptions {
  */
 const notUpgrade = (): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.text(
-    "This route serves agent live reads over a WebSocket, not over HTTP. The request carried no `Upgrade: websocket`. Fix: call this route with a WebSocket client (`agentWebSocketClient(url)`), and send calls to `agentApiHandler`'s path with `agentClient(url)`.",
+    "This route serves agent live reads over a WebSocket, not over HTTP. The request carried no `Upgrade: websocket`. Fix: call this route with a WebSocket client (`agentWebSocketClient(url)`), and send calls to `agentApiHandler`'s path with `AgentApi.clientHttp(url)`.",
     { status: 426, headers: { Upgrade: UPGRADE_HEADER } },
   );
 
@@ -219,7 +219,7 @@ export interface AgentWebSocketClientOptions {
 /**
  * A typed `AgentClient` over one WebSocket to `agentWebSocketRoute`. Every call
  * in the group travels down that socket, so this is the live-read half of the
- * pair: watch a conversation here, and send its writes through `agentClient`'s
+ * pair: watch a conversation here, and send its writes through `AgentApi.clientHttp`'s
  * HTTP transport. It needs a `Scope`, because the client holds the socket for
  * its transport's lifetime:
  *
@@ -238,7 +238,7 @@ export interface AgentWebSocketClientOptions {
  * read. `resumableConversation` re-subscribes with `from` set to the newest
  * entry id it has seen, so a reconnect resumes instead of losing the window.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to, as `agentClient(url)` does; a pipeable form would have no self to pipe.
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to, as `agentApiHandler(agent)` binds the agent; a pipeable form would have no self to pipe.
 export const agentWebSocketClient = (
   url: string,
   options: AgentWebSocketClientOptions = {},

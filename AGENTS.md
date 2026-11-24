@@ -67,13 +67,15 @@ has not run: `pnpm install`.
 
 - `src/<PascalCase>.ts` — one concern per module, named for the thing it
   exports (`PiDurable.ts`, `Agent.ts`, `AgentHost.ts`, `AgentApi.ts`).
-  `Protocol.ts` holds the wire schemas `agentHttp` and `AgentApi` share.
+  `Protocol.ts` holds the wire schemas `AgentApi` publishes, and
+  `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it applies.
   Platform surfaces stay out of the barrel and ship from subpaths:
   `Cloudflare.ts`, `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`,
-  `Rivet.ts`, `RivetAgentObject.ts`, `AgentWebSocket.ts`, `AgentCli.ts`,
-  `AgentMcp.ts`, `AgentHttpApi.ts`. The shared object core is neutral and stays
+  `Rivet.ts`, `RivetAgentObject.ts`, `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
+  `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`. The shared object core is neutral and stays
   in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
-  `AgentLive.ts`.
+  `AgentLive.ts`, `MemoryAgentObject.ts`. `AgentStory.ts` and `Transcript.ts`
+  are the test vocabulary every example uses, so they ride in the barrel too.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs) stay out of the barrel and ship from subpaths, so
@@ -89,7 +91,7 @@ has not run: `pnpm install`.
   CLI, both over the same one-shot `AgentApi` calls.
 - `examples/agent-of-agents/` — a supervisor whose tools are another agent's
   published `AgentApi`, over `Registry.fromRpcGroup` and
-  `agentRpcClientInProcess`.
+  `AgentApi.clientInProcess`.
 - `examples/cloudflare-object/` — the minimal Cloudflare deployment:
   `CloudflareAgentObject` and `CloudflareAgentWorker`, a Workerd test, and no
   React. It has its own install, typecheck, and test suite.

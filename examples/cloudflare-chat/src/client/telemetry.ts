@@ -27,7 +27,7 @@ export const browserAtomRuntimeFactory: Atom.RuntimeFactory = Atom.context();
 browserAtomRuntimeFactory.addGlobalLayer(BrowserTelemetry);
 
 /**
- * The runtime for the client's hand-run effects (`agentClient` streams and
+ * The runtime for the client's hand-run effects (`ChatApi` streams and
  * one-shot reads), so their spans join the same trace as the atoms'.
  */
 export const browserManagedRuntime = ManagedRuntime.make(BrowserTelemetry);
