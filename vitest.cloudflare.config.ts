@@ -11,7 +11,7 @@ export default defineConfig({
     }),
   ],
   test: {
-    include: ["test/Cloudflare.runtime.test.ts"],
+    include: ["test/Cloudflare.runtime.test.ts", "test/CloudflareObject.runtime.test.ts"],
     fsModuleCache: false,
     testTimeout: 60_000,
     hookTimeout: 60_000,

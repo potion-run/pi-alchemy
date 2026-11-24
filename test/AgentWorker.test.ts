@@ -22,6 +22,7 @@ import {
   AGENT_WORKER_COMPATIBILITY_DATE,
   AGENT_WORKER_MODEL_LOCK_BINDING,
   AgentWorker,
+  agentWorkerMigration,
   agentWorkerProps,
   catalogFingerprint,
   type AgentWorkerDeployProps,
@@ -156,6 +157,35 @@ describe("agentWorkerProps", () => {
     });
 
     expect(Config.isConfig(props.env.OPENAI_API_KEY)).toBe(true);
+  });
+
+  it("binds one namespace per class and folds them into one migration", () => {
+    const options = {
+      main: "./src/worker.ts",
+      classes: [
+        { className: "Session", binding: "SESSIONS" },
+        { className: "Note", binding: "NOTES" },
+      ],
+    } as const;
+
+    const props = agentWorkerProps(options);
+
+    expect(props.env.SESSIONS).toStrictEqual({
+      kind: "Cloudflare.DurableObject",
+      name: "SESSIONS",
+      className: "Session",
+      storage: "sqlite",
+    });
+    expect(props.env.NOTES).toStrictEqual({
+      kind: "Cloudflare.DurableObject",
+      name: "NOTES",
+      className: "Note",
+      storage: "sqlite",
+    });
+    expect(agentWorkerMigration(options)).toStrictEqual({
+      tag: "v1",
+      new_sqlite_classes: ["Session", "Note"],
+    });
   });
 });
 
@@ -312,6 +342,127 @@ describe("AgentWorker", () => {
       expect(Records.keys(actions)).toStrictEqual([]);
     }).pipe(Effect.provideService(Stack, stack));
   });
+
+  it.effect("deploys several classes from one Worker and locks models once", () => {
+    const { stack, actions } = fakeStack();
+
+    return Effect.gen(function* () {
+      const props = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [
+          { className: "Session", binding: "SESSIONS" },
+          { className: "Note", binding: "NOTES" },
+        ],
+        models: modelsWithOpenAI(),
+        declare: declared,
+      });
+
+      expect(Records.keys(props.env).sort()).toStrictEqual([
+        AGENT_WORKER_MODEL_LOCK_BINDING,
+        "NOTES",
+        "SESSIONS",
+      ]);
+      expect(Output.isOutput(props.env[AGENT_WORKER_MODEL_LOCK_BINDING])).toBe(true);
+      expect(Records.keys(actions)).toStrictEqual(["AgentModelLock"]);
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses a mix of the single-class form and a classes list", () => {
+    const { stack } = fakeStack();
+
+    return Effect.gen(function* () {
+      const failure = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        className: "AgentObject",
+        classes: [{ className: "Other", binding: "OTHER" }],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentWorkerError");
+      expect(failure.message).toContain("not both");
+      expect(failure.message).toContain("Fix:");
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses an empty classes list", () => {
+    const { stack } = fakeStack();
+
+    return Effect.gen(function* () {
+      const failure = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentWorkerError");
+      expect(failure.message).toContain("empty");
+      expect(failure.message).toContain("Fix:");
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses duplicate class names and duplicate bindings", () => {
+    const { stack } = fakeStack();
+
+    return Effect.gen(function* () {
+      const duplicateClass = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [
+          { className: "Session", binding: "SESSIONS" },
+          { className: "Session", binding: "NOTES" },
+        ],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      const duplicateBinding = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [
+          { className: "Session", binding: "AGENT" },
+          { className: "Note", binding: "AGENT" },
+        ],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(duplicateClass.message).toContain("Session");
+      expect(duplicateClass.message).toContain("more than once");
+      expect(duplicateBinding.message).toContain("AGENT");
+      expect(duplicateBinding.message).toContain("more than one");
+    }).pipe(Effect.provideService(Stack, stack));
+  });
+
+  it.effect("refuses an invalid class name, binding, or reserved binding in a list", () => {
+    const { stack } = fakeStack();
+
+    return Effect.gen(function* () {
+      const invalidClass = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [{ className: "not a class", binding: "AGENT" }],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      const invalidBinding = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [{ className: "Session", binding: "1AGENT" }],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      const reserved = yield* AgentWorker("Agent", {
+        main: "./src/worker.ts",
+        classes: [{ className: "Session", binding: AGENT_WORKER_MODEL_LOCK_BINDING }],
+        validateModels: false,
+        declare: declared,
+      }).pipe(Effect.flip);
+
+      expect(invalidClass.message).toContain("not a class");
+      expect(invalidBinding.message).toContain("1AGENT");
+      expect(reserved.message).toContain(AGENT_WORKER_MODEL_LOCK_BINDING);
+    }).pipe(Effect.provideService(Stack, stack));
+  });
 });
 
 describe("CloudflareAgentWorker", () => {
@@ -347,6 +498,25 @@ describe("CloudflareAgentWorker", () => {
     expect(config.durable_objects.bindings[0]?.name).toBe("AGENT");
   });
 
+  it("derives every multi-class binding and one migration for the test config", () => {
+    const config = cloudflareWorkerTestConfig({
+      name: "pi-alchemy-agent-worker-test",
+      main: "./src/worker.ts",
+      classes: [
+        { className: "Session", binding: "SESSIONS" },
+        { className: "Note", binding: "NOTES" },
+      ],
+    });
+
+    expect(config.migrations).toStrictEqual([
+      { tag: "v1", new_sqlite_classes: ["Session", "Note"] },
+    ]);
+    expect(config.durable_objects.bindings).toStrictEqual([
+      { name: "SESSIONS", class_name: "Session" },
+      { name: "NOTES", class_name: "Note" },
+    ]);
+  });
+
   it("keeps the Durable Object class phantom off the runtime binding", () => {
     const props = agentWorkerProps({
       main: "./src/worker.ts",
@@ -378,6 +548,32 @@ describe("CloudflareAgentWorker", () => {
     type ChatEnv = CloudflareAgentEnv<typeof Chat>;
 
     expectTypeOf<ChatEnv["SESSIONS"]>().toEqualTypeOf<DurableObjectNamespace<Session>>();
+    expectTypeOf<ChatEnv["OPENAI_API_KEY"]>().toEqualTypeOf<string>();
+  });
+
+  it("types every namespace in a multi-class env through InferEnv", () => {
+    type Session = Rpc.DurableObjectBranded & {
+      ping(): string;
+    };
+
+    type Note = Rpc.DurableObjectBranded & {
+      note(text: string): string;
+    };
+
+    const Chat = CloudflareAgentWorker<{ SESSIONS: Session; NOTES: Note }>()("Chat", {
+      main: "./src/worker.ts",
+      classes: [
+        { className: "Session", binding: "SESSIONS" },
+        { className: "Note", binding: "NOTES" },
+      ],
+      secrets: { OPENAI_API_KEY: { value: "sk-test" } },
+      validateModels: false,
+    });
+
+    type ChatEnv = CloudflareAgentEnv<typeof Chat>;
+
+    expectTypeOf<ChatEnv["SESSIONS"]>().toEqualTypeOf<DurableObjectNamespace<Session>>();
+    expectTypeOf<ChatEnv["NOTES"]>().toEqualTypeOf<DurableObjectNamespace<Note>>();
     expectTypeOf<ChatEnv["OPENAI_API_KEY"]>().toEqualTypeOf<string>();
   });
 });

@@ -1,13 +1,17 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { HarnessOptions } from "@earendil-works/pi-durable";
+import * as Arr from "effect/Array";
 import type * as Config from "effect/Config";
 import type * as Redacted from "effect/Redacted";
 import {
   AGENT_WORKER_BINDING,
   AgentWorker,
+  agentWorkerClasses,
+  agentWorkerMigration,
   agentWorkerProps,
   type AgentDurableObjectBinding,
   type AgentSecret,
+  type AgentWorkerClass,
   type AgentWorkerProps,
   type AgentWorkerPropsOptions,
 } from "./AgentWorker.ts";
@@ -23,20 +27,28 @@ export type CloudflareAgentWorkerSecret =
 
 /**
  * The bindings a `CloudflareAgentWorker` deployment exposes in `env`, before
- * the provider normalizes them: the Durable Object namespace under the
- * caller's binding name and the provider secrets under their own keys.
+ * the provider normalizes them: one Durable Object namespace per declared
+ * class under its binding name and the provider secrets under their own keys.
  *
- * The binding carries the Durable Object class in the provider's `Shape`
- * key, which makes `Cloudflare.InferEnv` yield
- * `DurableObjectNamespace<DurableObject>` instead of an untyped namespace.
+ * A class list wins when present; otherwise the single-class `Binding` form is
+ * used, so `CloudflareAgentEnv<typeof Chat>` keeps its existing meaning. In the
+ * multi-class form `DurableObject` is a record keyed by binding (e.g.
+ * `{ SESSIONS: Session; NOTES: Note }`), or one shape every class shares.
  */
 export type CloudflareAgentWorkerBindings<
   DurableObject = unknown,
   Binding extends string = typeof AGENT_WORKER_BINDING,
   SecretKey extends string = never,
-> = {
-  readonly [K in Binding]: AgentDurableObjectBinding<DurableObject>;
-} & {
+  Classes extends ReadonlyArray<AgentWorkerClass> = readonly [],
+> = ([Classes[number]] extends [never]
+  ? {
+      readonly [K in Binding]: AgentDurableObjectBinding<DurableObject>;
+    }
+  : {
+      readonly [C in Classes[number] as C["binding"]]: AgentDurableObjectBinding<
+        C["binding"] extends keyof DurableObject ? DurableObject[C["binding"]] : DurableObject
+      >;
+    }) & {
   readonly [K in SecretKey]: CloudflareAgentWorkerSecret;
 };
 
@@ -62,9 +74,12 @@ export interface CloudflareAgentWorkerOptions<
   DurableObject = unknown,
   Binding extends string = typeof AGENT_WORKER_BINDING,
   SecretKey extends string = never,
-> extends Omit<AgentWorkerPropsOptions<DurableObject>, "binding" | "secrets"> {
-  /** The `env` key the Durable Object class is bound at. */
+  Classes extends ReadonlyArray<AgentWorkerClass> = readonly [],
+> extends Omit<AgentWorkerPropsOptions<DurableObject>, "binding" | "secrets" | "classes"> {
+  /** The `env` key the single Durable Object class is bound at. */
   readonly binding?: Binding;
+  /** One entry per Durable Object class, for a Worker hosting several agents. */
+  readonly classes?: Classes;
   /** Provider secrets bound as Worker secrets, keyed by the `env` name. */
   readonly secrets?: Readonly<Record<SecretKey, AgentSecret>>;
   /**
@@ -115,15 +130,19 @@ export const cloudflareWorkerTestConfig = (
   options: AgentWorkerPropsOptions & { readonly name: string },
 ): CloudflareWorkerTestConfig => {
   const props = agentWorkerProps(options);
-  const binding = options.binding ?? AGENT_WORKER_BINDING;
 
   return {
     name: options.name,
     main: props.main,
     compatibility_date: props.compatibility.date,
     compatibility_flags: props.compatibility.flags ?? [],
-    migrations: [{ tag: "v1", new_sqlite_classes: [options.className] }],
-    durable_objects: { bindings: [{ name: binding, class_name: options.className }] },
+    migrations: [agentWorkerMigration(options)],
+    durable_objects: {
+      bindings: Arr.map(agentWorkerClasses(options), (workerClass) => ({
+        name: workerClass.binding,
+        class_name: workerClass.className,
+      })),
+    },
   };
 };
 
@@ -162,25 +181,25 @@ export const CloudflareAgentWorker =
   <
     const Binding extends string = typeof AGENT_WORKER_BINDING,
     const SecretKey extends string = never,
+    const Classes extends ReadonlyArray<AgentWorkerClass> = readonly [],
   >(
     name: string,
-    options: CloudflareAgentWorkerOptions<DurableObject, Binding, SecretKey>,
+    options: CloudflareAgentWorkerOptions<DurableObject, Binding, SecretKey, Classes>,
   ) =>
     AgentWorker(name, {
       ...options,
       declare: (props: AgentWorkerProps<DurableObject>) =>
-        Cloudflare.Website.Vite<CloudflareAgentWorkerBindings<DurableObject, Binding, SecretKey>>(
-          name,
-          {
-            ...options.site,
-            main: props.main,
-            // SAFETY: `AgentWorker`'s env is provider-agnostic on purpose (this
-            // package imports no provider), and the preset builds the
-            // provider-shaped env under keys it owns: the binding name and the
-            // secret keys. This is the one place that narrows it; the app never
-            // casts.
-            env: props.env as never,
-            compatibility: props.compatibility,
-          },
-        ),
+        Cloudflare.Website.Vite<
+          CloudflareAgentWorkerBindings<DurableObject, Binding, SecretKey, Classes>
+        >(name, {
+          ...options.site,
+          main: props.main,
+          // SAFETY: `AgentWorker`'s env is provider-agnostic on purpose (this
+          // package imports no provider), and the preset builds the
+          // provider-shaped env under keys it owns: the binding name and the
+          // secret keys. This is the one place that narrows it; the app never
+          // casts.
+          env: props.env as never,
+          compatibility: props.compatibility,
+        }),
     });

@@ -1,12 +1,12 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "pi-alchemy-cloudflare-host-test",
-  "main": "test/fixtures/AgentObject.ts",
+  "main": "test/fixtures/AgentObjects.ts",
   "compatibility_date": "2026-11-09",
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["AgentObject"],
+      "new_sqlite_classes": ["AgentObject", "FactoryObject"],
     },
   ],
   "durable_objects": {
@@ -14,6 +14,10 @@
       {
         "name": "AGENT_OBJECT",
         "class_name": "AgentObject",
+      },
+      {
+        "name": "AGENT_FACTORY",
+        "class_name": "FactoryObject",
       },
     ],
   },

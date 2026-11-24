@@ -74,6 +74,18 @@ export interface AgentWorkerCompatibility {
   readonly flags?: string[];
 }
 
+/**
+ * One Durable Object class a multi-class Worker exports, and the `env` key its
+ * namespace is bound at. This is the pair `Cloudflare.DurableObject(binding,
+ * { className })` takes, kept structural so this module imports no provider.
+ */
+export interface AgentWorkerClass {
+  /** The exported Durable Object class name, e.g. `"AgentObject"`. */
+  readonly className: string;
+  /** The `env` key the class is bound at, e.g. `"AGENT"`. */
+  readonly binding: string;
+}
+
 /** What `agentWorkerProps` accepts: platform wiring, with no deploy and no Effect. */
 export interface AgentWorkerPropsOptions<DurableObject = unknown> {
   /**
@@ -90,10 +102,21 @@ export interface AgentWorkerPropsOptions<DurableObject = unknown> {
    * `fetch` handler.
    */
   readonly main: string;
-  /** The exported Durable Object class name, e.g. `"AgentObject"`. */
-  readonly className: string;
+  /**
+   * The exported Durable Object class name, e.g. `"AgentObject"`. This is the
+   * single-class form; pass `classes` instead to deploy several agents from
+   * one Worker, never both.
+   */
+  readonly className?: string;
   /** The `env` key the class is bound at. @default "AGENT" */
   readonly binding?: string;
+  /**
+   * One entry per Durable Object class the Worker exports, for a Worker that
+   * hosts several agents. The preset emits one namespace binding per entry and
+   * one `new_sqlite_classes` migration naming them all, the shape alchemy's
+   * Worker provider derives from the bindings.
+   */
+  readonly classes?: ReadonlyArray<AgentWorkerClass>;
   /** @default AGENT_WORKER_COMPATIBILITY_DATE */
   readonly compatibilityDate?: string;
   /** Extra Cloudflare compatibility flags, on top of alchemy's defaults. */
@@ -167,7 +190,46 @@ const resolveSettings = (settings: HarnessOptions["settings"]): Option.Option<Ha
     isSettingsReader(value) ? Option.fromNullishOr(value()) : Option.some(value),
   );
 
+/** One SQLite migration, the shape both Wrangler and alchemy's provider use. */
+export interface AgentWorkerMigration {
+  readonly tag: string;
+  readonly new_sqlite_classes: ReadonlyArray<string>;
+}
+
+/** The migration tag the preset pins; one Worker has one class migration. */
+export const AGENT_WORKER_MIGRATION_TAG = "v1";
+
 const assemblyError = (message: string): AgentWorkerError => AgentWorkerError.make({ message });
+
+const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
+
+const quoted = (values: ReadonlyArray<string>): string =>
+  Arr.join(
+    Arr.map(values, (value) => `"${value}"`),
+    ", ",
+  );
+
+const duplicates = (values: ReadonlyArray<string>): ReadonlyArray<string> =>
+  Arr.filter(Arr.dedupe(values), (value) => Arr.countBy(values, (other) => other === value) > 1);
+
+/**
+ * The classes a Worker hosts, normalized: the single-class form as a one-entry
+ * list, so every builder below walks one shape.
+ */
+export const agentWorkerClasses = <DurableObject = unknown>(
+  options: AgentWorkerPropsOptions<DurableObject>,
+): ReadonlyArray<AgentWorkerClass> =>
+  options.classes === undefined
+    ? [{ className: options.className ?? "", binding: options.binding ?? AGENT_WORKER_BINDING }]
+    : options.classes;
+
+/** The one migration every class in the Worker joins; the preset never emits one per class. */
+export const agentWorkerMigration = <DurableObject = unknown>(
+  options: AgentWorkerPropsOptions<DurableObject>,
+): AgentWorkerMigration => ({
+  tag: AGENT_WORKER_MIGRATION_TAG,
+  new_sqlite_classes: Arr.map(agentWorkerClasses(options), (workerClass) => workerClass.className),
+});
 
 const toSecret = (secret: ModelSecret): Redacted.Redacted<string> =>
   Redacted.isRedacted(secret) ? secret : Redacted.make(secret.value);
@@ -205,9 +267,96 @@ export const catalogFingerprint = (
   catalog: ReadonlyArray<string> = builtinCatalog(),
 ): Effect.Effect<string> => sha256Object({ catalog });
 
+const validateClasses = (options: AgentWorkerPropsOptions): Effect.Effect<void, AgentWorkerError> =>
+  Effect.gen(function* () {
+    if (
+      options.classes !== undefined &&
+      (options.className !== undefined || options.binding !== undefined)
+    ) {
+      return yield* assemblyError(
+        "AgentWorker was given both a single Durable Object class and a `classes` list. The preset would declare the single class twice or bind one namespace to two names, and Cloudflare takes one binding per class. Fix: pass either `className` (with an optional `binding`) or `classes`, not both, in `AgentWorker(...)`.",
+      );
+    }
+
+    if (options.classes === undefined && options.className === undefined) {
+      return yield* assemblyError(
+        'AgentWorker has no Durable Object class to deploy. Alchemy bundles the Worker from `main`, and the Worker must export at least one Durable Object class for the host to reach. Fix: pass `className: "AgentObject"` or `classes: [{ className: "AgentObject", binding: "AGENT" }]` in `AgentWorker(...)`.',
+      );
+    }
+
+    if (options.classes !== undefined && options.classes.length === 0) {
+      return yield* assemblyError(
+        "AgentWorker cannot deploy an empty `classes` list. A Worker with no Durable Object class would expose no agent and Cloudflare rejects a migration that names no class. Fix: list at least one `{ className, binding }` in `classes`.",
+      );
+    }
+
+    const classes = agentWorkerClasses(options);
+
+    const invalidClassNames = Arr.filter(
+      classes,
+      (workerClass) => !classNamePattern.test(workerClass.className),
+    );
+
+    if (invalidClassNames.length > 0) {
+      const names = quoted(Arr.map(invalidClassNames, (workerClass) => workerClass.className));
+
+      return yield* assemblyError(
+        `AgentWorker cannot export the Durable Object ${plural(invalidClassNames.length, "class", "classes")} ${names}. Class names must be JavaScript identifiers, because the deploy exports each class under that name. Fix: give every entry a \`className\` such as \`"AgentObject"\` in \`AgentWorker(...)\`.`,
+      );
+    }
+
+    const invalidBindings = Arr.filter(
+      classes,
+      (workerClass) => !bindingPattern.test(workerClass.binding),
+    );
+
+    if (invalidBindings.length > 0) {
+      const names = quoted(Arr.map(invalidBindings, (workerClass) => workerClass.binding));
+
+      return yield* assemblyError(
+        `AgentWorker cannot bind the Durable Object ${plural(invalidBindings.length, "class", "classes")} as ${names}. Binding names must match \`[A-Za-z][A-Za-z0-9_]*\`, because Cloudflare exposes them as \`env\` keys. Fix: give every entry a \`binding\` such as \`"AGENT"\` in \`AgentWorker(...)\`.`,
+      );
+    }
+
+    const reservedClasses = Arr.filter(
+      classes,
+      (workerClass) => workerClass.binding === AGENT_WORKER_MODEL_LOCK_BINDING,
+    );
+
+    if (reservedClasses.length > 0) {
+      return yield* assemblyError(
+        `AgentWorker cannot bind ${quoted(Arr.map(reservedClasses, (workerClass) => workerClass.className))} as \`${AGENT_WORKER_MODEL_LOCK_BINDING}\`. The preset binds the model lock's result at \`env.${AGENT_WORKER_MODEL_LOCK_BINDING}\`, so the deploy would replace the namespace with the lock's verdict. Fix: choose another binding than \`${AGENT_WORKER_MODEL_LOCK_BINDING}\` in \`AgentWorker(...)\`.`,
+      );
+    }
+
+    const repeatedClassNames = duplicates(Arr.map(classes, (workerClass) => workerClass.className));
+
+    if (repeatedClassNames.length > 0) {
+      return yield* assemblyError(
+        `AgentWorker cannot export the Durable Object ${plural(repeatedClassNames.length, "class", "classes")} ${quoted(repeatedClassNames)} more than once. One migration names each class once, and two entries for the same class would ask Cloudflare to declare it twice. Fix: remove the duplicate entries from \`classes\`.`,
+      );
+    }
+
+    const repeatedBindings = duplicates(Arr.map(classes, (workerClass) => workerClass.binding));
+
+    if (repeatedBindings.length > 0) {
+      return yield* assemblyError(
+        `AgentWorker cannot bind ${quoted(repeatedBindings)} to more than one Durable Object class. Cloudflare exposes one namespace per \`env\` key, so the second class would silently replace the first. Fix: give every entry in \`classes\` its own \`binding\`.`,
+      );
+    }
+  });
+
 const validateNames = (options: AgentWorkerPropsOptions): Effect.Effect<void, AgentWorkerError> =>
   Effect.gen(function* () {
-    const binding = options.binding ?? AGENT_WORKER_BINDING;
+    if (Str.trim(options.main).length === 0) {
+      return yield* assemblyError(
+        "AgentWorker has no entry module to deploy. Alchemy bundles the Worker from `main`, and the Durable Object class the app owns is exported from it. Fix: pass `main: import.meta.url` (or the path to the module that exports the class) in `AgentWorker(...)`.",
+      );
+    }
+
+    yield* validateClasses(options);
+
+    const bindings = Arr.map(agentWorkerClasses(options), (workerClass) => workerClass.binding);
 
     const invalidSecrets = Arr.filter(
       Records.keys(options.secrets ?? {}),
@@ -215,48 +364,18 @@ const validateNames = (options: AgentWorkerPropsOptions): Effect.Effect<void, Ag
     );
 
     const reservedSecrets = Arr.filter(Records.keys(options.secrets ?? {}), (key) =>
-      Arr.contains([binding, AGENT_WORKER_MODEL_LOCK_BINDING], key),
+      Arr.contains([...bindings, AGENT_WORKER_MODEL_LOCK_BINDING], key),
     );
-
-    if (Str.trim(options.main).length === 0) {
-      return yield* assemblyError(
-        "AgentWorker has no entry module to deploy. Alchemy bundles the Worker from `main`, and the Durable Object class the app owns is exported from it. Fix: pass `main: import.meta.url` (or the path to the module that exports the class) in `AgentWorker(...)`.",
-      );
-    }
-
-    if (!classNamePattern.test(options.className)) {
-      return yield* assemblyError(
-        `AgentWorker cannot export the Durable Object class "${options.className}". Class names must be JavaScript identifiers, because the deploy exports the class under that name. Fix: pass \`className: "AgentObject"\` (or another identifier) in \`AgentWorker(...)\`.`,
-      );
-    }
-
-    if (!bindingPattern.test(binding)) {
-      return yield* assemblyError(
-        `AgentWorker cannot bind the Durable Object as "${binding}". Binding names must match \`[A-Za-z][A-Za-z0-9_]*\`, because Cloudflare exposes them as \`env\` keys. Fix: pass \`binding: "AGENT"\` (or another identifier) in \`AgentWorker(...)\`.`,
-      );
-    }
-
-    if (binding === AGENT_WORKER_MODEL_LOCK_BINDING) {
-      return yield* assemblyError(
-        `AgentWorker cannot bind the Durable Object as "${binding}". The preset binds the model lock's result at \`env.${AGENT_WORKER_MODEL_LOCK_BINDING}\`, so the deploy would replace the namespace with the lock's verdict. Fix: pass \`binding: "AGENT"\` (or another name than \`${AGENT_WORKER_MODEL_LOCK_BINDING}\`) in \`AgentWorker(...)\`.`,
-      );
-    }
 
     if (invalidSecrets.length > 0) {
       return yield* assemblyError(
-        `AgentWorker cannot bind the secrets ${Arr.join(
-          Arr.map(invalidSecrets, (key) => `"${key}"`),
-          ", ",
-        )}. Secret names must match \`[A-Za-z][A-Za-z0-9_]*\`, because Cloudflare exposes them as \`env\` keys. Fix: rename the keys in \`AgentWorker({ secrets })\` so they are identifiers such as \`OPENAI_API_KEY\`.`,
+        `AgentWorker cannot bind the secrets ${quoted(invalidSecrets)}. Secret names must match \`[A-Za-z][A-Za-z0-9_]*\`, because Cloudflare exposes them as \`env\` keys. Fix: rename the keys in \`AgentWorker({ secrets })\` so they are identifiers such as \`OPENAI_API_KEY\`.`,
       );
     }
 
     if (reservedSecrets.length > 0) {
       return yield* assemblyError(
-        `AgentWorker cannot bind the secrets ${Arr.join(
-          Arr.map(reservedSecrets, (key) => `"${key}"`),
-          ", ",
-        )}. The preset owns \`${binding}\` for the Durable Object namespace and \`${AGENT_WORKER_MODEL_LOCK_BINDING}\` for the model lock, so a secret with either name would silently replace that binding. Fix: rename the secret in \`AgentWorker({ secrets })\`, for example \`OPENAI_API_KEY\`.`,
+        `AgentWorker cannot bind the secrets ${quoted(reservedSecrets)}. The preset owns ${quoted([...bindings, AGENT_WORKER_MODEL_LOCK_BINDING])} for the Durable Object namespaces and the model lock, so a secret with a matching name would silently replace that binding. Fix: rename the secret in \`AgentWorker({ secrets })\`, for example \`OPENAI_API_KEY\`.`,
       );
     }
   });
@@ -279,17 +398,26 @@ const missingModels = (): AgentWorkerError =>
 export const agentWorkerProps = <DurableObject = unknown>(
   options: AgentWorkerPropsOptions<DurableObject>,
 ): AgentWorkerProps<DurableObject> => {
-  const binding = options.binding ?? AGENT_WORKER_BINDING;
+  const durableObjectBindings = Records.fromEntries(
+    Arr.map(
+      agentWorkerClasses(options),
+      (workerClass) =>
+        [
+          workerClass.binding,
+          {
+            kind: "Cloudflare.DurableObject",
+            name: workerClass.binding,
+            className: workerClass.className,
+            storage: "sqlite",
+          },
+        ] as const,
+    ),
+  );
 
   return {
     main: options.main,
     env: {
-      [binding]: {
-        kind: "Cloudflare.DurableObject",
-        name: binding,
-        className: options.className,
-        storage: "sqlite",
-      },
+      ...durableObjectBindings,
       ...secretBindings<DurableObject>(options.secrets),
     },
     compatibility: compatibilityOf(options),
