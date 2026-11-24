@@ -797,10 +797,12 @@ CloudflareAgentWorker(..., {
 Status: delivered. `src/AgentWebSocket.ts` has the JSON socket route/handler/
 client for Node and custom hosts. `src/CloudflareAgentLive.ts` ports alchemy's
 hibernating `RpcWebSocket` transport: `ctx.acceptWebSocket`, schema-versioned
-attachments, socket restore after wake, pending-request close, and an Effect
-RPC server rebuilt per activation. `CloudflareAgentObject({ live: { path } })`
-wires it in. Tests cover the direct round trip and real Workerd eviction plus
-socket restore.
+attachments, socket restore after wake, pending-request close, auto-response
+ping/pong, and an Effect RPC server rebuilt per activation.
+`CloudflareAgentObject({ live: { path, authorizeUpgrade } })` wires it in;
+`authorizeUpgrade` refuses the handshake before a socket is accepted. Tests
+cover the direct round trip, upgrade authorization, auto-response, and real
+Workerd eviction plus socket restore.
 
 **Goal:** copy `Domain.protocolWebSocket`: calls over HTTP, each live read over a WebSocket, so a Cloudflare object can hibernate between pushes and a client can resume from a cursor.
 

@@ -26,7 +26,13 @@ import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
-import { AgentApi, agentApiLayer, type AgentApiOptions, type AgentRpcs } from "./AgentApi.ts";
+import {
+  AgentApi,
+  AgentApiError,
+  agentApiLayer,
+  type AgentApiOptions,
+  type AgentRpcs,
+} from "./AgentApi.ts";
 import type { AgentHandle } from "./PiDurable.ts";
 
 const socketTag = "pi-alchemy:agent-live";
@@ -86,6 +92,12 @@ export interface AgentLiveSockets {
 export interface HibernatingAgentLiveOptions extends Omit<AgentApiOptions, "path"> {
   /** The socket route. Default: `/api/agent/live`. */
   readonly path?: string;
+  /**
+   * Refuse the upgrade before a socket is accepted. A browser cannot set
+   * custom handshake headers, so check the origin cookie or a signed query
+   * token here; `authorize` still guards every RPC once connected.
+   */
+  readonly authorizeUpgrade?: (request: Request) => Effect.Effect<void, AgentApiError>;
 }
 
 export interface HibernatingAgentLive {
@@ -194,9 +206,17 @@ const makeTransport = (
 
       if (enabled === heartbeatEnabled.value) return Effect.void;
 
+      if (!enabled) {
+        // Keep the native pair installed. Clearing it while a socket closes is
+        // rejected by some hosts, and the next activation accepts the same pair.
+        heartbeatEnabled.value = false;
+
+        return Effect.void;
+      }
+
       return Effect.sync(() => {
-        sockets.heartbeat?.set(enabled && heartbeat !== undefined ? heartbeat : null);
-        heartbeatEnabled.value = enabled;
+        sockets.heartbeat?.set(heartbeat);
+        heartbeatEnabled.value = true;
       }).pipe(
         // Miniflare can reject the auto-response pair; keep the socket usable
         // and let the RPC handler answer pings rather than resetting the object.
@@ -483,7 +503,7 @@ export const hibernatingAgentLive = (
   options: HibernatingAgentLiveOptions = {},
 ): Effect.Effect<HibernatingAgentLive, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const { path, ...apiOptions } = options;
+    const { authorizeUpgrade, path, ...apiOptions } = options;
     const context = yield* Layer.build(RpcSerialization.layerJson);
     const serialization = yield* Effect.provideContext(RpcSerialization.RpcSerialization, context);
     const transport = yield* makeTransport(sockets, serialization);
@@ -502,9 +522,24 @@ export const hibernatingAgentLive = (
       yield* Effect.forkScoped(Effect.provide(server, context));
     }
 
+    const accept = (request: Request): Effect.Effect<Response> =>
+      Effect.flatMap(
+        authorizeUpgrade === undefined ? Effect.undefined : authorizeUpgrade(request),
+        () => transport.accept(request),
+      ).pipe(
+        Effect.catch((error: AgentApiError) =>
+          Effect.succeed(
+            // oxlint-disable-next-line enfect/no-cause-in-http-response -- the failure is a typed AgentApiError, not a raw cause; only its fixed reason selects the status, and the body is generic.
+            new Response(error.reason === "Unauthorized" ? "Unauthorized" : "Forbidden", {
+              status: error.reason === "Unauthorized" ? 401 : 403,
+            }),
+          ),
+        ),
+      );
+
     return {
       path: path ?? "/api/agent/live",
-      accept: transport.accept,
+      accept,
       message: transport.message,
       close: transport.close,
       error: transport.error,

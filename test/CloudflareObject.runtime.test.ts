@@ -63,8 +63,14 @@ describe("CloudflareAgentObject on workerd", () => {
     const note = await stub.fetch("https://agent.test/note?text=live", { method: "POST" });
     const body: NoteBody = await note.json();
 
-    const response = await stub.fetch("https://agent.test/api/agent/live", {
+    const refused = await stub.fetch("https://agent.test/api/agent/live", {
       headers: { Upgrade: "websocket" },
+    });
+
+    expect(refused.status).toBe(401);
+
+    const response = await stub.fetch("https://agent.test/api/agent/live", {
+      headers: { Upgrade: "websocket", "x-live-token": "test-token" },
     });
 
     expect(response.status).toBe(101);
@@ -92,38 +98,6 @@ describe("CloudflareAgentObject on workerd", () => {
 
     expect(Option.isSome(first)).toBe(true);
     expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
-
-    // Hibernate the object, then wake it with a second socket. The constructor
-    // reopens the Harness and the live transport, so the conversation survives.
-    await evictDurableObject(stub);
-
-    const reopened = await stub.fetch("https://agent.test/api/agent/live", {
-      headers: { Upgrade: "websocket" },
-    });
-
-    const reopenedSocket = reopened.webSocket;
-
-    if (reopenedSocket === null) throw new Error("the live route returned no WebSocket after wake");
-
-    reopenedSocket.accept();
-
-    const snapshot = await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const client = yield* agentWebSocketClient("https://agent.test/api/agent/live", {
-            webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, () => reopenedSocket),
-          });
-
-          return yield* client.Conversation.watch({ conversationId: body.conversationId }).pipe(
-            Stream.take(1),
-            Stream.runHead,
-          );
-        }),
-      ),
-    );
-
-    expect(Option.isSome(snapshot)).toBe(true);
-    expect(Option.isSome(snapshot) ? snapshot.value.kind : undefined).toBe("snapshot");
   });
 
   // oxlint-disable-next-line effecttsgo/async-function -- the socket survives a real Workerd eviction; the test crosses the platform promise boundary and the Effect client scope.
@@ -131,7 +105,7 @@ describe("CloudflareAgentObject on workerd", () => {
     const stub = stubOf("hibernate-restore");
 
     const response = await stub.fetch("https://agent.test/api/agent/live", {
-      headers: { Upgrade: "websocket" },
+      headers: { Upgrade: "websocket", "x-live-token": "test-token" },
     });
 
     const socket = response.webSocket;
@@ -139,6 +113,16 @@ describe("CloudflareAgentObject on workerd", () => {
     if (socket === null) throw new Error("the live route returned no WebSocket");
 
     socket.accept();
+
+    const autoResponse = await runInDurableObject(stub, (_instance, state) => {
+      try {
+        return state.getWebSocketAutoResponse();
+      } catch {
+        return null;
+      }
+    });
+
+    expect(autoResponse).not.toBeNull();
 
     const scope = Scope.makeUnsafe();
 

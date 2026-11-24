@@ -104,9 +104,11 @@ Two halves, the same seam alchemy uses for its own integrations:
   Durable Object class itself: config from `env`, the shared `agentObject`
   inside `blockConcurrencyWhile`, the scope and alarm kept for the object's
   lifetime, and a failed Harness resetting the object by default. The app
-  supplies only `fetch`. `live: { path }` adds hibernating WebSocket live reads:
-  the object accepts with `ctx.acceptWebSocket`, restores sockets from
-  attachments after a wake, and reopens the Harness only when it has work;
+  supplies only `fetch`. `live: { path, authorizeUpgrade? }` adds hibernating
+  WebSocket live reads: `authorizeUpgrade(request)` refuses the handshake before
+  a socket exists, the object accepts with `ctx.acceptWebSocket`, restores
+  sockets from attachments after a wake, and reopens the Harness only when it
+  has work;
 - `agentWebSocketHandler(agent)` / `agentWebSocketClient(url)` /
   `serveAgentWebSocket(agent, socket)` from `/AgentWebSocket` — the stream
   surface over a WebSocket: `Conversation.watch`, `Activity.watch`, and
@@ -531,8 +533,11 @@ export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, 
       models,
     })),
   fetch: async (request, { session }) => (await handlerFor(session.agent)).handler(request),
-  // Optional: hibernating live reads at this path.
-  live: { path: "/api/agent/live" },
+  // Optional: hibernating live reads, authorized before the socket is accepted.
+  live: {
+    path: "/api/agent/live",
+    authorizeUpgrade: (request) => verifyOriginOrCookie(request),
+  },
 }) {}
 ```
 

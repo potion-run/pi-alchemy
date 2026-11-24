@@ -5,6 +5,7 @@ import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Agent from "../../src/Agent.ts";
+import { AgentApiError } from "../../src/AgentApi.ts";
 import { CloudflareAgentObject } from "../../src/CloudflareAgentObject.ts";
 import { Models } from "../../src/Models.ts";
 
@@ -57,7 +58,18 @@ export class FactoryObject extends CloudflareAgentObject<AgentObjectFactoryEnv>(
       }),
       (models) => ({ ...Assistant.config, models }),
     ),
-  live: { path: "/api/agent/live" },
+  live: {
+    path: "/api/agent/live",
+    authorizeUpgrade: (request) =>
+      request.headers.get("x-live-token") === "test-token"
+        ? Effect.void
+        : Effect.fail(
+            AgentApiError.make({
+              reason: "Unauthorized",
+              message: "The live socket needs the demo token. Fix: send `x-live-token`.",
+            }),
+          ),
+  },
   fetch: async (request, { session }) => {
     const url = new URL(request.url);
 
