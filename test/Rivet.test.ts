@@ -26,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Agent from "../src/Agent.ts";
 import type { AgentHost } from "../src/AgentHost.ts";
+import * as HostConformance from "../src/HostConformance.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 import { RivetAgentSession, RivetAlarm, RivetHost } from "../src/Rivet.ts";
 import { RivetAgentObject } from "../src/RivetAgentObject.ts";
@@ -209,6 +210,18 @@ const host = <A, E>(
   effect: Effect.Effect<A, E, AgentHost | DurableObjectState>,
   actor: FakeActor,
 ) => effect.pipe(Effect.provide(RivetHost), Effect.provideService(DurableObjectState, actor.state));
+
+describe("RivetHost conformance", () => {
+  for (const testCase of HostConformance.hostConformance()) {
+    it.effect(testCase.name, () =>
+      Effect.gen(function* () {
+        const actor = yield* makeActor();
+
+        yield* host(testCase.run, actor);
+      }),
+    );
+  }
+});
 
 describe("RivetAgentSession", () => {
   it.effect("opens the host, the agent, and the alarm in one scope", () =>

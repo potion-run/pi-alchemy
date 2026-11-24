@@ -10,7 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { MemoryHost, PiDurable } from "../src/index.ts";
+import { HostConformance, MemoryHost, PiDurable } from "../src/index.ts";
 
 const models = createModels();
 
@@ -158,5 +158,13 @@ describe("MemoryHost", () => {
         expect(failure.message).toContain("Fix:");
       }),
     );
+  });
+});
+
+describe("MemoryHost conformance", () => {
+  it.layer(MemoryHost(), { buildPerTest: true })((it) => {
+    for (const testCase of HostConformance.hostConformance()) {
+      it.effect(testCase.name, () => testCase.run);
+    }
   });
 });

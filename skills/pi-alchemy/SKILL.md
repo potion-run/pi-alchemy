@@ -289,6 +289,8 @@ it.effect("replies", () =>
 
 `AgentStory.toolCalled`/`toolReplied` assert on tool results, `rejected(reason)` on a failed turn, and `steps.then` (never a top-level `then`: an ESM namespace with one is thenable) runs a custom assertion. Outside a story, `agent.ask(content)` returns the answer entry and `Transcript.textOf`/`toolResultOf`/`toolTextOf` read it.
 
+`Agent.script([...])` is inspectable: `pending()`, `calls()`, and `assertExhausted` prove the script was consumed, instead of leaving a response for a turn the test did not expect. A custom host runs `HostConformance.hostConformance()` with the test runner it already uses. For crash/restart proof, a test-only `HostFailpointHandler` on an `AgentHostPlatform` defects at a `HostFailpointLocations` step, then the next activation over the same storage and alarm must recover; `test/AgentHostSeam.test.ts` is the reference.
+
 Use `MemoryHost({ now, setTimer, readOnly })` for deterministic sleeps and viewer tests, and `MemoryAgentObject` + `memoryAgentSockets` to exercise `fetch`/`api`/`live` without Workerd. The default `MemoryHost()` behavior is unchanged; never reach into Harness internals to drive a clock.
 
 ## Verify

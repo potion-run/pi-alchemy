@@ -1,0 +1,91 @@
+# Testing an agent
+
+This repo's tests drive the public API against a real Harness. No test replaces
+pi-durable with a mock, and no test asserts on this package's internals. The same
+rule works for your app.
+
+## Start with the real thing
+
+One `MemoryHost` is one conversation, and its scope owns the Harness. Build it
+once per test. The credential-free example is
+[`snippets/hello-agent.ts`](./snippets/hello-agent.ts): a definition, a
+`MemoryHost`, and an `ask`.
+
+`it.layer(MemoryHost(), { buildPerTest: true })` gives each test a fresh Harness;
+the default shares one layer and leaks entries between tests.
+
+Assert on what the Harness returns: a committed entry's `kind` and `data`, the
+shared `conversationId`, the settled submission, or a typed failure. "The
+function was called" is not an assertion.
+
+## Script the model, not the runtime
+
+`Agent.script(responses)` installs a faux provider whose script is consumed one
+turn at a time. The definition's `agent` names the faux model, so a new
+conversation starts on it. See
+[`snippets/scripted-model.ts`](./snippets/scripted-model.ts).
+
+Inspect the script after the turn:
+
+- `models.pending()` — responses not yet consumed;
+- `models.calls()` — provider calls made;
+- `models.assertExhausted` — fails with `AgentModelError` when a response is
+  left over.
+
+An unconsumed response hides the turn your test expected. A scripted model proves
+how the runtime handles a supplied response; it does not prove a real model will
+choose that response. Test model quality with a live evaluation instead.
+
+## Write a story for the turn under test
+
+`AgentStory` is the shortest way to say "given this history, when this input,
+then this answer". See [`snippets/testing.ts`](./snippets/testing.ts).
+
+`AgentStory.make` opens a fresh `MemoryHost` per run, so a story needs no
+`it.layer`. Use `given`/`givenEntries` for history, `when` for the turn under
+test, and `replied`, `repliedWith`, `toolCalled`, `toolReplied`, or `rejected`
+for the assertion. `steps.then` takes a custom assertion over the whole
+`Transcript`.
+
+## Prove a host's contract
+
+A custom host can run the same cases the package's hosts run. See
+[`snippets/host-conformance.ts`](./snippets/host-conformance.ts).
+
+`HostConformance.hostConformance()` covers one memoized Harness, one definition
+per host, the conflict on a second definition, anonymous first-wins, and another
+conversation through `submitTo`/`entriesPage`. Declare `capabilities` only for a
+host that genuinely cannot express one; the suite exists to find the host that
+can and does not.
+
+## Crash a host on purpose
+
+`HostFailpointLocations` names the seam steps where a process can die. A
+`HostFailpointHandler` on an `AgentHostPlatform` defects at the chosen location;
+the next activation over the same storage and alarm must recover from committed
+state:
+
+```ts
+const platform = {
+  ...base,
+  failpoint: (location) =>
+    location === "acquire:before-open" ? Effect.die(new Error("crash")) : Effect.void,
+};
+```
+
+`test/AgentHostSeam.test.ts` is the reference: it crashes before open, after the
+Harness opens, after the pre-work arm, and during a turn, then rebuilds the host
+and fires the alarm. Assert that the committed transcript is unchanged and that a
+second alarm does not duplicate a settled answer.
+
+Failpoints live on the shared host kernel, so they cover `CloudflareHost`,
+`RivetHost`, and any custom host built with `agentHostLayer`. `MemoryHost` owns
+its own in-process implementation and has no alarm to crash; use the kernel
+reference when you need to prove crash recovery.
+
+## Keep sandbox tests opt-in
+
+`pnpm test` is the credential-free gate. `pnpm test:e2e` runs the sandbox
+adapters against real E2B and Daytona sandboxes and is skipped without
+`E2B_API_KEY` / `DAYTONA_API_KEY`. There is no emulator; do not fake one into
+the default suite.

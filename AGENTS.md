@@ -41,11 +41,12 @@ constructor shape. Do not re-implement any of that per host.
 Run `pnpm check` before claiming a change is ready. It is:
 
 ```bash
-pnpm lint          # oxlint: anti-slop + effecttsgo rules + smells
-pnpm format:check  # oxfmt
-pnpm typecheck     # tsrs (The Effect-patched TypeScript 7)
-pnpm lint:types    # effect-tsgo diagnostics, warnings are errors
-pnpm test          # vitest against a real Harness
+pnpm lint            # oxlint: anti-slop + effecttsgo rules + smells
+pnpm format:check    # oxfmt
+pnpm typecheck       # tsrs (The Effect-patched TypeScript 7)
+pnpm lint:types      # effect-tsgo diagnostics, warnings are errors
+pnpm check:snippets  # tsrs over docs/snippets, so doc examples cannot drift
+pnpm test            # vitest against a real Harness
 ```
 
 `pnpm fix` applies the safe lint and format fixes; `pnpm build` then `pnpm pack`
@@ -103,7 +104,11 @@ has not run: `pnpm install`.
   `agent-of-agents`, `cloudflare-object`, `cloudflare-chat`, and
   `rivet-object`. Each has its own install, typecheck, and test suite; the root
   gate only formats them. See `examples/README.md` for what each proves.
-- `test/<Name>.test.ts` — beside `src/`, driving the public API.
+- `docs/` — the consumer testing guide and `docs/snippets/*.ts`, real modules
+  typechecked by `pnpm check:snippets`; `GLOSSARY.md` is the one vocabulary.
+- `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
+  contract lives in `src/HostConformance.ts`; crash/restart cases in
+  `test/AgentHostSeam.test.ts` drive the kernel's failpoints.
 - `quint/` — the `AgentHostSeam` formal model of the Cloudflare host, its
   `quint test` suite, and the honest record in `quint/README.md`. Outside the
   TypeScript build and `pnpm check`; `pnpm verify:seam` runs it.

@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.base.json",
+  "include": ["snippets/**/*.ts"],
+  "compilerOptions": {
+    "paths": {
+      "@potion.run/pi-alchemy": ["../src/index.ts"],
+      "@potion.run/pi-alchemy/*": ["../src/*.ts"]
+    }
+  }
+}

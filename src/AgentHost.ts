@@ -163,6 +163,26 @@ export interface AgentHostErrors {
   readonly closedRequest: () => AgentRequestError;
 }
 
+/** The seam steps a crash test can stop at. Each is a place the process may die mid-open, mid-arm, or mid-alarm. */
+export const HostFailpointLocations = [
+  "acquire:after-fallback",
+  "acquire:before-open",
+  "acquire:after-open",
+  "arm:before-write",
+  "arm:after-write",
+  "alarm:before-resume",
+  "alarm:after-resume",
+] as const;
+
+export type HostFailpointLocation = (typeof HostFailpointLocations)[number];
+
+/**
+ * Test-only fault injection at the host seam. A handler must defect, never
+ * fail: a hit simulates the process dying at that step, so no host may catch
+ * it. Omit it in production.
+ */
+export type HostFailpointHandler = (location: HostFailpointLocation) => Effect.Effect<void>;
+
 /**
  * What one platform supplies to host an agent on its process: how to open the
  * conversation's storage, its single alarm, and how to word a failure. The
@@ -174,6 +194,8 @@ export interface AgentHostPlatform {
   readonly openStorage: () => Promise<Storage>;
   readonly alarm: AgentHostAlarm;
   readonly errors: AgentHostErrors;
+  /** A crash test's injection point; omit it in production. */
+  readonly failpoint?: HostFailpointHandler;
 }
 
 /**
@@ -234,6 +256,9 @@ const enqueueAlarm = (memo: HostMemo, write: () => Promise<void>): Promise<void>
 
   return next;
 };
+
+const failpoint = (platform: AgentHostPlatform, location: HostFailpointLocation) =>
+  platform.failpoint === undefined ? Effect.void : platform.failpoint(location);
 
 const alarmTime = (wake: Wake, now: number) => {
   const heartbeat = wake.active ? now + 60_000 : undefined;
@@ -325,10 +350,14 @@ const openAgent = (memo: HostMemo, platform: AgentHostPlatform, config: AgentCon
       catch: (cause) => platform.errors.start("could not arm a fallback wakeup", cause),
     });
 
+    yield* failpoint(platform, "acquire:after-fallback");
+
     const storage = yield* Effect.tryPromise({
       try: platform.openStorage,
       catch: (cause) => platform.errors.start("could not open its storage", cause),
     });
+
+    yield* failpoint(platform, "acquire:before-open");
 
     const harness = yield* Effect.tryPromise({
       try: () =>
@@ -373,6 +402,10 @@ const acquire = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfi
         Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
       ).pipe(Scope.provide(memo.lifetime));
 
+      // The Harness is open and its release is registered on the memo's scope,
+      // so a crash here still closes it when the host scope closes.
+      yield* failpoint(platform, "acquire:after-open");
+
       // The scope may have closed while the Harness was opening: `Scope.provide`
       // then ran the release immediately, so this Harness is already closed.
       if (memo.closed) return yield* platform.errors.closedHost();
@@ -402,10 +435,14 @@ const armRunning = (
 
     const at = alarmClock();
 
+    yield* failpoint(platform, "arm:before-write");
+
     yield* Effect.tryPromise({
       try: () => enqueueAlarm(memo, () => writeAlarm(platform.alarm, wake, at)),
       catch: platform.errors.alarm,
     });
+
+    yield* failpoint(platform, "arm:after-write");
   });
 
 /**
@@ -485,6 +522,8 @@ export const agentAlarm = <Key extends object>(
 
     const started = yield* acquire(memo, platform, config);
 
+    yield* failpoint(platform, "alarm:before-resume");
+
     const wake = yield* Effect.try({
       try: () => started.harness.wake(),
       catch: platform.errors.wake,
@@ -517,4 +556,6 @@ export const agentAlarm = <Key extends object>(
         enqueueAlarm(memo, () => writeAlarm(platform.alarm, started.harness.wake(), alarmClock())),
       catch: platform.errors.alarm,
     });
+
+    yield* failpoint(platform, "alarm:after-resume");
   });

@@ -26,6 +26,7 @@ import {
   type AgentObjectState,
 } from "../src/Cloudflare.ts";
 import type { AgentHostConflict, AgentStartError } from "../src/Errors.ts";
+import * as HostConformance from "../src/HostConformance.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
 const models = createModels();
@@ -290,6 +291,16 @@ const makeRegistry = () => {
 
   return registry;
 };
+
+describe("CloudflareHost conformance", () => {
+  for (const testCase of HostConformance.hostConformance()) {
+    it.effect(testCase.name, () => {
+      const fake = makeState();
+
+      return testCase.run.pipe(Effect.provide(CloudflareHost(fake.state)));
+    });
+  }
+});
 
 describe("CloudflareAgentSession", () => {
   it.effect("opens the host, the agent, and the alarm in one scope", () =>

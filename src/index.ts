@@ -48,6 +48,8 @@ export * as Agent from "./Agent.ts";
 
 export * as AgentStory from "./AgentStory.ts";
 
+export * as HostConformance from "./HostConformance.ts";
+
 export * as Middleware from "./Middleware.ts";
 
 export * as Transcript from "./Transcript.ts";
@@ -65,6 +67,9 @@ export {
   type AgentHostKind,
   type AgentHostPlatform,
   type AgentHostService,
+  HostFailpointLocations,
+  type HostFailpointHandler,
+  type HostFailpointLocation,
   type RunningAgent,
 } from "./AgentHost.ts";
 

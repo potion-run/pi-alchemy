@@ -50,7 +50,7 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "build:package": "node scripts/build.ts",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types && pnpm check:snippets",
     "fix": "oxlint -c oxlint.config.ts --fix && oxfmt",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
@@ -64,7 +64,8 @@
     "typecheck": "tsrs -p tsconfig.json",
     "verify:seam": "quint typecheck quint/AgentHostSeam.qnt && quint typecheck quint/AgentHostSeamTest.qnt && quint run quint/AgentHostSeam.qnt --main=seam --max-steps 14 --max-samples 1000 --invariants memoizedHarness --invariants alarmTracksWake --invariants scopeOwnsHarness --witnesses twoCallersShareHarness --witnesses crashRecoveredByAlarm --witnesses scopeClosedReached --witnesses wakeRecommitted && quint test quint/AgentHostSeamTest.qnt",
     "vendor:agent-sources": "./scripts/vendor-agent-sources.sh",
-    "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing && skills-npm"
+    "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing && skills-npm",
+    "check:snippets": "tsrs -p docs/tsconfig.json"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.0",

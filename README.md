@@ -31,6 +31,10 @@ Two halves, the same seam alchemy uses for its own integrations:
   `AgentLiveSockets` (accept, list, attachments), so Cloudflare and Rivet only
   adapt their constructor shape.
 
+The vocabulary every module uses is in [`GLOSSARY.md`](./GLOSSARY.md); the
+consumer testing guide, including host conformance and crash/restart
+failpoints, is in [`docs/testing.md`](./docs/testing.md).
+
 ## Status
 
 `0.0.1` carries the seam plus its DX layers, each landing its own test:
@@ -108,6 +112,16 @@ Two halves, the same seam alchemy uses for its own integrations:
   adapter over an Effect tracer, so alchemy's `Cloudflare.Telemetry()` or
   `Axiom.Telemetry()` sees `pi.durable.*` spans in the same waterfall as the
   request that submitted them. `propagation` uses W3C `traceparent`;
+- `HostConformance.hostConformance()` — the host contract as runner-independent
+  cases: one memoized Harness, one definition per host, the conflict on a second
+  definition, anonymous first-wins, and another conversation. `MemoryHost`,
+  `CloudflareHost`, and `RivetHost` run the same suite; a custom host can too;
+- `AgentHostPlatform.failpoint` + `HostFailpointLocations` — a test-only crash
+  control at the seam, so a process death before open, after the pre-work arm,
+  or during a turn is a normal test that rebuilds the host and fires the
+  alarm. `test/AgentHostSeam.test.ts` is the reference;
+- `Agent.script` is inspectable: `pending()`, `calls()`, and `assertExhausted`
+  prove the script was consumed instead of silently leaving a turn for later;
 - `MemoryAgentObject` / `memoryAgentSockets` — the object ceremony over
   `MemoryHost`, with fake sockets, so `fetch`/`api`/`live`/failed-Harness
   behaviour is a normal test instead of a Workerd-only one;
