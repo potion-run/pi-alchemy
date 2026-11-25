@@ -8,7 +8,6 @@ import {
   ExecutionError,
   FileError,
   ok,
-  StreamDecoder,
   type BinaryReader,
   type DirReader,
   type ExecutionEnv,
@@ -18,12 +17,10 @@ import {
   type FileKind,
   type FileSystem,
   type FileWatcher,
-  type LineScan,
   type Result,
   type Shell,
   type ShellExecOptions,
   type ShellExecResult,
-  type TextLine,
   type TextLineReader,
   type WatchTarget,
 } from "@earendil-works/pi-durable/env";
@@ -40,14 +37,19 @@ import { SandboxEnvError } from "./Errors.ts";
 import {
   abortedFailure,
   abortedResult,
+  binaryReaderOf,
   bytesOf,
   commandOf,
   concatBytes,
+  dirReaderOf,
   dirnameOf,
-  exceedsSpill,
-  lineScanOf,
+  outputTapOf,
   normalizePath,
+  readLines,
+  spillOf,
+  textLineReaderOf,
   timeoutSecondsOf,
+  type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
 
 /**
@@ -71,10 +73,7 @@ export interface SandboxCommandOptions {
 }
 
 /** One piece of a running command's output. */
-export interface SandboxOutput {
-  readonly fd: "stdout" | "stderr";
-  readonly data: Uint8Array;
-}
+export type SandboxOutput = SandboxEnvOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
 export interface SandboxChild {
@@ -216,8 +215,6 @@ const POLL_BUDGET = "5 minutes";
 
 const HELPER_TIMEOUT_SECONDS = 60;
 
-const NEWLINE = 0x0a;
-
 type Run = <A, E>(effect: Effect.Effect<A, E, SandboxRuntime>, context?: Context) => Promise<A>;
 
 const sandboxFailureOf = <E>(cause: Cause.Cause<E>): Option.Option<E> =>
@@ -356,29 +353,6 @@ const toFileInfo = (info: SandboxEntry, path: string): FileInfo => {
   };
 };
 
-const countNewlines = (chunk: Uint8Array): number => {
-  let count = 0;
-
-  for (let index = chunk.indexOf(NEWLINE); index !== -1; index = chunk.indexOf(NEWLINE, index + 1))
-    count++;
-
-  return count;
-};
-
-const linesOf = (text: string): ReadonlyArray<TextLine> => {
-  const lines: TextLine[] = [];
-  let start = 0;
-
-  for (let index = text.indexOf("\n"); index !== -1; index = text.indexOf("\n", index + 1)) {
-    lines.push({ text: text.slice(start, index), terminated: true });
-    start = index + 1;
-  }
-
-  if (start < text.length) lines.push({ text: text.slice(start), terminated: false });
-
-  return lines;
-};
-
 const ignoreFailure = <A>(
   effect: Effect.Effect<A, SandboxFault, SandboxRuntime>,
 ): Effect.Effect<void, never, SandboxRuntime> =>
@@ -500,69 +474,6 @@ interface ShellOutcome {
   readonly stderr: string;
 }
 
-interface CallbackState {
-  failed: boolean;
-  error?: ExecutionError;
-}
-
-interface OutputTap {
-  readonly push: (chunk: SandboxOutput) => void;
-  readonly finish: () => {
-    readonly callback: CallbackState;
-    readonly raw: ReadonlyArray<Uint8Array>;
-    readonly spilled: boolean;
-  };
-}
-
-/**
- * Decode a command's output for its caller, keep the raw bytes for `spill`, and
- * remember whether the caller's thresholds were crossed.
- */
-const makeOutputTap = (context: Context, options?: ShellExecOptions): OutputTap => {
-  const stdout = new StreamDecoder();
-  const stderr = new StreamDecoder();
-  const raw: Uint8Array[] = [];
-  const counts = { bytes: 0, newlines: 0, spill: false };
-  const callback: CallbackState = { failed: false };
-
-  const emit = (text: string, stream: "stdout" | "stderr") => {
-    if (text === "" || options?.onOutput === undefined || callback.failed) return;
-
-    try {
-      options.onOutput(text, context, { stream });
-    } catch (cause) {
-      callback.failed = true;
-      callback.error = new ExecutionError("callback_error", faultMessage(cause));
-    }
-  };
-
-  const spill = options?.spill;
-
-  return {
-    push: (chunk) => {
-      if (callback.failed) return;
-
-      raw.push(chunk.data);
-      counts.bytes += chunk.data.length;
-      counts.newlines += countNewlines(chunk.data);
-
-      if (spill !== undefined && !counts.spill) {
-        const lastByte = chunk.data[chunk.data.length - 1] ?? NEWLINE;
-        const lines = counts.newlines + (counts.bytes > 0 && lastByte !== NEWLINE ? 1 : 0);
-        counts.spill = exceedsSpill(counts.bytes, lines, spill);
-      }
-
-      emit((chunk.fd === "stdout" ? stdout : stderr).decode(chunk.data), chunk.fd);
-    },
-    finish: () => {
-      emit(stdout.decode(), "stdout");
-      emit(stderr.decode(), "stderr");
-
-      return { callback, raw, spilled: counts.spill };
-    },
-  };
-};
-
 const sandboxName = (prefix: string, conversationId: string): string =>
   `${prefix}-${conversationId}`;
 
@@ -573,6 +484,7 @@ const SETTLED_STATES: ReadonlySet<string> = new Set([
   "archived",
   "build_failed",
   "destroyed",
+  "destroying",
   "error",
   "paused",
   "started",
@@ -782,7 +694,7 @@ interface EnvironmentTools {
 
 const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): ExecutionEnv => {
   const tempPaths = new Set<string>();
-  const resolve = (path: string): string => resolvePath(cwd, home, path);
+  const resolve = (path: string): string => resolvePath(fileSystem.cwd, home, path);
 
   const runCommand = async (
     command: SandboxCommand,
@@ -798,9 +710,11 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
           sandbox.start(
             command,
             settings.env === undefined
-              ? { cwd: settings.cwd === undefined ? cwd : resolve(settings.cwd) }
+              ? {
+                  cwd: settings.cwd === undefined ? fileSystem.cwd : resolve(settings.cwd),
+                }
               : {
-                  cwd: settings.cwd === undefined ? cwd : resolve(settings.cwd),
+                  cwd: settings.cwd === undefined ? fileSystem.cwd : resolve(settings.cwd),
                   env: settings.env,
                 },
           ),
@@ -1010,7 +924,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     const absolute = resolve(path);
     const recursive = options?.recursive === true;
 
-    if (!recursive && options?.force !== true) {
+    if (!recursive) {
       const info = await statFile(absolute, context);
 
       if (info.ok && info.value.kind === "directory") {
@@ -1018,6 +932,8 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
           new FileError("is_directory", "EISDIR: illegal operation on a directory, rm", absolute),
         );
       }
+
+      if (!info.ok && info.error.code !== "not_found") return info;
     }
 
     const removed = await run(
@@ -1184,47 +1100,16 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     },
 
     openTextLineReader: async (path, context) => {
-      const absolute = resolve(path);
-      const aborted = abortedResult<TextLineReader>(context, absolute);
+      const aborted = abortedResult<TextLineReader>(context, path);
 
       if (aborted !== undefined) return aborted;
       const text = await readText(path, context);
 
-      if (!text.ok) return text;
-      const lines = linesOf(text.value);
-      const state = { closed: false, cursor: 0 };
-
-      return ok({
-        readLine: (callContext) => {
-          if (state.closed) {
-            return Promise.resolve(
-              err(new FileError("invalid", "The line reader is closed", absolute)),
-            );
-          }
-
-          const aborted = abortedFailure(callContext, absolute);
-
-          return Promise.resolve(aborted === undefined ? ok(lines[state.cursor++]) : err(aborted));
-        },
-        close: async () => {
-          state.closed = true;
-          state.cursor = lines.length;
-        },
-      });
+      return text.ok ? ok(textLineReaderOf(text.value, resolve(path))) : text;
     },
 
-    readTextLines: async (path, options, context) => {
-      if (options?.maxLines !== undefined && options.maxLines <= 0) return ok([]);
-      const aborted = abortedResult<string[]>(context, path);
-
-      if (aborted !== undefined) return aborted;
-      const text = await readText(path, context);
-
-      if (!text.ok) return text;
-      const lines = Arr.map(linesOf(text.value), (line) => line.text);
-
-      return ok(lines.slice(0, options?.maxLines ?? lines.length));
-    },
+    readTextLines: (path, options, context) =>
+      readLines(() => fileSystem.openTextLineReader(path, context), options?.maxLines, context),
 
     readBinaryFile: async (path, context) => {
       const aborted = abortedResult<Uint8Array>(context, path);
@@ -1253,71 +1138,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
 
       const bytes = await readBytes(absolute, context);
 
-      if (!bytes.ok) return bytes;
-      const state = { closed: false };
-
-      return ok({
-        info: (callContext) => {
-          if (state.closed) {
-            return Promise.resolve(
-              err(new FileError("invalid", "The binary reader is closed", absolute)),
-            );
-          }
-
-          const cancelled = abortedResult<FileInfo>(callContext, absolute);
-
-          return Promise.resolve(cancelled ?? ok(info.value));
-        },
-        read: (offset, length, callContext) => {
-          if (state.closed) {
-            return Promise.resolve(
-              err(new FileError("invalid", "The binary reader is closed", absolute)),
-            );
-          }
-
-          const cancelled = abortedResult<Uint8Array>(callContext, absolute);
-
-          if (cancelled !== undefined) return Promise.resolve(cancelled);
-
-          if (
-            !Number.isSafeInteger(offset) ||
-            offset < 0 ||
-            !Number.isSafeInteger(length) ||
-            length < 0
-          ) {
-            return Promise.resolve(
-              err(new FileError("invalid", "Invalid offset or length for a binary read", absolute)),
-            );
-          }
-
-          return Promise.resolve(ok(bytes.value.subarray(offset, offset + length)));
-        },
-        scanLines: (range, callContext): Promise<Result<LineScan, FileError>> => {
-          if (state.closed) {
-            return Promise.resolve(
-              err(new FileError("invalid", "The binary reader is closed", absolute)),
-            );
-          }
-
-          const cancelled = abortedResult<LineScan>(callContext, absolute);
-
-          if (cancelled !== undefined) return Promise.resolve(cancelled);
-
-          if (
-            !Number.isSafeInteger(range.startLine) ||
-            range.startLine < 0 ||
-            (range.endLine !== undefined &&
-              (!Number.isSafeInteger(range.endLine) || range.endLine <= range.startLine))
-          ) {
-            return Promise.resolve(err(new FileError("invalid", "Invalid line range", absolute)));
-          }
-
-          return Promise.resolve(lineScanOf(bytes.value, range, absolute));
-        },
-        close: async () => {
-          state.closed = true;
-        },
-      });
+      return bytes.ok ? ok(binaryReaderOf(bytes.value, info.value)) : bytes;
     },
 
     writeFile: async (path, content, context) =>
@@ -1471,46 +1292,12 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       const listed = await list(path, context);
 
       if (!listed.ok) return listed;
-      const state = { closed: false, cursor: 0 };
 
-      return ok({
-        next: async (maxEntries, callContext) => {
-          if (state.closed) {
-            return err(new FileError("invalid", "The directory reader is closed", absolute));
-          }
-
-          const cancelled = abortedResult<{ entries: FileInfo[]; done: boolean }>(
-            callContext,
-            absolute,
-          );
-
-          if (cancelled !== undefined) return cancelled;
-
-          if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
-            return err(
-              new FileError("invalid", "Invalid page size for a directory read", absolute),
-            );
-          }
-
-          const page: FileInfo[] = [];
-
-          while (page.length < maxEntries && state.cursor < listed.value.length) {
-            const entry = listed.value[state.cursor++];
-
-            if (entry === undefined) break;
-            const info = await statFile(entry.path, context);
-
-            // Removed between enumeration and this page: skip it.
-            if (info.ok) page.push(info.value);
-          }
-
-          return ok({ entries: page, done: state.cursor >= listed.value.length });
-        },
-        close: async () => {
-          state.closed = true;
-          state.cursor = listed.value.length;
-        },
-      });
+      return ok(
+        dirReaderOf(listed.value, absolute, (entry, callContext) =>
+          statFile(entry.path, callContext),
+        ),
+      );
     },
 
     canonicalPath: async (path, context) => {
@@ -1600,7 +1387,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
 
       if (!timeout.ok) return timeout;
 
-      const tap = makeOutputTap(context, options);
+      const tap = outputTapOf(context, options);
       const program = commandOf(command);
 
       if (!program.ok) return program;
@@ -1621,53 +1408,52 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
         );
       }
 
-      const preserve = async (
-        failure: ExecutionError,
-      ): Promise<Result<ShellExecResult, ExecutionError>> => {
-        const cleanupContext = withoutAbortSignal(context);
-        const path = await tempPath("pi-output-", ".log", cleanupContext);
-
-        if (!path.ok) return err(failure);
-        const written = await writeBytes(path.value, concatBytes(output.raw), cleanupContext);
-
-        if (!written.ok) return err(failure);
-        failure.spillPath = path.value;
-
-        return err(failure);
+      const spillFiles = {
+        create: (spillContext: Context) => tempPath("pi-output-", ".log", spillContext),
+        write: (path: string, content: string | Uint8Array, spillContext: Context) =>
+          writeBytes(path, content, spillContext),
       };
 
       if (!result.ok) {
-        return output.spilled &&
-          (result.error.code === "timeout" || result.error.code === "aborted")
-          ? await preserve(result.error)
-          : result;
+        if (
+          !output.spilled ||
+          (result.error.code !== "timeout" && result.error.code !== "aborted")
+        ) {
+          return result;
+        }
+
+        const spilled = await spillOf(
+          spillFiles,
+          output.raw,
+          output.bytes,
+          output.lines,
+          options?.spill,
+          withoutAbortSignal(context),
+        );
+
+        if (spilled.ok && Option.isSome(spilled.value)) {
+          result.error.spillPath = spilled.value.value;
+        }
+
+        return result;
       }
 
       if (!output.spilled || options?.spill === undefined) return result;
 
-      const path = await tempPath("pi-output-", ".log", context);
+      const spilled = await spillOf(
+        spillFiles,
+        output.raw,
+        output.bytes,
+        output.lines,
+        options.spill,
+        context,
+      );
 
-      if (!path.ok) {
-        return err(
-          new ExecutionError(
-            "unknown",
-            `Failed to preserve complete shell output: ${path.error.message}`,
-          ),
-        );
-      }
+      if (!spilled.ok) return spilled;
 
-      const written = await writeBytes(path.value, concatBytes(output.raw), context);
-
-      if (!written.ok) {
-        return err(
-          new ExecutionError(
-            "unknown",
-            `Failed to preserve complete shell output: ${written.error.message}`,
-          ),
-        );
-      }
-
-      return ok({ exitCode: result.value.exitCode, spillPath: path.value });
+      return Option.isNone(spilled.value)
+        ? result
+        : ok({ exitCode: result.value.exitCode, spillPath: spilled.value.value });
     },
 
     cleanup: async () => {
@@ -1676,5 +1462,12 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     },
   };
 
-  return { ...fileSystem, ...shellService };
+  return {
+    ...fileSystem,
+    ...shellService,
+    cleanup: async (context) => {
+      await fileSystem.cleanup(context);
+      await shellService.cleanup(context);
+    },
+  };
 };

@@ -8,21 +8,16 @@ import {
   ExecutionError,
   FileError,
   ok,
-  StreamDecoder,
   toError,
-  type BinaryReader,
-  type DirReader,
   type ExecutionEnv,
   type FileChange,
   type FileErrorCode,
   type FileInfo,
   type FileKind,
   type FileWatcher,
-  type LineScan,
   type Result,
   type ShellExecOptions,
   type ShellExecResult,
-  type TextLine,
   type TextLineReader,
   type WatchTarget,
 } from "@earendil-works/pi-durable/env";
@@ -42,14 +37,21 @@ import * as S from "effect/String";
 import { SandboxEnvError } from "./Errors.ts";
 import {
   abortedResult,
+  binaryReaderOf,
   bytesOf,
   commandOf,
   concatBytes,
+  dirReaderOf,
   dirnameOf,
   exceedsSpill,
-  lineScanOf,
+  outputTapOf,
   normalizePath,
+  readLines,
+  spillOf,
+  textLineReaderOf,
   timeoutSecondsOf,
+  type OutputTap,
+  type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
 
 /**
@@ -127,10 +129,7 @@ export interface SandboxExecResult {
 }
 
 /** One piece of a running command's output. */
-export interface SandboxOutput {
-  readonly fd: "stdout" | "stderr";
-  readonly data: Uint8Array;
-}
+export type SandboxOutput = SandboxEnvOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
 export interface SandboxChild {
@@ -322,7 +321,7 @@ const resizeBytes = (bytes: Uint8Array, size: number): Uint8Array => {
 };
 
 const fileInfoOf = (entry: SandboxEntry, path: string): Result<FileInfo, FileError> => {
-  const kind = fileKindOf(entry.type);
+  const kind = entry.isSymlink ? "symlink" : fileKindOf(entry.type);
 
   if (kind === undefined) return err(new FileError("invalid", "Unsupported file type", path));
 
@@ -448,308 +447,8 @@ const watchPlanFor = async (
   });
 };
 
-const closedResult = <A>(what: string, path: string): Result<A, FileError> =>
-  err(new FileError("invalid", `${what} is closed`, path));
-
-/** A text line reader over text already fetched from the sandbox; E2B has no streaming reader. */
-const textLineReaderOf = (text: string, path: string): TextLineReader => {
-  let remaining = text;
-  let done = text === "";
-  let closed = false;
-
-  return {
-    readLine: async (context) => {
-      const aborted = abortedResult<TextLine | undefined>(context, path);
-
-      if (aborted !== undefined) return aborted;
-
-      if (closed) return closedResult("Text line reader", path);
-
-      if (done) return ok(undefined);
-
-      const newline = S.indexOf("\n")(remaining);
-
-      if (Option.isNone(newline)) {
-        const last: TextLine = { text: remaining, terminated: false };
-        remaining = "";
-        done = true;
-
-        return ok(last);
-      }
-
-      const line: TextLine = { text: S.slice(0, newline.value)(remaining), terminated: true };
-
-      remaining = S.slice(newline.value + 1)(remaining);
-      done = remaining === "";
-
-      return ok(line);
-    },
-    close: async () => {
-      closed = true;
-      remaining = "";
-    },
-  };
-};
-
-/** Positional reads over bytes already fetched from the sandbox; E2B has no partial-read call. */
-const binaryReaderOf = (bytes: Uint8Array, info: FileInfo): BinaryReader => {
-  let closed = false;
-
-  return {
-    info: async (context) => {
-      const aborted = abortedResult<FileInfo>(context, info.path);
-
-      if (aborted !== undefined) return aborted;
-
-      return closed ? closedResult("Binary reader", info.path) : ok(info);
-    },
-    read: async (offset, length, context) => {
-      const aborted = abortedResult<Uint8Array>(context, info.path);
-
-      if (aborted !== undefined) return aborted;
-
-      if (closed) return closedResult("Binary reader", info.path);
-
-      if (
-        !Number.isSafeInteger(offset) ||
-        offset < 0 ||
-        !Number.isSafeInteger(length) ||
-        length < 0
-      ) {
-        return err(
-          new FileError(
-            "invalid",
-            "Offset and length must be non-negative safe integers",
-            info.path,
-          ),
-        );
-      }
-
-      return ok(bytes.slice(offset, offset + length));
-    },
-    scanLines: async (options, context) => {
-      const aborted = abortedResult<LineScan>(context, info.path);
-
-      if (aborted !== undefined) return aborted;
-
-      if (closed) return closedResult("Binary reader", info.path);
-
-      return lineScanOf(bytes, options, info.path);
-    },
-    close: async () => {
-      closed = true;
-    },
-  };
-};
-
-/**
- * Pages over a directory listing already fetched from the sandbox; E2B has no
- * directory cursor, so each entry is re-stat-ed as it is paged and one removed
- * after the listing was opened is skipped.
- */
-const dirReaderOf = (
-  entries: readonly SandboxEntry[],
-  path: string,
-  refresh: (entry: SandboxEntry, context: PiContext) => Promise<Result<FileInfo, FileError>>,
-): DirReader => {
-  let index = 0;
-  let closed = false;
-
-  return {
-    next: async (maxEntries, context) => {
-      const aborted = abortedResult<{ entries: FileInfo[]; done: boolean }>(context, path);
-
-      if (aborted !== undefined) return aborted;
-
-      if (closed) return closedResult("Directory reader", path);
-
-      if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
-        return err(new FileError("invalid", "maxEntries must be a positive safe integer", path));
-      }
-
-      const page: FileInfo[] = [];
-
-      while (page.length < maxEntries && index < entries.length) {
-        const entry = entries[index];
-
-        if (entry === undefined) break;
-
-        index += 1;
-
-        const info = await refresh(entry, context);
-
-        if (!info.ok) {
-          if (info.error.code === "not_found") continue;
-
-          return info;
-        }
-
-        page.push(info.value);
-      }
-
-      return ok({ entries: page, done: index >= entries.length });
-    },
-    close: async () => {
-      closed = true;
-    },
-  };
-};
-
-const readLines = async (
-  readerFor: () => Promise<Result<TextLineReader, FileError>>,
-  maxLines: number | undefined,
-  context: PiContext,
-): Promise<Result<string[], FileError>> => {
-  if (maxLines !== undefined && maxLines <= 0) return ok([]);
-
-  const opened = await readerFor();
-
-  if (!opened.ok) return opened;
-
-  const lines: string[] = [];
-
-  try {
-    const collect = async (): Promise<Result<string[], FileError>> => {
-      if (maxLines !== undefined && lines.length >= maxLines) return ok(lines);
-
-      const line = await opened.value.readLine(context);
-
-      if (!line.ok) return line;
-
-      if (line.value === undefined) return ok(lines);
-
-      lines.push(line.value.text);
-
-      return collect();
-    };
-
-    return await collect();
-  } finally {
-    await opened.value.close(context);
-  }
-};
-
 const startOptionsOf = (cwd: string, options: ShellExecOptions | undefined): SandboxStartOptions =>
   options?.env === undefined ? { cwd } : { cwd, env: options.env };
-
-const NEWLINE = 0x0a;
-
-const countNewlines = (chunk: Uint8Array): number => {
-  let count = 0;
-
-  for (let index = chunk.indexOf(NEWLINE); index !== -1; index = chunk.indexOf(NEWLINE, index + 1))
-    count++;
-
-  return count;
-};
-
-interface CallbackState {
-  failed: boolean;
-  error?: ExecutionError;
-}
-
-interface OutputTap {
-  readonly push: (chunk: SandboxOutput) => void;
-  readonly finish: () => {
-    readonly callback: CallbackState;
-    readonly raw: Uint8Array;
-    readonly bytes: number;
-    readonly lines: number;
-    readonly spilled: boolean;
-  };
-}
-
-/** Decode a running command's output for its caller and keep the raw bytes for `spill`. */
-const makeOutputTap = (context: PiContext, options?: ShellExecOptions): OutputTap => {
-  const stdout = new StreamDecoder();
-  const stderr = new StreamDecoder();
-  const raw: Uint8Array[] = [];
-  const counts = { bytes: 0, newlines: 0, lastByte: NEWLINE, spilled: false };
-  const callback: CallbackState = { failed: false };
-  const spill = options?.spill;
-
-  const emit = (text: string, stream: "stdout" | "stderr") => {
-    if (text === "" || options?.onOutput === undefined || callback.failed) return;
-
-    try {
-      options.onOutput(text, context, { stream });
-    } catch (error) {
-      const cause = toError(error);
-
-      callback.failed = true;
-      callback.error = new ExecutionError("callback_error", cause.message, cause);
-    }
-  };
-
-  const linesOf = (): number =>
-    counts.newlines + (counts.bytes > 0 && counts.lastByte !== NEWLINE ? 1 : 0);
-
-  return {
-    push: (chunk) => {
-      if (callback.failed) return;
-
-      raw.push(chunk.data);
-      counts.bytes += chunk.data.length;
-      counts.newlines += countNewlines(chunk.data);
-
-      if (chunk.data.length > 0) counts.lastByte = chunk.data[chunk.data.length - 1] ?? NEWLINE;
-
-      if (spill !== undefined && !counts.spilled) {
-        counts.spilled = exceedsSpill(counts.bytes, linesOf(), spill);
-      }
-
-      emit((chunk.fd === "stdout" ? stdout : stderr).decode(chunk.data), chunk.fd);
-    },
-    finish: () => {
-      emit(stdout.decode(), "stdout");
-      emit(stderr.decode(), "stderr");
-
-      return {
-        callback,
-        raw: concatBytes(raw),
-        bytes: counts.bytes,
-        lines: linesOf(),
-        spilled: counts.spilled,
-      };
-    },
-  };
-};
-
-interface SpillFiles {
-  readonly create: (context: PiContext) => Promise<Result<string, FileError>>;
-  readonly write: (
-    path: string,
-    content: string | Uint8Array,
-    context: PiContext,
-  ) => Promise<Result<void, FileError>>;
-}
-
-const spillOf = async (
-  files: SpillFiles,
-  output: Uint8Array,
-  bytes: number,
-  lines: number,
-  spill: ShellExecOptions["spill"],
-  context: PiContext,
-): Promise<Result<Option.Option<string>, ExecutionError>> => {
-  if (spill === undefined) return ok(Option.none());
-
-  if (!exceedsSpill(bytes, lines, spill)) return ok(Option.none());
-
-  const created = await files.create(context);
-
-  if (!created.ok) {
-    return err(new ExecutionError("unknown", created.error.message, created.error));
-  }
-
-  const written = await files.write(created.value, output, context);
-
-  if (!written.ok) {
-    return err(new ExecutionError("unknown", written.error.message, written.error));
-  }
-
-  return ok(Option.some(created.value));
-};
 
 type RunExit = <A, E>(
   effect: Effect.Effect<A, E, RuntimeContext>,
@@ -771,6 +470,7 @@ const makeEnv = (
   fork: RunFork,
 ): ExecutionEnv => {
   const home = settings.home;
+  const tempPaths = new Set<string>();
 
   const file = async <A>(
     effect: Effect.Effect<A, SandboxFailure, RuntimeContext>,
@@ -827,6 +527,8 @@ const makeEnv = (
     const path = joinPath([TEMP_ROOT, `${prefix ?? "tmp-"}${uniqueName()}`]);
     const created = await file(sandbox.files.makeDir(path), path, context);
 
+    if (created.ok) tempPaths.add(path);
+
     return created.ok ? ok(path) : err(created.error);
   };
 
@@ -836,9 +538,11 @@ const makeEnv = (
 
       const path = joinPath([dir.value, uniqueName()]);
 
-      return file(sandbox.files.write(path, ""), path, context).then((written) =>
-        written.ok ? ok(path) : err(written.error),
-      );
+      return file(sandbox.files.write(path, ""), path, context).then((written) => {
+        if (written.ok) tempPaths.add(path);
+
+        return written.ok ? ok(path) : err(written.error);
+      });
     });
 
   const openTextLineReader = async (
@@ -959,7 +663,7 @@ const makeEnv = (
         );
       }
 
-      if (info.value.kind !== "file") {
+      if (info.value.kind !== "file" && info.value.kind !== "symlink") {
         return err(new FileError("invalid", "Not a regular file", resolved));
       }
 
@@ -1068,8 +772,14 @@ const makeEnv = (
 
       if (!listed.ok) return listed;
 
+      const entries = Arr.flatMap(listed.value, (entry) => {
+        const entryInfo = fileInfoOf(entry, entry.path);
+
+        return entryInfo.ok ? [entryInfo.value] : [];
+      });
+
       return ok(
-        dirReaderOf(listed.value, resolved, async (entry, callContext) => {
+        dirReaderOf(entries, resolved, async (entry, callContext) => {
           const updated = await file(sandbox.files.stat(entry.path), entry.path, callContext);
 
           return updated.ok ? fileInfoOf(updated.value, entry.path) : updated;
@@ -1320,14 +1030,20 @@ const makeEnv = (
 
       const written = await file(sandbox.files.write(path, ""), path, context);
 
+      if (written.ok) tempPaths.add(path);
+
       return written.ok ? ok(path) : err(written.error);
     },
 
-    /**
-     * Nothing to clean up: every `exec` is one blocking envd call and the
-     * sandbox outlives this environment, so it owns no process of its own.
-     */
-    cleanup: async () => undefined,
+    cleanup: async (context) => {
+      const cleanupContext = withoutAbortSignal(context);
+
+      for (const path of tempPaths) {
+        await file(sandbox.files.remove(path), path, cleanupContext);
+      }
+
+      tempPaths.clear();
+    },
 
     exec: async (command, options, context) => {
       if (context.abortSignal?.aborted === true) {
@@ -1337,7 +1053,7 @@ const makeEnv = (
       if (options?.inheritEnv === false) {
         return err(
           new ExecutionError(
-            "unknown",
+            "spawn_error",
             "E2B runs every command in the sandbox's own environment and cannot drop it; pass the complete `env` with `inheritEnv` unset",
           ),
         );
@@ -1354,7 +1070,7 @@ const makeEnv = (
       if (!runnable.ok) return runnable;
 
       const cwd = options?.cwd === undefined ? env.cwd : resolve(options.cwd);
-      const tap = makeOutputTap(context, options);
+      const tap = outputTapOf(context, options);
 
       const exit = await run(
         Effect.scoped(

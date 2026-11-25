@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/async-function -- these are Promise-returning `ExecutionEnv` helpers; pi-durable's contract is Promise-based, so each `async` is the contract boundary, not un-Effect control flow.
 // oxlint-disable effecttsgo/missing-pipeable-signature -- every export here is a synchronous value helper shared by the two Promise-based sandbox adapters; a data-last overload would add a second call shape with no pipeable consumer.
 // oxlint-disable enfect/prefer-option-over-null -- these signatures mirror pi-durable's `ExecutionEnv`/`ShellExecOptions` contract, which models an unset timeout and the "not aborted" sentinel as `undefined`; `Option` would move that unwrapping into every adapter call site without changing behaviour.
 import type { Context as PiContext } from "@earendil-works/chord/context";
@@ -7,14 +8,24 @@ import {
   FileError,
   LineScanner,
   ok,
+  StreamDecoder,
   toError,
+  type BinaryReader,
+  type DirReader,
+  type FileInfo,
   type LineScan,
   type Result,
+  type ShellExecOptions,
   type ShellSpillOptions,
+  type TextLine,
+  type TextLineReader,
 } from "@earendil-works/pi-durable/env";
+import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
+import type * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import type * as Stream from "effect/Stream";
 import * as S from "effect/String";
 
 /**
@@ -67,6 +78,16 @@ export const dirnameOf = (path: string): string =>
     onSome: (index) => (index === 0 ? "/" : S.slice(0, index)(path)),
   });
 
+/** One piece of a running command's output, in the shape alchemy's sandbox handles expose. */
+export type SandboxOutput = Sandbox.ProcessOutput;
+
+/** A started command; closing what started it detaches, it keeps running. */
+export interface SandboxChild<E, R, Wait = { readonly exitCode: number }> {
+  readonly output: Stream.Stream<SandboxOutput, E, R>;
+  readonly kill: () => Effect.Effect<void, E, R>;
+  readonly wait: Effect.Effect<Wait, E, R>;
+}
+
 export const bytesOf = (content: string | Uint8Array): Uint8Array =>
   Predicate.isString(content) ? new TextEncoder().encode(content) : content;
 
@@ -103,7 +124,7 @@ export const abortedResult = <A>(
  */
 export const commandOf = (
   command: string | readonly string[],
-): Result<string | readonly [string, ...string[]], ExecutionError> => {
+): Result<Sandbox.Command, ExecutionError> => {
   if (Predicate.isString(command)) return ok(command);
 
   const [program, ...args] = command;
@@ -149,4 +170,305 @@ export const lineScanOf = (
   } catch (error) {
     return err(new FileError("invalid", "Invalid line range", path, toError(error)));
   }
+};
+
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+export const decodeText = (bytes: Uint8Array): string => textDecoder.decode(bytes);
+
+export const NEWLINE = 0x0a;
+
+export const countNewlines = (chunk: Uint8Array): number => {
+  let count = 0;
+
+  for (let index = chunk.indexOf(NEWLINE); index !== -1; index = chunk.indexOf(NEWLINE, index + 1))
+    count++;
+
+  return count;
+};
+
+/** A text line reader over text already fetched from the sandbox; neither provider streams it. */
+export const textLineReaderOf = (text: string, path: string): TextLineReader => {
+  let remaining = text;
+  let done = text === "";
+  let closed = false;
+
+  return {
+    readLine: async (context) => {
+      const aborted = abortedResult<TextLine | undefined>(context, path);
+
+      if (aborted !== undefined) return aborted;
+
+      if (closed) return closedResult("Text line reader", path);
+
+      if (done) return ok(undefined);
+
+      const newline = S.indexOf("\n")(remaining);
+
+      if (Option.isNone(newline)) {
+        const last: TextLine = { text: remaining, terminated: false };
+        remaining = "";
+        done = true;
+
+        return ok(last);
+      }
+
+      const line: TextLine = { text: S.slice(0, newline.value)(remaining), terminated: true };
+
+      remaining = S.slice(newline.value + 1)(remaining);
+      done = remaining === "";
+
+      return ok(line);
+    },
+    close: async () => {
+      closed = true;
+      remaining = "";
+    },
+  };
+};
+
+/** Positional reads over bytes already fetched from the sandbox; neither provider offers partial reads. */
+export const binaryReaderOf = (bytes: Uint8Array, info: FileInfo): BinaryReader => {
+  let closed = false;
+
+  return {
+    info: async (context) => {
+      const aborted = abortedResult<FileInfo>(context, info.path);
+
+      if (aborted !== undefined) return aborted;
+
+      return closed ? closedResult("Binary reader", info.path) : ok(info);
+    },
+    read: async (offset, length, context) => {
+      const aborted = abortedResult<Uint8Array>(context, info.path);
+
+      if (aborted !== undefined) return aborted;
+
+      if (closed) return closedResult("Binary reader", info.path);
+
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(length) ||
+        length < 0
+      ) {
+        return err(
+          new FileError(
+            "invalid",
+            "Offset and length must be non-negative safe integers",
+            info.path,
+          ),
+        );
+      }
+
+      return ok(bytes.slice(offset, offset + length));
+    },
+    scanLines: async (options, context) => {
+      const aborted = abortedResult<LineScan>(context, info.path);
+
+      if (aborted !== undefined) return aborted;
+
+      if (closed) return closedResult("Binary reader", info.path);
+
+      return lineScanOf(bytes, options, info.path);
+    },
+    close: async () => {
+      closed = true;
+    },
+  };
+};
+
+/** Pages over a directory listing already fetched from the sandbox. */
+export const dirReaderOf = (
+  entries: ReadonlyArray<FileInfo>,
+  path: string,
+  refresh: (entry: FileInfo, context: PiContext) => Promise<Result<FileInfo, FileError>>,
+): DirReader => {
+  let index = 0;
+  let closed = false;
+
+  return {
+    next: async (maxEntries, context) => {
+      const aborted = abortedResult<{ entries: FileInfo[]; done: boolean }>(context, path);
+
+      if (aborted !== undefined) return aborted;
+
+      if (closed) return closedResult("Directory reader", path);
+
+      if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {
+        return err(new FileError("invalid", "maxEntries must be a positive safe integer", path));
+      }
+
+      const page: FileInfo[] = [];
+
+      while (page.length < maxEntries && index < entries.length) {
+        const entry = entries[index];
+
+        if (entry === undefined) break;
+
+        index += 1;
+
+        const info = await refresh(entry, context);
+
+        if (!info.ok) {
+          if (info.error.code === "not_found") continue;
+
+          return info;
+        }
+
+        page.push(info.value);
+      }
+
+      return ok({ entries: page, done: index >= entries.length });
+    },
+    close: async () => {
+      closed = true;
+    },
+  };
+};
+
+export const closedResult = <A>(what: string, path: string): Result<A, FileError> =>
+  err(new FileError("invalid", `${what} is closed`, path));
+
+export const readLines = async (
+  readerFor: () => Promise<Result<TextLineReader, FileError>>,
+  maxLines: number | undefined,
+  context: PiContext,
+): Promise<Result<string[], FileError>> => {
+  if (maxLines !== undefined && maxLines <= 0) return ok([]);
+
+  const opened = await readerFor();
+
+  if (!opened.ok) return opened;
+
+  const lines: string[] = [];
+
+  try {
+    while (maxLines === undefined || lines.length < maxLines) {
+      const line = await opened.value.readLine(context);
+
+      if (!line.ok) return line;
+
+      if (line.value === undefined) break;
+
+      lines.push(line.value.text);
+    }
+
+    return ok(lines);
+  } finally {
+    await opened.value.close(context);
+  }
+};
+
+interface CallbackState {
+  failed: boolean;
+  error?: ExecutionError;
+}
+
+export interface OutputTap {
+  readonly push: (chunk: SandboxOutput) => void;
+  readonly finish: () => {
+    readonly callback: CallbackState;
+    readonly raw: Uint8Array;
+    readonly bytes: number;
+    readonly lines: number;
+    readonly spilled: boolean;
+  };
+}
+
+/** Decode a running command's output for its caller and keep the raw bytes for `spill`. */
+export const outputTapOf = (
+  context: PiContext,
+  options?: ShellExecOptions,
+): OutputTap => {
+  const stdout = new StreamDecoder();
+  const stderr = new StreamDecoder();
+  const raw: Uint8Array[] = [];
+  const counts = { bytes: 0, newlines: 0, lastByte: NEWLINE, spilled: false };
+  const callback: CallbackState = { failed: false };
+  const spill = options?.spill;
+
+  const emit = (text: string, stream: "stdout" | "stderr") => {
+    if (text === "" || options?.onOutput === undefined || callback.failed) return;
+
+    try {
+      options.onOutput(text, context, { stream });
+    } catch (error) {
+      const cause = toError(error);
+
+      callback.failed = true;
+      callback.error = new ExecutionError("callback_error", cause.message, cause);
+    }
+  };
+
+  const lines = (): number =>
+    counts.newlines + (counts.bytes > 0 && counts.lastByte !== NEWLINE ? 1 : 0);
+
+  return {
+    push: (chunk) => {
+      if (callback.failed) return;
+
+      raw.push(chunk.data);
+      counts.bytes += chunk.data.length;
+      counts.newlines += countNewlines(chunk.data);
+
+      if (chunk.data.length > 0) counts.lastByte = chunk.data[chunk.data.length - 1] ?? NEWLINE;
+
+      if (spill !== undefined && !counts.spilled) {
+        counts.spilled = exceedsSpill(counts.bytes, lines(), spill);
+      }
+
+      emit((chunk.fd === "stdout" ? stdout : stderr).decode(chunk.data), chunk.fd);
+    },
+    finish: () => {
+      emit(stdout.decode(), "stdout");
+      emit(stderr.decode(), "stderr");
+
+      return {
+        callback,
+        raw: concatBytes(raw),
+        bytes: counts.bytes,
+        lines: lines(),
+        spilled: counts.spilled,
+      };
+    },
+  };
+};
+
+
+export interface SpillFiles {
+  readonly create: (context: PiContext) => Promise<Result<string, FileError>>;
+  readonly write: (
+    path: string,
+    content: string | Uint8Array,
+    context: PiContext,
+  ) => Promise<Result<void, FileError>>;
+}
+
+/** Write a command's complete output to a fresh sandbox file once spill thresholds are crossed. */
+export const spillOf = async (
+  files: SpillFiles,
+  output: Uint8Array,
+  bytes: number,
+  lines: number,
+  spill: ShellSpillOptions | undefined,
+  context: PiContext,
+): Promise<Result<Option.Option<string>, ExecutionError>> => {
+  if (spill === undefined) return ok(Option.none());
+
+  if (!exceedsSpill(bytes, lines, spill)) return ok(Option.none());
+
+  const created = await files.create(context);
+
+  if (!created.ok) {
+    return err(new ExecutionError("unknown", created.error.message, created.error));
+  }
+
+  const written = await files.write(created.value, output, context);
+
+  if (!written.ok) {
+    return err(new ExecutionError("unknown", written.error.message, written.error));
+  }
+
+  return ok(Option.some(created.value));
 };

@@ -1125,6 +1125,31 @@ describe("E2B envOf", () => {
     }).pipe(Effect.provide(TestRuntime)),
   );
 
+  it.effect("cleans up temporary artifacts without deleting the sandbox", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const directory = yield* Effect.promise(() => env.createTempDir("pi-clean-", BACKGROUND_CONTEXT));
+      const file = yield* Effect.promise(() =>
+        env.createTempFile({ prefix: "pi-clean-", suffix: ".txt" }, BACKGROUND_CONTEXT),
+      );
+
+      if (!directory.ok || !file.ok) throw new Error("expected temporary artifacts");
+
+      yield* Effect.promise(() => env.cleanup(BACKGROUND_CONTEXT));
+
+      const directoryInfo = yield* Effect.promise(() =>
+        env.fileInfo(directory.value, BACKGROUND_CONTEXT),
+      );
+      const fileInfo = yield* Effect.promise(() => env.fileInfo(file.value, BACKGROUND_CONTEXT));
+
+      expect(directoryInfo.ok ? undefined : directoryInfo.error.code).toBe("not_found");
+      expect(fileInfo.ok ? undefined : fileInfo.error.code).toBe("not_found");
+      expect(fake.sandboxes.has("sandbox-1")).toBe(true);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
   it.effect("keeps a byte-order mark when reading text", () =>
     Effect.gen(function* () {
       const fake = makeFakeE2B();

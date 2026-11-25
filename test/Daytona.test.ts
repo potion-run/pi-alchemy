@@ -503,6 +503,14 @@ describe("Daytona envOf", () => {
         );
 
         expect(read).toStrictEqual({ ok: true, value: "hello" });
+
+        yield* Effect.promise(() => environment.cleanup(BACKGROUND_CONTEXT));
+
+        const removed = yield* Effect.promise(() =>
+          environment.exists(directory.value, BACKGROUND_CONTEXT),
+        );
+
+        expect(removed).toStrictEqual({ ok: true, value: false });
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );
