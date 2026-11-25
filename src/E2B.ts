@@ -31,6 +31,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Order from "effect/Order";
 import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -660,13 +661,13 @@ const makeEnv = (
         );
       }
 
-      if (info.value.kind !== "file" && info.value.kind !== "symlink") {
+      if (fileKindOf(stat.value.type) !== "file" && stat.value.isSymlink !== true) {
         return err(new FileError("invalid", "Not a regular file", resolved));
       }
 
       const bytes = await file(sandbox.files.read(resolved), resolved, context);
 
-      return bytes.ok ? ok(binaryReaderOf(bytes.value, info.value)) : bytes;
+      return bytes.ok ? ok(binaryReaderOf(bytes.value, { ...info.value, kind: "file" })) : bytes;
     },
 
     writeFile: writeContent,
@@ -1035,7 +1036,13 @@ const makeEnv = (
     cleanup: async (context) => {
       const cleanupContext = withoutAbortSignal(context);
 
-      for (const path of tempPaths) {
+      const paths = Arr.sortWith(
+        Arr.fromIterable(tempPaths),
+        (path: string) => -path.length,
+        Order.Number,
+      );
+
+      for (const path of paths) {
         await file(sandbox.files.remove(path), path, cleanupContext);
       }
 

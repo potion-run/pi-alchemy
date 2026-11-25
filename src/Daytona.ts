@@ -483,7 +483,6 @@ const SETTLED_STATES: ReadonlySet<string> = new Set([
   "archived",
   "build_failed",
   "destroyed",
-  "destroying",
   "error",
   "paused",
   "started",
@@ -693,7 +692,8 @@ interface EnvironmentTools {
 
 const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): ExecutionEnv => {
   const tempPaths = new Set<string>();
-  const resolve = (path: string): string => resolvePath(fileSystem.cwd, home, path);
+  const cwdState = { value: cwd };
+  const resolve = (path: string): string => resolvePath(cwdState.value, home, path);
 
   const runCommand = async (
     command: SandboxCommand,
@@ -710,10 +710,10 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
             command,
             settings.env === undefined
               ? {
-                  cwd: settings.cwd === undefined ? fileSystem.cwd : resolve(settings.cwd),
+                  cwd: settings.cwd === undefined ? cwdState.value : resolve(settings.cwd),
                 }
               : {
-                  cwd: settings.cwd === undefined ? fileSystem.cwd : resolve(settings.cwd),
+                  cwd: settings.cwd === undefined ? cwdState.value : resolve(settings.cwd),
                   env: settings.env,
                 },
           ),
@@ -1006,11 +1006,9 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
 
     const created = result.value.stdout.trim();
 
-    if (suffix === "") {
-      tempPaths.add(created);
+    tempPaths.add(created);
 
-      return ok(created);
-    }
+    if (suffix === "") return ok(created);
 
     // mktemp requires the X run at the end of its template; the suffix is
     // applied by renaming the fresh file, which can race only with ourselves.
@@ -1027,6 +1025,8 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     ).catch((cause: unknown) => fileFailedWith<void>(cause, context, created));
 
     if (!moved.ok) return moved;
+
+    tempPaths.delete(created);
     tempPaths.add(named);
 
     return ok(named);
@@ -1078,7 +1078,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
 
   const fileSystem: FileSystem = {
     id: sandbox.sandboxId,
-    cwd,
+    cwd: cwdState.value,
 
     absolutePath: (path, context) => {
       const aborted = abortedResult<string>(context, path);
@@ -1461,12 +1461,21 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     },
   };
 
-  return {
+  const environment: ExecutionEnv = {
     ...fileSystem,
     ...shellService,
     cleanup: async (context) => {
-      await fileSystem.cleanup(context);
+      await fileSystem.cleanup(withoutAbortSignal(context));
       await shellService.cleanup(context);
     },
   };
+
+  return Object.defineProperty(environment, "cwd", {
+    configurable: true,
+    enumerable: true,
+    get: () => cwdState.value,
+    set: (value: string) => {
+      cwdState.value = value;
+    },
+  });
 };

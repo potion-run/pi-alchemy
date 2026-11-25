@@ -511,6 +511,75 @@ describe("Daytona envOf", () => {
         );
 
         expect(removed).toStrictEqual({ ok: true, value: false });
+
+        const fileRemoved = yield* Effect.promise(() =>
+          environment.exists(file.value, BACKGROUND_CONTEXT),
+        );
+
+        expect(fileRemoved).toStrictEqual({ ok: true, value: false });
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("resolves relative paths through the environment's mutable cwd", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+        const nested = `${environment.cwd}/nested`;
+
+        const created = yield* Effect.promise(() =>
+          environment.createDir("nested", undefined, BACKGROUND_CONTEXT),
+        );
+
+        expect(created.ok).toBe(true);
+
+        environment.cwd = nested;
+
+        const absolute = yield* Effect.promise(() =>
+          environment.absolutePath("file.txt", BACKGROUND_CONTEXT),
+        );
+
+        expect(absolute).toStrictEqual({ ok: true, value: `${nested}/file.txt` });
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("cleans up temporary artifacts even when the caller is aborted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        const file = yield* Effect.promise(() =>
+          environment.createTempFile({ prefix: "pi-abort-", suffix: ".log" }, BACKGROUND_CONTEXT),
+        );
+
+        if (!file.ok) throw new Error("expected a temporary file");
+
+        const abort = aborting();
+
+        abort.abort();
+
+        yield* Effect.promise(() => environment.cleanup(abort.context));
+
+        const removed = yield* Effect.promise(() =>
+          environment.exists(file.value, BACKGROUND_CONTEXT),
+        );
+
+        expect(removed).toStrictEqual({ ok: true, value: false });
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );
