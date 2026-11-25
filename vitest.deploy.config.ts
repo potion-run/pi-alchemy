@@ -1,15 +1,15 @@
 import { defineConfig } from "vitest/config";
 
-// The live deploy suite runs `alchemy deploy` against a real Cloudflare
-// account, then destroys the scratch stage. It is opt-in through the same
-// provider keys the account needs: `pnpm test:deploy`.
+// Two suites share this config: the dev suite boots local workerd with no
+// credentials, and the live suite deploys to a real Cloudflare account and is
+// opt-in through the provider keys. The scripts choose which one to run.
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["test/deploy/**/*.deploy.test.ts"],
-    // A deploy builds the Worker, uploads its assets and waits for propagation;
-    // a destroy waits for the resources to go away.
-    testTimeout: 600_000,
-    hookTimeout: 1_200_000,
+    include: ["test/deploy/Cloudflare.dev.test.ts", "test/deploy/Cloudflare.deploy.test.ts"],
+    // A deploy boots workerd or builds and uploads the Worker; a destroy waits
+    // for the resources to go away.
+    testTimeout: 120_000,
+    hookTimeout: 120_000,
   },
 });
