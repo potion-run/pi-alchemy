@@ -67,7 +67,8 @@
     "prepare": "effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing && skills-npm",
     "check:snippets": "tsrs -p docs/tsconfig.json",
     "test:coverage": "vitest run --coverage --config vitest.coverage.config.ts",
-    "test:deploy": "vitest run --config vitest.deploy.config.ts"
+    "test:deploy": "vitest run --config vitest.deploy.config.ts test/deploy/Cloudflare.dev.test.ts",
+    "test:deploy:live": "vitest run --config vitest.deploy.config.ts test/deploy/Cloudflare.deploy.test.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.0",
@@ -79,6 +80,7 @@
     "@alchemy.run/daytona": "2.0.0-beta.87",
     "@alchemy.run/e2b": "2.0.0-beta.87",
     "@alchemy.run/rivet": "2.0.0-beta.87",
+    "@alchemy.run/test": "2.0.0-beta.87",
     "@cloudflare/vitest-plugin": "1.6.1",
     "@cloudflare/workers-types": "5.20261109.1",
     "@distilled.cloud/daytona": "1.0.0-rc.20",

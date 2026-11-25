@@ -4,16 +4,16 @@ import * as Effect from "effect/Effect";
 import DeployWorker from "./DeployWorker.ts";
 
 /**
- * The scratch stack the deploy suite deploys and destroys: one alchemy Worker,
- * the Api, and the live route. The stage is the only isolation, so a pinned
- * `PI_ALCHEMY_DEPLOY_STAGE` reuses a stack.
+ * The scratch stack the integration suites deploy and destroy. Local state
+ * keeps the dev suite credential-free and makes the live suite's teardown
+ * reclaim exactly what its own run created.
  */
 export default Alchemy.Stack(
   "PiAlchemyDeployTest",
-  { providers: Cloudflare.providers(), state: Cloudflare.state() },
+  { providers: Cloudflare.providers(), state: Alchemy.localState() },
   Effect.gen(function* () {
     const worker = yield* DeployWorker;
 
-    return worker.url.as<string>();
+    return { url: worker.url.as<string>() };
   }),
 );
