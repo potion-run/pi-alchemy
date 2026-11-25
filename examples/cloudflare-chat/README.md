@@ -7,11 +7,13 @@ chat example, ported to this repository's seam:
   no `wrangler.jsonc` in the deploy path.
 - **pi-alchemy** hosts the agent: a `Cloudflare.Website.Vite` site declares the
   SQLite-backed `Session` Durable Object class and binds it in `env`,
-  `Cloudflare.InferEnv` types the Worker's `env`, and
-  `CloudflareAgentSession(ctx, Assistant)` opens the host, acquires the
-  `Agent.define("Chat", ...)` definition, and arms the conversation's single
-  alarm in one scoped effect. The same Session passes `agentTelemetry` to the
-  definition, so the durable run joins the request's OTLP trace.
+  `Cloudflare.InferEnv` types the Worker's `env`, and the shared `agentObject`
+  core opens the host through `CloudflareAgentSession`, acquires the
+  `Agent.define("Chat", ...)` definition, arms the conversation's single alarm,
+  serves the published `AgentApi` over HTTP, and serves live reads over a
+  hibernating WebSocket accepted with `cloudflareAgentSockets(ctx)`. The same
+  Session passes `agentTelemetry` to the definition, so the durable run joins
+  the request's OTLP trace.
 - **Effect** runs the HTTP surface (`effect/http-api`) and the client's async
   fetch (`effect/reactivity` + `@effect/atom-react`).
 
@@ -57,23 +59,30 @@ imports the workspace package through its published export map.
   `DurableObjectNamespace<Session>` and the app never casts. The class is the
   app's own because this example also runs it directly in Workerd;
   `CloudflareAgent` is the declaration to reach for when it need not.
-- [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It opens
-  `CloudflareAgentSession` once, then serves the published `AgentApi` at
-  `/api/sessions/:id/api/agent` through `agentApiHandler`; `ChatApi` declares a
-  `Session` middleware (`src/auth.ts`) that checks the demo's `x-chat-user`
-  header before any handler runs. It builds one OTLP tracer from the
-  deployment's destination and shares it between that handler and
-  `agentTelemetry`, so the Harness's durable spans join the request trace. The
-  example keeps the hand-written object rather than `CloudflareAgentObject`
-  because it also owns an ephemeral presence socket and its
-  `webSocketMessage`/`close`/`error` hooks. Every other read and write, including
-  the conversation and activity streams, is `AgentApi` over NDJSON. No
-  hand-written command protocol sits between the browser and the agent.
+- [`src/session.ts`](./src/session.ts) — the `Session` Durable Object, built on
+  the shared `agentObject` core. The core opens the Harness through
+  `CloudflareAgentSession`, serves the published `AgentApi` at
+  `/api/sessions/:id/api/agent` (rewritten to `/api/agent` inside the object),
+  and serves live reads on a hibernating WebSocket at
+  `/api/sessions/:id/api/agent/live` (rewritten to `/api/agent/live`) through
+  `cloudflareAgentSockets(this.ctx)`. The live socket is accepted with
+  `ctx.acceptWebSocket`, keeps only a small schema-versioned attachment, and is
+  rebuilt from that attachment when the object wakes. `ChatApi` declares a
+  `Session` middleware (`src/auth.ts`) that checks the demo's display name
+  before any handler runs: writes and page reads send it in `x-chat-user`, and
+  the live handshake carries it in a display-name cookie because a browser
+  cannot set a header on a WebSocket. Presence uses the same object socket API:
+  the core hands every socket to `socketHandlers`, and `PresenceHub` claims only
+  the sockets it accepted. `src/session.ts` builds one OTLP tracer and passes it
+  to both the Api and live handlers and to `agentTelemetry`, so the Harness's
+  durable spans join the request trace. No hand-written command protocol sits
+  between the browser and the agent.
 - [`src/api.ts`](./src/api.ts) — the `HttpApi` declaration shared by the Worker
   and the React client for `POST /api/sessions`.
 - [`src/worker.ts`](./src/worker.ts) — the Worker entry: `HttpApiBuilder` for
-  `POST /api/sessions`, then the presence upgrade and the streaming `AgentApi`
-  route forwarded to the `Session` object without buffering.
+  `POST /api/sessions`, then the presence upgrade and the AgentApi/live routes
+  forwarded to the `Session` object without buffering. The object rewrites the
+  session-scoped path to its own declared route before serving it.
 - [`src/chat.ts`](./src/chat.ts) — the app-owned agent composition: models,
   registry, tools, tasks, and the default conversation settings. The deployed
   Session builds its models from the secret alchemy provisioned.
@@ -81,29 +90,49 @@ imports the workspace package through its published export map.
   typed `AtomHttpApi` client. `createSession` is an atom mutation; the landing
   page renders its `AsyncResult` with `useAtom` instead of a hand-written
   loading flag.
-- [`src/client/`](./src/client/) — the React client. `usePiSession` reads through
-  `ChatApi.clientHttp` (`Conversations.watch`, `resumableConversation`,
-  `Activity.watch`, `Entries.list`), mutates through `makeAgentAtoms`
-  (`Submit`, `CreateConversation`, `ForkConversation`), and opens the small
-  presence `WebSocket` for typing. It applies view operations with
-  `ConversationTranscript` and renders entries plus `pi.live`.
+- [`src/client/`](./src/client/) — the React client. `chat.ts` builds one
+  `makeAgentChat` client per session (`makeChat`): writes, `agentInfo`, and the
+  transcript's history pages stay on the HTTP `AgentApi`, while
+  `conversations`, `activity`, and `conversation(id).view` ride the hibernating
+  socket through `agentWebSocketClient` as the client's `liveClient`, with
+  `retryTransientErrors: true` so a dropped socket redials. The live client and
+  the HTTP runtime share `browserAtomRuntimeFactory` and the `x-chat-user`
+  header for HTTP calls. `use-chat.ts` wraps those atoms in focused hooks:
+  `useSessionUi` chooses the active conversation and reads the activity graph,
+  `useActiveConversation` folds each live view into a per-conversation
+  `ConversationTranscript` for paging, and `useChatWrites` renders the
+  `Submit`/`CreateConversation`/`ForkConversation` results and their typed
+  failures. `presence.ts` owns the ephemeral typing socket, and
+  `session-state.ts` is only the view-to-render conversion
+  (`conversationSnapshot`), with no client state of its own. There is no
+  `usePiSession` or second `ManagedRuntime`.
+- [`src/client/identity.ts`](./src/client/identity.ts) and
+  [`src/auth.ts`](./src/auth.ts) — the display-name demo, not real
+  authentication. The browser stores the display name and mirrors it into the
+  `pi-durable-user` cookie so a WebSocket handshake can carry it; the
+  `ChatApi` middleware accepts `x-chat-user` first and falls back to that
+  cookie, and `authorizeUpgrade` refuses an anonymous live upgrade.
+- [`src/routes.ts`](./src/routes.ts) — the session, AgentApi, live-read, and
+  presence path builders and the matching routes shared by the Worker, the
+  Session object, and the browser.
 
 ## Telemetry
 
-The browser runs one OTLP tracer (`src/client/telemetry.ts`): the client's
-streams, the one-shot reads, and every atom mutation share it, so a click and
-its `Submit` RPC carry one trace id. Spans export as OTLP/JSON to the app's own
-origin, `POST /api/telemetry/v1/traces`, and `src/worker.ts` relays each batch
-to the deployment's telemetry with the deployment's credentials — no ingest
-token ever reaches the browser.
+The browser runs one OTLP tracer (`src/client/telemetry.ts`): every
+`makeAgentChat` runtime and the transcript's history-page atom use
+`browserAtomRuntimeFactory`, so a click and its `Submit` RPC carry one trace
+id. There is no hand-run client effect or second `ManagedRuntime`. Spans export
+as OTLP/JSON to the app's own origin, `POST /api/telemetry/v1/traces`, and
+`src/worker.ts` relays each batch to the deployment's telemetry with the
+deployment's credentials — no ingest token ever reaches the browser.
 
 The trace continues on the server. `effect/rpc` sends the browser's trace id and
 span id with each request; the Session's RPC server makes its handler span a
 child of that span, and `src/session.ts` builds the `agentTracing(this.env)`
-tracer once and passes it to both `agentApiHandler` and `agentTelemetry`, so
-every server and durable span is exported to the same destination. A click, the
-`Submit` (or read) it causes, and the durable work it starts therefore meet in
-the collector as one trace.
+tracer once and passes it to both the Api and live handlers and
+`agentTelemetry`, so every server and durable span is exported to the same
+destination. A click, the `Submit` (or read) it causes, and the durable work it
+starts therefore meet in the collector as one trace.
 
 That is not only the RPC carriage: the agent's durable run, phase, and tool
 spans come from pi-durable's `HarnessOptions.telemetry`. `src/session.ts`
@@ -111,7 +140,7 @@ builds one OTLP tracer from the same destination and passes
 `agentTelemetry({ tracer, serviceName: "pi-durable-chat-agent" })` to
 `Agent.define`, so a browser click, the `Submit` handler, and the durable
 phase/tool spans meet in the collector as one trace. The tracer instance is
-shared with `agentApiHandler`, not built twice.
+shared with the Api and live handlers, not built twice.
 
 The demo ships no destination on purpose: with none configured the Session's
 server tracer is absent (a no-op) and the relay accepts each batch and drops
@@ -169,6 +198,12 @@ Upstream pinned pi-durable 1.5.2. This port uses 1.6.0, where one open Harness
 drives a storage. The tests that used to seed a second Harness beside the live
 one now seed committed entries directly, and the recovery suite covers a
 persisted scheduled delivery and an idle alarm.
+
+`test/atoms.test.ts` drives the per-session `makeAgentChat` client over the
+Worker, `test/live.test.ts` proves the live route upgrades with the
+`pi-durable-user` cookie and answers a plain GET with 426, and
+`test/chat-client.test.ts` covers the transcript store's earlier page, gap fill,
+and page serialization.
 
 ## License
 

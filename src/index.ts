@@ -41,6 +41,19 @@ export {
   type WebHandler,
 } from "./AgentApi.ts";
 
+export {
+  makeAgentChat,
+  type AgentChat,
+  type AgentChatConfigureConversationInput,
+  type AgentChatConversation,
+  type AgentChatCreateConversationInput,
+  type AgentChatForkConversationInput,
+  type AgentChatOptions,
+  type AgentChatSubmitInput,
+} from "./AgentChat.ts";
+
+export type { AgentFailure, AgentReadFailure, MiddlewareErrors } from "./AgentFailure.ts";
+
 export { ConversationViewSchema } from "./Protocol.ts";
 
 export type {

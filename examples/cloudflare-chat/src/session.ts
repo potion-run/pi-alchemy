@@ -1,11 +1,16 @@
 import {
   type AgentDefinition,
   Agent,
-  agentApiHandler,
+  type AgentObjectCore,
+  agentObject,
   agentTelemetry,
   Models,
 } from "@potion.run/pi-alchemy";
 import { CloudflareAgentSession } from "@potion.run/pi-alchemy/Cloudflare";
+import {
+  cloudflareAgentSockets,
+  type CloudflareAgentLiveState,
+} from "@potion.run/pi-alchemy/CloudflareAgentLive";
 import { DurableObject } from "cloudflare:workers";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -13,14 +18,12 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Tracer from "effect/Tracer";
-import { ChatApi, SessionLive } from "./auth.ts";
+import { authorizeUpgrade, ChatApi, SessionLive } from "./auth.ts";
 import { createChatHarnessOptions } from "./chat.ts";
 import type { AgentEnv } from "./env.ts";
 import { PresenceHub } from "./presence.ts";
+import { AGENT_LIVE_ROUTE, AGENT_ROUTE, PRESENCE_ROUTE } from "./routes.ts";
 import { agentTracing } from "./telemetry.ts";
-
-const agentRoute = /^\/api\/sessions\/[^/]+\/api\/agent\/?$/;
-const presenceRoute = /^\/api\/sessions\/[^/]+\/presence\/?$/;
 
 const json = (body: unknown, status: number, headers?: HeadersInit): Response =>
   Response.json(body, { status, headers });
@@ -71,22 +74,20 @@ async function sessionConfig(
 
 export class Session extends DurableObject<AgentEnv> {
   readonly #presence: PresenceHub;
-  #session!: CloudflareAgentSession;
-  #handler!: (request: Request) => Promise<Response>;
-  readonly #ready: Promise<void>;
+  readonly #core: Promise<AgentObjectCore>;
 
   constructor(ctx: DurableObjectState, env: AgentEnv) {
     super(ctx, env);
 
     this.#presence = new PresenceHub(ctx);
-    this.#ready = ctx.blockConcurrencyWhile(() => this.#initialize());
+    this.#core = ctx.blockConcurrencyWhile(() => this.#initialize());
   }
 
-  async #initialize(): Promise<void> {
+  async #initialize(): Promise<AgentObjectCore> {
     const tracing = agentTracing(this.env);
 
-    // One tracer serves both the RPC surface and the Harness; the layer's
-    // scope lives with the object, so its exporter is not closed after startup.
+    // One tracer serves the RPC handlers and the Harness; the layer's scope
+    // lives with the object, so its exporter is not closed after startup.
     const tracer =
       tracing === undefined
         ? undefined
@@ -96,42 +97,55 @@ export class Session extends DurableObject<AgentEnv> {
             ),
           );
 
-    const config = await sessionConfig(this.env, tracer);
+    const definition = await sessionConfig(this.env, tracer);
+    const traceLayer = tracer === undefined ? undefined : Layer.succeed(Tracer.Tracer, tracer);
+    const trace = traceLayer === undefined ? {} : { tracing: traceLayer };
 
-    // The host opens the Harness over this object's SQLite storage, arms the
-    // object's single alarm from `onWake`, and closes it when its scope closes.
-    const session = await Effect.runPromise(
-      CloudflareAgentSession(this.ctx, config).pipe(Scope.provide(Scope.makeUnsafe())),
+    // The shared object core opens the Harness over this object's SQLite
+    // storage, arms its single alarm, serves the Api over HTTP, and serves live
+    // reads over hibernating sockets this object accepts with
+    // `ctx.acceptWebSocket`. The core's scope lives with the object.
+    return Effect.runPromise(
+      agentObject<never>(
+        definition.config,
+        {
+          api: { path: "/api/agent", group: ChatApi.group, provide: SessionLive, ...trace },
+          live: {
+            path: "/api/agent/live",
+            group: ChatApi.group,
+            provide: SessionLive,
+            authorizeUpgrade,
+            ...trace,
+          },
+          // The object forwards every socket to these hooks. Presence ignores
+          // the agent's live sockets; the live transport ignores presence's.
+          socketHandlers: {
+            message: (socket, message) =>
+              this.#presence.owns(socket) ? this.#presence.message(socket, message) : Effect.void,
+            close: (socket, code, reason) =>
+              this.#presence.owns(socket)
+                ? this.#presence.close(socket, code, reason)
+                : Effect.void,
+            error: (socket, error) =>
+              this.#presence.owns(socket) ? this.#presence.error(socket, error) : Effect.void,
+          },
+        },
+        {
+          // SAFETY: a workerd `DurableObjectState` is this hibernating socket API; the workers-types signature spells the auto-response pair differently from the structural seam, and `cloudflareAgentSockets` only calls the runtime methods.
+          sockets: cloudflareAgentSockets(this.ctx as unknown as CloudflareAgentLiveState),
+          open: (config) => CloudflareAgentSession(this.ctx, config),
+          abort: (reason) => this.ctx.abort?.(reason),
+        },
+      ).pipe(Scope.provide(Scope.makeUnsafe())),
     );
-    const agent = session.agent;
-
-    // A storage error closes the harness. Reset the object so the next event reopens it.
-    void agent.harness.closed.then((end) => {
-      if (end.kind === "failed") this.ctx.abort("Harness failed");
-    });
-
-    const api = agentApiHandler(agent, {
-      // The Worker forwards the original `.../api/sessions/<id>/api/agent` URL,
-      // so the router's `:id` segment matches the conversation this host owns.
-      path: "/api/sessions/:id/api/agent",
-      group: ChatApi.group,
-      provide: SessionLive,
-      // A Durable Object sees the Worker's env bindings, so the destination the
-      // relay forwards to is available here. The same tracer instance the
-      // Harness uses keeps the RPC handler and durable spans in one trace.
-      tracing: tracer === undefined ? undefined : Layer.succeed(Tracer.Tracer, tracer),
-    });
-
-    this.#session = session;
-    this.#handler = api.handler;
   }
 
   override async fetch(request: Request): Promise<Response> {
-    await this.#ready;
+    const core = await this.#core;
+    const url = new URL(request.url);
+    const pathname = url.pathname;
 
-    const pathname = new URL(request.url).pathname;
-
-    if (presenceRoute.test(pathname)) {
+    if (PRESENCE_ROUTE.test(pathname)) {
       if (request.method !== "GET") {
         return json({ error: "Method not allowed" }, 405, { Allow: "GET" });
       }
@@ -148,25 +162,32 @@ export class Session extends DurableObject<AgentEnv> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    if (agentRoute.test(pathname)) return this.#handler(request);
+    // The Worker forwards the original `.../api/sessions/<id>/api/agent[/live]`
+    // URL, but the shared core matches its own declared paths exactly, so the
+    // object rewrites the path and keeps the method, headers, and body.
+    if (AGENT_LIVE_ROUTE.test(pathname)) {
+      url.pathname = "/api/agent/live";
+    } else if (AGENT_ROUTE.test(pathname)) {
+      url.pathname = "/api/agent";
+    } else {
+      return json({ error: "Not found" }, 404);
+    }
 
-    return json({ error: "Not found" }, 404);
+    return Effect.runPromise(core.fetch(new Request(url.href, request)));
   }
 
   override async alarm(): Promise<void> {
-    await this.#ready;
+    const core = await this.#core;
 
     // Re-arm from the host's current wake, then resume work a lost instance
     // left. The host serializes alarm writes and owns the object's single alarm.
-    await Effect.runPromise(this.#session.alarm);
+    await Effect.runPromise(core.alarm);
   }
 
   override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    try {
-      this.#presence.message(socket, message);
-    } catch (error) {
-      reportError("Presence message failed", error);
-    }
+    const core = await this.#core;
+
+    await Effect.runPromise(core.webSocketMessage(socket, message));
   }
 
   override async webSocketClose(
@@ -175,14 +196,14 @@ export class Session extends DurableObject<AgentEnv> {
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    try {
-      this.#presence.close(socket, code, reason);
-    } catch (error) {
-      reportError("Presence close failed", error);
-    }
+    const core = await this.#core;
+
+    await Effect.runPromise(core.webSocketClose(socket, code, reason));
   }
 
   override async webSocketError(socket: WebSocket, error: unknown): Promise<void> {
-    this.#presence.error(socket, error);
+    const core = await this.#core;
+
+    await Effect.runPromise(core.webSocketError(socket, error));
   }
 }

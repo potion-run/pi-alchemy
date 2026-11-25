@@ -6,6 +6,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import { SessionApi } from "./api.ts";
 import type { AgentEnv } from "./env.ts";
+import { PRESENCE_ROUTE, sessionIdFromApiPath, sessionPath } from "./routes.ts";
 import { Session } from "./session.ts";
 import { chatTelemetryRelay, TELEMETRY_RELAY_PATH, telemetryRequestContext } from "./telemetry.ts";
 
@@ -13,8 +14,6 @@ export { Session };
 
 const json = (body: unknown, status: number, headers?: HeadersInit): Response =>
   Response.json(body, { status, headers });
-
-const sessionRoute = /^\/api\/sessions\/([^/]+)\/(presence|api\/agent)\/?$/;
 
 /**
  * The JSON API. `HttpApiBuilder` turns the shared `SessionApi` declaration into
@@ -27,7 +26,7 @@ const Sessions = HttpApiBuilder.group(SessionApi, "sessions", (handlers) =>
     Effect.sync(() => {
       const sessionId = crypto.randomUUID();
 
-      return { sessionId, url: `/sessions/${sessionId}` };
+      return { sessionId, url: sessionPath(sessionId) };
     }),
   ),
 );
@@ -76,13 +75,13 @@ export default {
       return httpApi(request);
     }
 
-    const sessionMatch = sessionRoute.exec(url.pathname);
+    const sessionId = sessionIdFromApiPath(url.pathname);
 
-    if (sessionMatch !== null) {
+    if (sessionId !== undefined) {
       // Demo-only surface: authenticate, authorize, and rate limit before
       // exposing model-backed sessions publicly. `ChatApi`'s `Session`
       // middleware checks the display name, not a credential.
-      if (sessionMatch[2] === "presence") {
+      if (PRESENCE_ROUTE.test(url.pathname)) {
         if (request.method !== "GET") {
           return json({ error: "Method not allowed" }, 405, { Allow: "GET" });
         }
@@ -91,9 +90,11 @@ export default {
         }
       }
 
-      // Forward the request untouched: the agent API answers with NDJSON
-      // streams that must not be buffered on the way to the Durable Object.
-      return env.SESSIONS.getByName(sessionMatch[1]).fetch(request);
+      // Forward the request untouched: the published Api answers over NDJSON,
+      // the live route upgrades to a hibernating WebSocket, and the object
+      // rewrites the path to its own route before serving either. Presence
+      // upgrades take the same forwarding path.
+      return env.SESSIONS.getByName(sessionId).fetch(request);
     }
 
     return json({ error: "Not found" }, 404);

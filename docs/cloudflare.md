@@ -212,8 +212,14 @@ fails the deploy rather than the first turn.
 
 ## Reach the agent
 
-- **A browser** uses `AgentApi.clientHttp(url)`; live reads use
-  `agentWebSocketClient(url)` and `resumableConversation`.
+- **A browser** uses `AgentApi.clientHttp(url)` for writes and one-shot calls;
+  live reads use `agentWebSocketClient(url)` and `resumableConversation`.
+  `makeAgentChat(api, httpProtocol, { liveClient: agentWebSocketClient(liveUrl) })`
+  keeps the write/query atoms on HTTP while `conversations`, `activity`, and
+  `conversation(id).view` ride the hibernating socket
+  (`agentWebSocketClient` ships from `@potion.run/pi-alchemy/AgentWebSocket`);
+  pass `retryTransientErrors: true` so a dropped live read redials instead of
+  staying failed.
 - **Another Worker** either binds the tag (`yield* ChatAgent.from(ChatWorker)`)
   when both are in one stack, or binds the agent's Worker as a service
   (`env: { CHAT: worker }`, typed by `Cloudflare.InferEnv` as a `Fetcher`) and

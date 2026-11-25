@@ -11,9 +11,10 @@ import {
 } from "react";
 import { MAX_PROMPT_CHARACTERS } from "../limits.ts";
 import { ActivityPanel } from "./ActivityPanel.tsx";
+import { usePresence } from "./presence.ts";
 import type { ConversationSnapshot } from "./session-state.ts";
 import { MessageText, TranscriptList } from "./Transcript.tsx";
-import { usePiSession } from "./usePiSession.ts";
+import { useActiveConversation, useChatWrites, useSessionChat, useSessionUi } from "./use-chat.ts";
 
 interface ChatSessionProps {
   readonly sessionId: string;
@@ -33,8 +34,6 @@ const statusLabel = {
   failed: "Connection failed",
 } as const;
 
-const TYPING_IDLE_MS = 1_500;
-
 const typingLabel = (usernames: readonly string[]): string => {
   if (usernames.length === 1) return `${usernames[0]} is typing…`;
   if (usernames.length === 2) return `${usernames[0]}, ${usernames[1]} are typing…`;
@@ -50,9 +49,19 @@ const conversationIdFromLocation = (): number | undefined => {
 
 export function ChatSession({ sessionId, username }: ChatSessionProps) {
   const [initialConversationId] = useState(conversationIdFromLocation);
-  const session = usePiSession(sessionId, username, initialConversationId);
+  const chat = useSessionChat(sessionId, username);
+  const session = useSessionUi(chat, initialConversationId);
+  const presence = usePresence(sessionId, username, session.activeConversationId);
+  const conversation = useActiveConversation(chat, session.activeConversationId, presence.typing);
   const [draft, setDraft] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const submittedDraftRef = useRef("");
+  const writes = useChatWrites(chat, {
+    onSubmitted: () => {
+      setDraft((current) => (current === submittedDraftRef.current ? "" : current));
+    },
+    onConversationCreated: session.openConversation,
+    onConversationForked: session.openConversation,
+  });
   const [activityOpen, setActivityOpen] = useState(false);
   const activityToggleRef = useRef<HTMLButtonElement | null>(null);
   const activityCloseRef = useRef<HTMLButtonElement | null>(null);
@@ -66,37 +75,32 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
   const autoScrollStartRef = useRef(0);
   const autoScrollTargetRef = useRef(0);
   const autoScrollStartedAtRef = useRef(0);
-  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const typingConversationRef = useRef<number | undefined>(undefined);
   const activeConversationId = session.activeConversationId;
-  const activeConversation = session.activeConversation;
+  const activeConversation = conversation.snapshot;
   const activeSummary = session.conversations.find(({ id }) => id === activeConversationId);
   const activityCount = Object.keys(session.activity?.tasks ?? {}).length;
   const isConnected = session.status === "connected";
   const canSubmit =
-    isConnected && activeConversationId !== undefined && !submitting && draft.trim().length > 0;
-
-  const stopTyping = (): void => {
-    if (typingTimeoutRef.current !== undefined) clearTimeout(typingTimeoutRef.current);
-    typingTimeoutRef.current = undefined;
-    const conversationId = typingConversationRef.current;
-    typingConversationRef.current = undefined;
-    if (conversationId !== undefined) session.setTyping(conversationId, false);
-  };
+    isConnected &&
+    activeConversationId !== undefined &&
+    !writes.submitting &&
+    draft.trim().length > 0;
+  const error =
+    session.error ??
+    conversation.error ??
+    writes.submitError ??
+    writes.createError ??
+    writes.forkError;
 
   const updateDraft = (content: string): void => {
     setDraft(content);
+
     if (!isConnected || activeConversationId === undefined || content.length === 0) {
-      stopTyping();
+      presence.stopTyping();
       return;
     }
-    if (typingConversationRef.current !== activeConversationId) {
-      stopTyping();
-      typingConversationRef.current = activeConversationId;
-      session.setTyping(activeConversationId, true);
-    }
-    if (typingTimeoutRef.current !== undefined) clearTimeout(typingTimeoutRef.current);
-    typingTimeoutRef.current = setTimeout(stopTyping, TYPING_IDLE_MS);
+
+    presence.noteTyping();
   };
 
   const stopAutoScroll = (): void => {
@@ -135,7 +139,10 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
     autoScrollFrameRef.current = requestAnimationFrame(step);
   };
 
-  useEffect(() => () => stopTyping(), [activeConversationId, isConnected]);
+  useEffect(
+    () => () => presence.stopTyping(),
+    [presence.stopTyping, activeConversationId, isConnected],
+  );
 
   useLayoutEffect(() => {
     const transcript = transcriptRef.current;
@@ -180,20 +187,20 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
     return () => window.removeEventListener("popstate", handlePopState);
   }, []);
 
-  const submit = async (event: SubmitEvent<HTMLFormElement>): Promise<void> => {
+  const submit = (event: SubmitEvent<HTMLFormElement>): void => {
     event.preventDefault();
     const content = draft.trim();
-    if (content.length === 0 || activeConversationId === undefined || !isConnected || submitting) {
+    if (
+      content.length === 0 ||
+      activeConversationId === undefined ||
+      !isConnected ||
+      writes.submitting
+    ) {
       return;
     }
-    stopTyping();
-    setSubmitting(true);
-    try {
-      const accepted = await session.submitPrompt(activeConversationId, content);
-      if (accepted) setDraft((current) => (current === draft ? "" : current));
-    } finally {
-      setSubmitting(false);
-    }
+    presence.stopTyping();
+    submittedDraftRef.current = draft;
+    writes.submitPrompt(activeConversationId, content);
   };
 
   const trackTranscriptPosition = (): void => {
@@ -265,16 +272,20 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
           </p>
         </header>
 
-        {session.error === undefined ? null : (
+        {error === undefined ? null : (
           <p className="session-error" role="alert">
-            {session.error}
+            {error}
           </p>
         )}
 
         <nav className="conversation-navigation" aria-labelledby="conversations-heading">
           <div className="conversation-navigation-header">
             <h2 id="conversations-heading">Conversations</h2>
-            <button type="button" onClick={session.createConversation} disabled={!isConnected}>
+            <button
+              type="button"
+              onClick={writes.createConversation}
+              disabled={!isConnected || writes.creating}
+            >
               New conversation
             </button>
           </div>
@@ -346,7 +357,7 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
                 <button
                   className="text-button transcript-load"
                   type="button"
-                  onClick={() => session.loadEarlier(activeConversation.id)}
+                  onClick={() => conversation.loadEarlier()}
                 >
                   Load earlier messages
                 </button>
@@ -359,9 +370,9 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
                 onFork={
                   activeConversationId === undefined
                     ? undefined
-                    : (entryId) => session.forkConversation(activeConversationId, entryId)
+                    : (entryId) => writes.forkConversation(activeConversationId, entryId)
                 }
-                onFillGap={(gap) => session.fillGap(activeConversation.id, gap)}
+                onFillGap={(gap) => conversation.fillGap(gap)}
               />
             </>
           )}
@@ -445,7 +456,7 @@ export function ChatSession({ sessionId, username }: ChatSessionProps) {
             disabled={!isConnected || activeConversationId === undefined}
           />
           <button type="submit" disabled={!canSubmit}>
-            {submitting ? "Sending…" : "Send"}
+            {writes.submitting ? "Sending…" : "Send"}
           </button>
           <p className="typing-indicator" aria-live="polite">
             {typingLabel(activeConversation?.typing ?? [])}

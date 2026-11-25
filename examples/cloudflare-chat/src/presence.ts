@@ -1,5 +1,12 @@
+import type { AgentLiveSocket } from "@potion.run/pi-alchemy";
 import { normalizeUsername } from "./identity.ts";
 import { parsePresenceClientMessage, presenceMessage } from "./presence-wire.ts";
+
+/** The socket surface presence uses; both a workerd WebSocket and the agent's live socket satisfy it. */
+type PresenceSocket = Pick<
+  AgentLiveSocket,
+  "send" | "close" | "serializeAttachment" | "deserializeAttachment"
+>;
 
 type PresenceAttachment = {
   readonly username: string;
@@ -22,7 +29,7 @@ const isAttachment = (value: unknown): value is PresenceAttachment => {
   );
 };
 
-const attachmentOf = (socket: WebSocket): PresenceAttachment | undefined => {
+const attachmentOf = (socket: PresenceSocket): PresenceAttachment | undefined => {
   const value: unknown = socket.deserializeAttachment();
 
   return isAttachment(value) ? value : undefined;
@@ -31,7 +38,7 @@ const attachmentOf = (socket: WebSocket): PresenceAttachment | undefined => {
 const isReservedCloseCode = (code: number): boolean =>
   code === 1005 || code === 1006 || code === 1015;
 
-const reciprocateClose = (socket: WebSocket, code: number, reason: string): void => {
+const reciprocateClose = (socket: PresenceSocket, code: number, reason: string): void => {
   if (isReservedCloseCode(code)) return;
   try {
     socket.close(code, reason);
@@ -47,9 +54,20 @@ const reciprocateClose = (socket: WebSocket, code: number, reason: string): void
  */
 export class PresenceHub {
   readonly #ctx: DurableObjectState;
+  /** Only the sockets this hub accepted; the object also carries the agent's live sockets. */
+  readonly #owned = new WeakSet<object>();
 
   constructor(ctx: DurableObjectState) {
     this.#ctx = ctx;
+
+    // A hibernated object returns with the sockets it accepted. The presence
+    // attachment is the only memory of which ones this hub owns, so reclaim
+    // them before the next frame arrives.
+    for (const socket of ctx.getWebSockets()) {
+      const value: unknown = socket.deserializeAttachment();
+
+      if (isAttachment(value)) this.#owned.add(socket);
+    }
   }
 
   /** Accept one upgraded socket and remember only who it is. */
@@ -58,10 +76,16 @@ export class PresenceHub {
     const username = normalizeUsername(requested) || "Guest";
 
     this.#ctx.acceptWebSocket(socket);
+    this.#owned.add(socket);
     socket.serializeAttachment({ username } satisfies PresenceAttachment);
   }
 
-  message(socket: WebSocket, message: string | ArrayBuffer): void {
+  /** Whether this hub accepted the socket; the agent's live sockets are not its own. */
+  owns(socket: unknown): boolean {
+    return typeof socket === "object" && socket !== null && this.#owned.has(socket);
+  }
+
+  message(socket: PresenceSocket, message: string | ArrayBuffer | Uint8Array): void {
     if (typeof message !== "string") {
       reciprocateClose(socket, 1003, "Presence frames are text");
       return;
@@ -101,12 +125,12 @@ export class PresenceHub {
     if (changed) this.#broadcast(frame.conversationId);
   }
 
-  close(socket: WebSocket, code = 1000, reason = ""): void {
+  close(socket: PresenceSocket, code = 1000, reason = ""): void {
     this.#clear(socket);
     reciprocateClose(socket, code, reason);
   }
 
-  error(socket: WebSocket, error: unknown): void {
+  error(socket: PresenceSocket, error: unknown): void {
     console.error(
       JSON.stringify({
         message: "Presence WebSocket failed",
@@ -116,7 +140,7 @@ export class PresenceHub {
     this.#clear(socket);
   }
 
-  #clear(socket: WebSocket): void {
+  #clear(socket: PresenceSocket): void {
     const attachment = attachmentOf(socket);
 
     if (attachment?.typing !== true || attachment.conversationId === undefined) return;

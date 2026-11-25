@@ -209,18 +209,26 @@ export interface AgentWebSocketClientOptions {
   /** How often the client pings, and how long it waits for a frame. Default: 5 seconds. */
   readonly pingInterval?: Duration.Input;
   readonly pingTimeout?: Duration.Input;
+  /**
+   * Retry a transient socket open/read failure, so a hibernating live read
+   * reconnects instead of leaving the client permanently failed. Default: false,
+   * matching `RpcClient.layerProtocolSocket`.
+   */
+  readonly retryTransientErrors?: boolean;
 }
 
 /**
  * A typed `AgentClient` over one WebSocket to `agentWebSocketRoute`. Every call
  * in the group travels down that socket, so this is the live-read half of the
  * pair: watch a conversation here, and send its writes through `AgentApi.clientHttp`'s
- * HTTP transport. It needs a `Scope`, because the client holds the socket for
- * its transport's lifetime:
+ * HTTP transport (or pass this effect as `makeAgentChat`'s `liveClient`). It
+ * needs a `Scope`, because the client holds the socket for its transport's
+ * lifetime:
  *
- * A dropped socket fails the open read and the client dials again on the next
- * read. `resumableConversation` re-subscribes with `from` set to the newest
- * entry id it has seen, so a reconnect resumes instead of losing the window.
+ * A dropped socket fails the open read. Pass `retryTransientErrors: true` so
+ * the protocol redials instead of leaving the client permanently failed;
+ * `resumableConversation` re-subscribes with `from` set to the newest entry id
+ * it has seen, so a reconnect resumes instead of losing the window.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the URL names the Api to connect to, as `agentApiHandler(agent)` binds the agent; a pipeable form would have no self to pipe.
 export const agentWebSocketClient = (
@@ -241,6 +249,7 @@ export const agentWebSocketClient = (
       RpcClient.layerProtocolSocket({
         pingInterval: options.pingInterval,
         pingTimeout: options.pingTimeout,
+        retryTransientErrors: options.retryTransientErrors,
       }).pipe(
         Layer.provide(RpcSerialization.layerJson),
         Layer.provide(Layer.succeed(Socket.Socket, socket)),

@@ -30,6 +30,9 @@ comment carries no code at all, only the module that shows it.
   and another agent's Api as tools through `Registry.fromRpcGroup`.
 - [`snippets/agent-atoms.ts`](./snippets/agent-atoms.ts) — `makeAgentAtoms` and
   the `mutation`/`query` atoms a React app mounts.
+- [`snippets/agent-chat.ts`](./snippets/agent-chat.ts) — `makeAgentChat` and the
+  live/write atoms an app mounts, including a separate `liveClient` for a
+  hibernating live-read socket.
 - [`snippets/agent-frames.ts`](./snippets/agent-frames.ts) — folding a
   conversation's snapshot and Chord `ops` into a view, on the client stream.
 - [`snippets/agent-cli-mcp.ts`](./snippets/agent-cli-mcp.ts) — the same one-shot

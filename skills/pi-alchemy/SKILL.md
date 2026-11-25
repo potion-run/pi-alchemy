@@ -134,20 +134,30 @@ const page = yield * inProcess.conversation(conversationId).entries();
 
 Every call takes the same `{ headers }` second argument, streams included, and the client needs a `Scope` (`Effect.scoped`). The client is callable by tag too (`client("Submit", payload)`), which is what `Registry.fromRpcGroup` consumes.
 
-React with `effect/reactivity` atoms (use `@effect/atom-react` in the component):
+React with `effect/reactivity` atoms (use `@effect/atom-react` in the component).
+`makeAgentChat` is the high-level client: live conversation/activity atoms and
+typed write atoms over one runtime. `makeAgentAtoms` remains the lower-level tag
+surface when an app needs a custom pull or one-shot query:
 
 ```tsx
+const chat = makeAgentChat(ChatApi, agentProtocolHttp("/api/agent"));
+const view = useAtomValue(chat.conversation(conversationId).view);
+const [submitted, submit] = useAtom(chat.Submit);
+
+// A write carries its own command id and reports AsyncResult.waiting/AgentFailure.
+submit({ conversationId, commandId: crypto.randomUUID(), draft });
+
+// The lower-level tag form is still available:
 const Agent = makeAgentAtoms(ChatApi, agentProtocolHttp("/api/agent"));
-const submit = Agent.mutation("Submit");
-
-// A stream query is a *pull* atom: AsyncResult<{ done, items: ConversationFrame[] }>.
-const [chunk, pull] = useAtom(Agent.query("Conversation.watch", { conversationId }));
-
-// A mutation is written with its `{ payload }` envelope (and optional headers).
-submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft }, headers });
+const frames = Agent.mutation("Submit");
 ```
 
-- `items` accumulates: `items[0]` is the snapshot and later frames are ops. Fold them; there is no `view` in a later item.
+- `chat.Submit` and the other write atoms return the typed `AgentFailure`
+  (`Rejected`/`Denied`/`Unknown`), so the UI renders the atom's own waiting and
+  error state instead of a hand-written loading flag.
+- `items` on the lower-level stream query accumulates: `items[0]` is the
+  snapshot and later frames are ops. Fold them; there is no `view` in a later
+  item.
 - Nothing arrives until you `pull()`, and `waiting` means a pull is in flight. Pull once per settled chunk.
 - `Submit` does not invalidate the watch. Pull after a submit, or use the client stream.
 
@@ -234,7 +244,9 @@ An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so
 - One definition, one host. Give a second definition its own host context, Durable Object, or actor; do not merge two `AgentHost` layers in one context.
 - `AgentApi.api.ts` publishes the surface. The web imports this, never the Harness.
 - `Session.ts` owns the process: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm.
-- `web/Agent.ts` owns the client: `makeAgentAtoms`/`ChatApi.clientHttp`, optimistic rows by `commandId`, and the transcript reducer.
+- `web/Agent.ts` owns the client: `makeAgentChat` for live views and writes
+  (or `makeAgentAtoms`/`ChatApi.clientHttp` for the lower-level tag form), a
+  transcript store for paging, and typed `AgentFailure` rendering.
 - One alarm owner. A Durable Object that hosts a domain model (`makeCallback`) must not also host the agent's `CloudflareHost`.
 - Tests drive a real Harness with `MemoryHost()`; do not mock pi-durable.
 

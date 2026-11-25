@@ -1,10 +1,6 @@
 import type { ToolDiagnostic } from "@earendil-works/pi-durable";
-import type {
-  TranscriptEntry,
-  TranscriptGap,
-  TranscriptToolCall,
-  ToolProgress,
-} from "./session-state.ts";
+import type { TranscriptEntry, TranscriptToolCall, ToolProgress } from "./session-state.ts";
+import type { TranscriptGap } from "./transcript-store.ts";
 
 interface TranscriptListProps {
   readonly entries: readonly TranscriptEntry[];

@@ -1,4 +1,3 @@
-/* oxlint-disable anti-slop/no-unknown-parameters -- the erased Foldkit adapter narrows a watched Cause with the Api's own schemas; the Cause's error has no type until then. */
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc and effect/reactivity are this module's contract: the agent's published surface is an RPC group, and Foldkit is built on the same Effect streams. effect is pinned exactly, so the adapter moves with it. */
 import { applyImmutable } from "@earendil-works/chord/delta";
 import type { ConversationRecord, ConversationView, TaskGraph } from "@earendil-works/pi-durable";
@@ -9,18 +8,31 @@ import * as Effect from "effect/Effect";
 import type * as Headers from "effect/http/Headers";
 import * as Option from "effect/Option";
 import type * as Rpc from "effect/rpc/Rpc";
-import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Command, type Subscription } from "foldkit";
 import { defineMessageUnion, type MessageUnion } from "foldkit/message";
 import {
-  AgentApiError,
   type AgentApiClass,
   type AgentCallOptions,
   type AgentRpcs,
   type ClientKey,
 } from "./AgentApi.ts";
+import {
+  classifyAgentFailure,
+  denialsOf,
+  failureSchemaOf,
+  readFailureOf,
+  type AgentFailure,
+  type AgentReadFailure,
+} from "./AgentFailure.ts";
+
+export type {
+  AgentFailure as Failure,
+  AgentReadFailure as ReadFailure,
+  MiddlewareErrors,
+} from "./AgentFailure.ts";
+
 import { AgentApiConfigError } from "./Errors.ts";
 import {
   AcceptedSchema,
@@ -84,47 +96,7 @@ const AdaptedTags = [
   "Conversations.watch",
 ] as const;
 
-type AdaptedTag = (typeof AdaptedTags)[number];
-
 const adapted = new Set<string>(AdaptedTags);
-
-// oxlint-disable-next-line anti-slop-effect/no-manual-tagged-type -- this is an `Extract` over the RPCs' own tag, not a hand-declared tagged value; the tags come from `AgentApi`.
-type AdaptedOf<Rpcs extends Rpc.Any> = Extract<Rpcs, { readonly _tag: AdaptedTag }>;
-
-/** The middleware the Api applies to its adapted calls; `never` when it applies none. */
-type MiddlewareOf<Rpcs extends Rpc.Any> =
-  AdaptedOf<Rpcs> extends infer Call extends Rpc.Any
-    ? Call extends Rpc.Rpc<string, any, any, any, infer Middleware, any>
-      ? Middleware
-      : never
-    : never;
-
-/** Every middleware refusal an adapted call can answer with. */
-export type MiddlewareErrors<Rpcs extends Rpc.Any = AgentRpcs> =
-  MiddlewareOf<Rpcs> extends infer M
-    ? M extends { readonly error: infer Error extends Schema.Top }
-      ? Error["Type"]
-      : never
-    : never;
-
-/**
- * A write or one-shot read failure, shaped as domain's `Failure`:
- * `Rejected` is the host's typed answer, `Denied` is a middleware refusal, and
- * `Unknown` is a lost reply or a defect. Retrying an `Unknown` with the same
- * `commandId` is safe; `Rejected` and `Denied` are decided.
- */
-/* oxlint-disable anti-slop-effect/no-manual-tagged-type -- `Failure` is domain's Foldkit message-result contract; its `Denied` member is the Api's middleware error union, which no single Schema declared here owns. */
-export type Failure<Rpcs extends Rpc.Any = AgentRpcs> =
-  | Readonly<{ _tag: "Rejected"; rejection: AgentApiError }>
-  | Readonly<{ _tag: "Denied"; error: MiddlewareErrors<Rpcs> }>
-  | Readonly<{ _tag: "Unknown" }>;
-/* oxlint-enable anti-slop-effect/no-manual-tagged-type */
-
-/** What a live read can fail with, before the Subscription maps it to a Message. */
-export type ReadFailure<Rpcs extends Rpc.Any = AgentRpcs> =
-  | AgentApiError
-  | RpcClientError.RpcClientError
-  | MiddlewareErrors<Rpcs>;
 
 /** Per-call headers, resolved at execution time, as domain's `CommandHeaders`. */
 export class AgentHeaders extends Context.Service<
@@ -149,74 +121,6 @@ const callOptions = (headers: Option.Option<Headers.Input>): AgentCallOptions =>
     onNone: () => ({}),
     onSome: (headers) => ({ headers }),
   });
-
-/** The middleware errors of the adapted calls, the set the RPC server's exit schema unions. */
-const denialsOf = (group: ApiGroup): ReadonlyArray<Schema.Top> => {
-  const denials = Arr.flatMap(
-    Arr.filter(Arr.fromIterable(group.requests.values()), (rpc) => adapted.has(rpc._tag)),
-    (rpc) =>
-      Arr.map(
-        Arr.fromIterable(
-          // SAFETY: every value in a group's `requests` is a constructed RPC with its middleware set; the map's read type erases that.
-          (rpc as Rpc.AnyWithProps).middlewares,
-        ),
-        (middleware) => middleware.error,
-      ),
-  );
-
-  return Arr.dedupe(denials);
-};
-
-interface ApiGroup {
-  readonly requests: ReadonlyMap<string, Rpc.Any>;
-}
-
-const failureSchemaOf = <Rpcs extends Rpc.Any>(
-  denials: ReadonlyArray<Schema.Top>,
-): Schema.Schema<Failure<Rpcs>> =>
-  // SAFETY: the Denied member is the union of the middleware error schemas the adapted calls declare, so its type is `MiddlewareErrors<Rpcs>`; the other members match `Failure` member for member.
-  Schema.Union([
-    Schema.TaggedStruct("Rejected", { rejection: AgentApiError }),
-    Schema.TaggedStruct("Denied", {
-      error: denials.length === 0 ? Schema.Never : Schema.Union(denials),
-    }),
-    Schema.TaggedStruct("Unknown", {}),
-  ]) as Schema.Schema<Failure<Rpcs>>;
-
-/* oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the three members mirror domain's `Failure`; they are the value a Foldkit Command returns, not an Effect error tag. */
-const classifyFailure = <Rpcs extends Rpc.Any>(
-  denials: ReadonlyArray<Schema.Top>,
-  cause: Cause.Cause<unknown>,
-): Failure<Rpcs> => {
-  if (Cause.hasDies(cause)) return { _tag: "Unknown" };
-
-  const error = cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
-
-  if (Schema.is(AgentApiError)(error)) return { _tag: "Rejected", rejection: error };
-
-  if (Arr.some(denials, (denial) => Schema.is(denial)(error))) {
-    // SAFETY: the failing error matched one of the adapted calls' middleware error schemas, whose type is `MiddlewareErrors<Rpcs>`.
-    return { _tag: "Denied", error: error as MiddlewareErrors<Rpcs> };
-  }
-
-  return { _tag: "Unknown" };
-};
-/* oxlint-enable anti-slop-effect/no-manual-tagged-construction */
-
-const readFailureOf = <Rpcs extends Rpc.Any>(
-  denials: ReadonlyArray<Schema.Top>,
-  error: unknown,
-): ReadFailure<Rpcs> => {
-  if (Schema.is(AgentApiError)(error)) return error;
-
-  if (Arr.some(denials, (denial) => Schema.is(denial)(error))) {
-    // SAFETY: the error matched one of the adapted calls' middleware error schemas.
-    return error as MiddlewareErrors<Rpcs>;
-  }
-
-  // SAFETY: a read of an adapted call fails with the Api's own error, a middleware error, or the RPC client's transport error.
-  return error as RpcClientError.RpcClientError;
-};
 
 // --------------------------------------------------------------- messages
 
@@ -279,7 +183,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedSubmit: {
     readonly commandId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededCreateConversation: {
     readonly commandId: typeof Schema.String;
@@ -287,7 +191,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedCreateConversation: {
     readonly commandId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededForkConversation: {
     readonly commandId: typeof Schema.String;
@@ -295,7 +199,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedForkConversation: {
     readonly commandId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededGetAgent: {
     readonly requestId: typeof Schema.String;
@@ -303,7 +207,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedGetAgent: {
     readonly requestId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededConfigureConversation: {
     readonly requestId: typeof Schema.String;
@@ -311,7 +215,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedConfigureConversation: {
     readonly requestId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededListEntries: {
     readonly requestId: typeof Schema.String;
@@ -319,7 +223,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedListEntries: {
     readonly requestId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededSubmissionStatus: {
     readonly requestId: typeof Schema.String;
@@ -327,7 +231,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedSubmissionStatus: {
     readonly requestId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededSubmissionWait: {
     readonly requestId: typeof Schema.String;
@@ -335,7 +239,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedSubmissionWait: {
     readonly requestId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
   readonly SucceededListConversations: {
     readonly requestId: typeof Schema.String;
@@ -343,7 +247,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly FailedListConversations: {
     readonly requestId: typeof Schema.String;
-    readonly failure: Schema.Schema<Failure<Rpcs>>;
+    readonly failure: Schema.Schema<AgentFailure<Rpcs>>;
   };
 };
 
@@ -369,7 +273,7 @@ export interface ConversationWatchOptions<Model, Message, Rpcs extends Rpc.Any =
   readonly window?: Readonly<{ min?: number; max?: number }>;
   readonly onView: (view: ConversationView) => Message;
   readonly onFailed: (message: string) => Message;
-  readonly onFailure: (error: ReadFailure<Rpcs>) => Message;
+  readonly onFailure: (error: AgentReadFailure<Rpcs>) => Message;
   readonly onDefect: (cause: Cause.Cause<unknown>) => Message;
 }
 
@@ -377,7 +281,7 @@ export interface ConversationWatchOptions<Model, Message, Rpcs extends Rpc.Any =
 export interface ActivityWatchOptions<Model, Message, Rpcs extends Rpc.Any = AgentRpcs> {
   readonly isEnabled?: (model: Model) => boolean;
   readonly onGraph: (graph: TaskGraph) => Message;
-  readonly onFailure: (error: ReadFailure<Rpcs>) => Message;
+  readonly onFailure: (error: AgentReadFailure<Rpcs>) => Message;
   readonly onDefect: (cause: Cause.Cause<unknown>) => Message;
 }
 
@@ -386,14 +290,14 @@ export interface ConversationsWatchOptions<Model, Message, Rpcs extends Rpc.Any 
   readonly isEnabled?: (model: Model) => boolean;
   readonly onSnapshot: (conversations: ReadonlyArray<ConversationRecord>) => Message;
   readonly onChanged: (conversation: ConversationRecord) => Message;
-  readonly onFailure: (error: ReadFailure<Rpcs>) => Message;
+  readonly onFailure: (error: AgentReadFailure<Rpcs>) => Message;
   readonly onDefect: (cause: Cause.Cause<unknown>) => Message;
 }
 
 const catchReadCause =
   <Rpcs extends Rpc.Any, Message, A, E, R>(
     options: {
-      readonly onFailure: (error: ReadFailure<Rpcs>) => Message;
+      readonly onFailure: (error: AgentReadFailure<Rpcs>) => Message;
       readonly onDefect: (cause: Cause.Cause<unknown>) => Message;
     },
     denials: ReadonlyArray<Schema.Top>,
@@ -514,7 +418,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
     });
   }
 
-  const denials = denialsOf(api.group);
+  const denials = denialsOf(api.group, adapted);
   const failure = failureSchemaOf<Rpcs>(denials);
 
   const cases: MessageCases<Rpcs> = {
@@ -567,7 +471,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedSubmit({
                   commandId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -599,7 +503,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedCreateConversation({
                   commandId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -633,7 +537,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedForkConversation({
                   commandId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -662,7 +566,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedGetAgent({
                   requestId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -693,7 +597,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedConfigureConversation({
                   requestId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -724,7 +628,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedListEntries({
                   requestId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -755,7 +659,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedSubmissionStatus({
                   requestId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -786,7 +690,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedSubmissionWait({
                   requestId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),
@@ -818,7 +722,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
               Effect.succeed(
                 Message.FailedListConversations({
                   requestId,
-                  failure: classifyFailure(denials, cause),
+                  failure: classifyAgentFailure(denials, cause),
                 }),
               ),
           ),

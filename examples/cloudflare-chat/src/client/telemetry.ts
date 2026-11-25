@@ -1,6 +1,5 @@
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as OtlpSerialization from "effect/observability/OtlpSerialization";
 import * as OtlpTracer from "effect/observability/OtlpTracer";
 import * as Atom from "effect/reactivity/Atom";
@@ -18,16 +17,10 @@ export const BrowserTelemetry = OtlpTracer.layer({
 }).pipe(Layer.provide(OtlpSerialization.layerJson), Layer.provide(FetchHttpClient.layer));
 
 /**
- * The RPC atoms' runtime factory. `makeAgentAtoms` takes the factory that
- * builds an `AtomRuntime`, so every atom runs under this tracer without the
- * layer being rebuilt per atom or per session.
+ * The RPC atoms' runtime factory. `makeAgentChat` takes the factory that
+ * builds an `AtomRuntime`, so every atom and the transcript's page reads run
+ * under this tracer without the layer being rebuilt per atom or per session.
  */
 export const browserAtomRuntimeFactory: Atom.RuntimeFactory = Atom.context();
 
 browserAtomRuntimeFactory.addGlobalLayer(BrowserTelemetry);
-
-/**
- * The runtime for the client's hand-run effects (`ChatApi` streams and
- * one-shot reads), so their spans join the same trace as the atoms'.
- */
-export const browserManagedRuntime = ManagedRuntime.make(BrowserTelemetry);

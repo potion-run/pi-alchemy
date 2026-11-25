@@ -8,9 +8,7 @@ import type {
   InboxState,
   LiveState,
   RunFailure,
-  TaskGraph,
   ToolDiagnostic,
-  TranscriptItem,
   TranscriptView,
   UsageState,
 } from "@earendil-works/pi-durable";
@@ -22,6 +20,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { parseScheduledInstruction } from "../scheduled-instruction.ts";
 import { queuedInputs, type QueuedInput } from "./inbox.ts";
+import type { TranscriptGap } from "./transcript-store.ts";
 
 export type ConnectionStatus = "connecting" | "connected" | "failed";
 
@@ -60,9 +59,7 @@ export interface TranscriptEntry {
   readonly toolResult?: TranscriptToolResult;
 }
 
-/** Entries the client has not loaded, between two it has: `after` and `upTo` are exclusive. */
-export type TranscriptGap = Extract<TranscriptItem, { readonly kind: "gap" }>;
-
+/** The running turn's streamed answer, if it has started one, and a retry it is waiting on. */
 export interface LiveConversation {
   readonly active: boolean;
   readonly text: string;
@@ -112,38 +109,6 @@ export interface ConversationSnapshot {
   };
 }
 
-export interface SessionState {
-  readonly status: ConnectionStatus;
-  readonly conversations: readonly ConversationRecord[];
-  readonly activeConversationId?: number;
-  readonly snapshots: Readonly<Record<number, ConversationSnapshot>>;
-  readonly activity?: TaskGraph;
-  readonly error?: string;
-}
-
-export type SessionAction =
-  | { readonly type: "connection"; readonly status: ConnectionStatus }
-  | { readonly type: "conversations"; readonly conversations: readonly ConversationRecord[] }
-  /** One committed conversation record, upserted by id: a create, a fork, or a tool-created subagent. */
-  | { readonly type: "conversation"; readonly conversation: ConversationRecord }
-  | { readonly type: "select"; readonly conversationId: number }
-  /** A conversation's view with the client's whole transcript (`ConversationTranscript.merge()`). */
-  | { readonly type: "view"; readonly conversationId: number; readonly view: TranscriptView }
-  | { readonly type: "activity"; readonly activity: TaskGraph }
-  | {
-      readonly type: "presence";
-      readonly conversationId: number;
-      readonly usernames: readonly string[];
-    }
-  | { readonly type: "error"; readonly message: string }
-  | { readonly type: "clear-error" };
-
-export const initialSessionState: SessionState = {
-  status: "connecting",
-  conversations: [],
-  snapshots: {},
-};
-
 /** Keep a caller's desired conversation when it exists, otherwise fall back to the root, then the first. */
 export const chooseConversation = (
   conversations: readonly ConversationRecord[],
@@ -152,68 +117,6 @@ export const chooseConversation = (
   conversations.some(({ id }) => id === desired)
     ? desired
     : (conversations.find(({ id }) => id === ROOT_CONVERSATION_ID)?.id ?? conversations[0]?.id);
-
-export function sessionReducer(state: SessionState, action: SessionAction): SessionState {
-  switch (action.type) {
-    case "connection":
-      return { ...state, status: action.status };
-    case "conversations":
-      return {
-        ...state,
-        conversations: action.conversations,
-        activeConversationId: chooseConversation(action.conversations, state.activeConversationId),
-      };
-    case "conversation":
-      return {
-        ...state,
-        conversations: [
-          ...state.conversations.filter(({ id }) => id !== action.conversation.id),
-          action.conversation,
-        ].sort((left, right) => left.id - right.id),
-      };
-    case "select":
-      return { ...state, activeConversationId: action.conversationId, error: undefined };
-    case "activity":
-      return { ...state, activity: action.activity };
-    case "presence": {
-      const before =
-        state.snapshots[action.conversationId] ?? emptyConversation(action.conversationId);
-      return {
-        ...state,
-        snapshots: {
-          ...state.snapshots,
-          [action.conversationId]: { ...before, typing: action.usernames },
-        },
-      };
-    }
-    case "error":
-      return { ...state, error: action.message };
-    case "clear-error":
-      return { ...state, error: undefined };
-    case "view": {
-      const typing = state.snapshots[action.conversationId]?.typing ?? [];
-      return {
-        ...state,
-        snapshots: {
-          ...state.snapshots,
-          [action.conversationId]: conversationSnapshot(action.conversationId, action.view, typing),
-        },
-      };
-    }
-  }
-}
-
-const emptyConversation = (id: number): ConversationSnapshot => ({
-  id,
-  entries: [],
-  earlier: false,
-  gaps: [],
-  live: null,
-  tools: [],
-  compactions: [],
-  queued: [],
-  typing: [],
-});
 
 /**
  * Everything the client draws of a conversation is state in its view: the transcript, and `pi.live` for the run,

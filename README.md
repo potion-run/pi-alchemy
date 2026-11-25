@@ -91,9 +91,10 @@ failpoints, is in [`docs/testing.md`](./docs/testing.md).
   is the flat form atoms and a tool bridge consume. `CreateConversation`/`ForkConversation` take a `commandId`, so
   a retry returns the first result instead of a second conversation;
   `resumableConversation(bound, {}, options)` reconnects a dropped watch from
-  the newest entry it has seen; `makeAgentAtoms(api, protocol)` is the same
-  surface for `effect/reactivity`, so React uses `@effect/atom-react` without
-  this package depending on React;
+  the newest entry it has seen; `makeAgentChat(api, protocol)` is the high-level
+  `effect/reactivity` client with live conversation/activity atoms and typed
+  write atoms; `makeAgentAtoms(api, protocol)` is the lower-level tag surface,
+  so React uses `@effect/atom-react` without this package depending on React;
 - `AgentApi.make(name, { serve, middleware })` — publish another Api's group
   (for example a domain's `BankApi.group`) on the same surface, so one URL and
   one typed client reach both; `agentApiHandler(agent, { group, serve })`
@@ -419,7 +420,53 @@ an inferred actor would be a durable record the Harness never agreed to.
 Durable attribution is the app's own layer: commit your own entry or document,
 keyed by the `commandId` you sent.
 
-React reads the same group through `effect/reactivity` atoms:
+For a live app, `makeAgentChat` is the high-level atoms client: one runtime for
+writes and queries, folded live views, and typed write atoms. Use it once per
+agent (or per session) and read the atoms in React with `@effect/atom-react`:
+
+```typescript docs/snippets/agent-chat.ts#chat
+export const chat = makeAgentChat(
+  AgentApi,
+  agentProtocolHttp("/api/agent").pipe(Layer.provide(FetchHttpClient.layer)),
+);
+
+export const conversation = chat.conversation(1);
+
+export const submit = chat.Submit;
+```
+
+`chat.conversation(id).view` is an `AsyncResult` of a fully folded
+`ConversationView`; `chat.conversations` and `chat.activity` are live; and
+`chat.Submit`/`chat.CreateConversation`/`chat.ForkConversation` are
+`AtomResultFn`s. Render `result.waiting` and the typed `AgentFailure` instead of
+tracking a separate loading flag. Pass the protocol the same way as the typed
+client: `agentProtocolHttp(url)` for HTTP, `agentProtocolFetcher(binding)` for a
+Worker binding, or `agentProtocolInProcess(agent)` in process.
+
+A Durable Object serves writes and one-shot calls over HTTP, but its live reads
+need a hibernating WebSocket. Give the live atoms their own client so the two
+transports do not share one protocol:
+
+```typescript docs/snippets/agent-chat.ts#live
+// Writes and one-shot calls stay on HTTP; live reads ride a hibernating socket.
+export const liveChat = makeAgentChat(
+  AgentApi,
+  agentProtocolHttp("/api/agent").pipe(Layer.provide(FetchHttpClient.layer)),
+  { liveClient: agentWebSocketClient("wss://app.example/api/agent/live") },
+);
+```
+
+`liveClient` only moves `conversations`, `activity`, and
+`conversation(id).view`; `chat.runtime`, `Submit`, and the query atoms stay on
+the protocol given to `makeAgentChat`. Import `agentWebSocketClient` from
+`@potion.run/pi-alchemy/AgentWebSocket`; the live client is built lazily, so no
+socket opens until a live atom is subscribed. Pass `retryTransientErrors: true`
+to `agentWebSocketClient` so a dropped live read redials instead of leaving the
+client permanently failed; `resumableConversation` then resumes from the newest
+entry id it saw.
+
+The lower-level tag atoms remain available when an app needs a one-shot query
+or a custom pull:
 
 ```typescript docs/snippets/agent-atoms.ts#atoms
 export const Agent = makeAgentAtoms(
@@ -531,9 +578,10 @@ backs it with `Atom.pull`):
   `Agent.query` accepts `timeToLive`, `reactivityKeys`, `headers`, and
   `serializationKey` if the app needs idle eviction or hydration.
 
-For a continuously live view, prefer the typed client in an Effect fiber: it
-delivers every frame without a write per frame and without accumulating frame
-history. Fold it with the same function:
+For a continuously live view, `makeAgentChat(...).conversation(id).view` is the
+shortest path: it owns reconnect and folding. If an app needs the raw frames
+(for example to render its own accumulator), use the typed client in an Effect
+fiber:
 
 ```typescript docs/snippets/agent-frames.ts#stream
 const client = yield* AgentApi.clientHttp("https://app.example/api/agent");
@@ -551,10 +599,11 @@ const views = chat.watch().pipe(
 );
 ```
 
-The pull atom is the right tool for a view read on demand; the client stream is
-the right tool for a view that is always live. The stream is typechecked against
-`@earendil-works/chord` and this package; the React component needs `react` and
-`@effect/atom-react`, which this package does not install.
+The pull atom is the right tool for a view read on demand; `makeAgentChat` is
+the right tool for a view that is always live, and the raw client stream is the
+escape hatch when the app needs the frames themselves. The stream is typechecked
+against `@earendil-works/chord` and this package; the React component needs
+`react` and `@effect/atom-react`, which this package does not install.
 
 ### Foldkit
 
@@ -829,19 +878,22 @@ a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,
 chat app ported to this package and alchemy: a `Cloudflare.Website.Vite` site
 declares the app's `Session` Durable Object class and binds it in `env`,
 `Cloudflare.InferEnv` types that env, `CloudflareAgentSession` opens the host and
-the alarm, and `agentApiHandler` serves the published surface from
-`Session.fetch`.
+the alarm, the shared `agentObject` core serves the published surface from
+`Session.fetch`, and `cloudflareAgentSockets` serves live reads over a
+hibernating WebSocket.
 `effect/http-api` still owns `POST /api/sessions`, and an `AtomHttpApi` mutation
-creates a session from the React client. The browser reads through
-`AgentApi` (`Conversations.watch`, `resumableConversation`,
-`Activity.watch`, `Entries.list`), writes through `makeAgentAtoms` (`Submit`,
-`CreateConversation`, `ForkConversation`), and keeps one ephemeral presence
-WebSocket for typing: the conversation itself is `AgentApi` over NDJSON.
+creates a session from the React client. The browser writes through
+`makeAgentChat`'s `Submit`/`CreateConversation`/`ForkConversation` atoms and
+reads history pages over HTTP, and subscribes to `conversations`, `activity`,
+and `conversation(id).view` through `agentWebSocketClient` as the client's
+`liveClient` (which owns reconnect and resumes the watch).
+`ConversationTranscript` keeps the paged history, and a separate ephemeral
+presence WebSocket carries typing.
 
 Telemetry is wired in the example, not in the package: the browser's OTLP
 tracer exports to `/api/telemetry/v1/traces`, the Worker relays each batch to
-the deployment's collector, and the Session passes a server tracer to
-`agentApiHandler`, so a browser span and the `Submit` handler it causes share
+the deployment's collector, and the Session passes a server tracer to the Api
+and live handlers, so a browser span and the `Submit` handler it causes share
 the RPC trace context. The agent's own durable run and tool spans use the same
 tracer through `agentTelemetry({ tracer, serviceName })`, so the durable work
 joins that trace too.

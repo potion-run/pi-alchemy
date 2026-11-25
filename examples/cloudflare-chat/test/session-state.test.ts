@@ -3,14 +3,9 @@ import {
   ConversationTranscript,
   type ConversationRecord,
   type ConversationView,
-  type TaskGraph,
 } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
-import {
-  initialSessionState,
-  sessionReducer,
-  type SessionState,
-} from "../src/client/session-state.ts";
+import { chooseConversation, conversationSnapshot } from "../src/client/session-state.ts";
 import { formatScheduledInstruction } from "../src/scheduled-instruction.ts";
 
 const usage = {
@@ -58,13 +53,12 @@ const viewOf = (
 /** A client transcript that never pages: the tests below only merge views. */
 const transcript = () => new ConversationTranscript(async () => ({ items: [] }));
 
-/** Merges `view` into `client` and shows it, as the session hook does. */
+/** Merges `view` into a client transcript and shows it, as the conversation hook does. */
 const show = (
-  state: SessionState,
   view: ConversationView,
   client: ConversationTranscript = transcript(),
-): SessionState =>
-  sessionReducer(state, { type: "view", conversationId: 1, view: client.merge(view) });
+  typing: readonly string[] = [],
+) => conversationSnapshot(1, client.merge(view), typing);
 
 describe("session state", () => {
   it("renders a late join and the streamed answer from view operations", () => {
@@ -77,8 +71,8 @@ describe("session state", () => {
       "pi.usage": { models: {}, tools: {} },
     });
     const client = transcript();
-    let state = show(initialSessionState, view, client);
-    expect(state.snapshots[1]).toMatchObject({
+    let snapshot = show(view, client);
+    expect(snapshot).toMatchObject({
       entries: [{ role: "user", text: "Hello" }],
       live: { active: true, text: "Hel" },
       agent: { thinkingLevel: "off", tools: [] },
@@ -87,11 +81,11 @@ describe("session state", () => {
 
     const apply = (ops: Parameters<typeof applyImmutable>[1]) => {
       view = applyImmutable(view, ops);
-      state = show(state, view, client);
+      snapshot = show(view, client);
     };
 
     apply([["a", ["docs", "pi.live", "generation", "message", "content", 0, "text"], "lo"]]);
-    expect(state.snapshots[1]?.live).toEqual({ active: true, text: "Hello" });
+    expect(snapshot.live).toEqual({ active: true, text: "Hello" });
 
     apply([
       [
@@ -104,7 +98,7 @@ describe("session state", () => {
       ["d", ["docs", "pi.live", "generation"]],
       ["d", ["docs", "pi.live", "run"]],
     ]);
-    expect(state.snapshots[1]).toMatchObject({
+    expect(snapshot).toMatchObject({
       entries: [
         { role: "user", text: "Hello" },
         { role: "assistant", text: "Hello" },
@@ -113,62 +107,21 @@ describe("session state", () => {
     });
   });
 
-  it("selects from the conversation snapshot and upserts committed records", () => {
-    let state = sessionReducer(initialSessionState, {
-      type: "conversations",
-      conversations: [
-        conversation(1),
-        conversation(7, { owner: { conversationId: 1, taskId: 2 } }),
-      ],
-    });
-    expect(state.conversations.map(({ id }) => id)).toEqual([1, 7]);
-    expect(state.activeConversationId).toBe(1);
-
-    state = sessionReducer(state, { type: "select", conversationId: 7 });
-    expect(state.activeConversationId).toBe(7);
-
-    state = sessionReducer(state, {
-      type: "conversations",
-      conversations: [conversation(1), conversation(7), conversation(9)],
-    });
-    expect(state.activeConversationId).toBe(7);
-
-    state = sessionReducer(state, {
-      type: "conversation",
-      conversation: conversation(7, { owner: { conversationId: 1, taskId: 3 } }),
-    });
-    expect(state.conversations).toEqual([
-      { id: 1 },
-      { id: 7, owner: { conversationId: 1, taskId: 3 } },
-      { id: 9 },
-    ]);
-    expect(state.activeConversationId).toBe(7);
-  });
-
-  it("keeps a URL conversation from the first snapshot and falls back to the root", () => {
-    let state = sessionReducer(initialSessionState, { type: "select", conversationId: 7 });
-    state = sessionReducer(state, {
-      type: "conversations",
-      conversations: [conversation(1), conversation(7)],
-    });
-    expect(state.activeConversationId).toBe(7);
-
-    state = sessionReducer(state, {
-      type: "conversations",
-      conversations: [conversation(1), conversation(2)],
-    });
-    expect(state.activeConversationId).toBe(1);
-
-    state = sessionReducer(state, {
-      type: "conversations",
-      conversations: [conversation(3), conversation(4)],
-    });
-    expect(state.activeConversationId).toBe(3);
+  it("keeps a desired conversation, otherwise falls back to the root, then the first", () => {
+    expect(
+      chooseConversation(
+        [conversation(1), conversation(7, { owner: { conversationId: 1, taskId: 2 } })],
+        7,
+      ),
+    ).toBe(7);
+    expect(chooseConversation([conversation(1), conversation(2)], 9)).toBe(1);
+    expect(chooseConversation([conversation(3), conversation(4)], 9)).toBe(3);
+    expect(chooseConversation([conversation(1), conversation(7)], undefined)).toBe(1);
+    expect(chooseConversation([], 7)).toBeUndefined();
   });
 
   it("labels scheduled deliveries rather than user messages", () => {
-    const state = show(
-      initialSessionState,
+    const snapshot = show(
       viewOf([
         user(
           2,
@@ -184,7 +137,7 @@ describe("session state", () => {
         ),
       ]),
     );
-    expect(state.snapshots[1]?.entries).toEqual([
+    expect(snapshot.entries).toEqual([
       expect.objectContaining({
         role: "scheduled",
         text: "Look outside the window",
@@ -195,8 +148,7 @@ describe("session state", () => {
   });
 
   it("labels compaction and reset entries in place and strips the summary wrapper", () => {
-    const state = show(
-      initialSessionState,
+    const snapshot = show(
       viewOf([
         user(2, "Before the summary"),
         {
@@ -229,7 +181,7 @@ describe("session state", () => {
       ]),
     );
     // The view keeps the history; head markers sit where they were written.
-    expect(state.snapshots[1]?.entries).toEqual([
+    expect(snapshot.entries).toEqual([
       expect.objectContaining({ role: "user", text: "Before the summary" }),
       expect.objectContaining({
         role: "compaction",
@@ -247,8 +199,7 @@ describe("session state", () => {
 
   it("omits the rendered diagnostics block from tool result text", () => {
     const diagnostics = [{ severity: "warn", code: "truncated", message: "Output truncated" }];
-    const state = show(
-      initialSessionState,
+    const snapshot = show(
       viewOf([
         {
           id: 4,
@@ -272,7 +223,7 @@ describe("session state", () => {
         },
       ]),
     );
-    expect(state.snapshots[1]?.entries).toEqual([
+    expect(snapshot.entries).toEqual([
       expect.objectContaining({
         role: "tool",
         text: "Sunny",
@@ -288,8 +239,7 @@ describe("session state", () => {
   });
 
   it("keeps assistant tool calls structured instead of repeating them as transcript text", () => {
-    const state = show(
-      initialSessionState,
+    const snapshot = show(
       viewOf([
         {
           id: 3,
@@ -312,7 +262,7 @@ describe("session state", () => {
         },
       ]),
     );
-    expect(state.snapshots[1]?.entries).toEqual([
+    expect(snapshot.entries).toEqual([
       expect.objectContaining({
         role: "assistant",
         text: "I will check.",
@@ -322,8 +272,7 @@ describe("session state", () => {
   });
 
   it("shows tool progress, compactions, the agent, and usage from the view's documents", () => {
-    const state = show(
-      initialSessionState,
+    const snapshot = show(
       viewOf([], {
         "pi.live": {
           run: { taskId: 5, inputs: [3], turns: 1 },
@@ -353,7 +302,7 @@ describe("session state", () => {
         },
       }),
     );
-    expect(state.snapshots[1]).toMatchObject({
+    expect(snapshot).toMatchObject({
       live: { active: true, text: "" },
       tools: [
         {
@@ -376,8 +325,7 @@ describe("session state", () => {
   });
 
   it("explains a run or compaction that ended without a result", () => {
-    let state = show(
-      initialSessionState,
+    const failed = show(
       viewOf([], {
         "pi.live": {
           runFailure: { taskId: 9, inputs: [3], reason: "model_error", detail: "401 Unauthorized" },
@@ -385,33 +333,32 @@ describe("session state", () => {
         },
       }),
     );
-    expect(state.snapshots[1]?.failure).toEqual({
+    expect(failed.failure).toEqual({
       taskId: 9,
       kind: "Run",
       message: "The model request failed: 401 Unauthorized",
     });
 
-    state = show(
-      state,
+    const compacted = show(
       viewOf([], {
         "pi.live": {
           compactionFailure: { taskId: 10, trigger: "manual", error: "summary failed" },
         },
       }),
     );
-    expect(state.snapshots[1]?.failure).toEqual({
+    expect(compacted.failure).toEqual({
       taskId: 10,
       kind: "Compaction",
       message: "summary failed",
     });
 
-    state = show(state, viewOf([], { "pi.live": { run: { taskId: 11, inputs: [12], turns: 0 } } }));
-    expect(state.snapshots[1]?.failure).toBeUndefined();
+    expect(
+      show(viewOf([], { "pi.live": { run: { taskId: 11, inputs: [12], turns: 0 } } })).failure,
+    ).toBeUndefined();
   });
 
   it("lists queued inputs from the inbox document, without passive writes", () => {
-    const state = show(
-      initialSessionState,
+    const snapshot = show(
       viewOf([], {
         "pi.inbox": {
           items: [
@@ -426,7 +373,7 @@ describe("session state", () => {
         },
       }),
     );
-    expect(state.snapshots[1]?.queued).toEqual([
+    expect(snapshot.queued).toEqual([
       { submissionId: 5, mode: "followUp", text: "Next question" },
       { submissionId: 6, mode: "steer", text: "Faster\n[Image]" },
     ]);
@@ -434,108 +381,17 @@ describe("session state", () => {
 
   it("offers earlier entries and missing ranges the client has not loaded", () => {
     const client = transcript();
-    let state = show(
-      initialSessionState,
-      viewOf([user(11, "Eleven"), user(12, "Twelve")], {}, 10),
-      client,
-    );
-    expect(state.snapshots[1]).toMatchObject({ earlier: true, gaps: [] });
+    let snapshot = show(viewOf([user(11, "Eleven"), user(12, "Twelve")], {}, 10), client);
+    expect(snapshot).toMatchObject({ earlier: true, gaps: [] });
 
     // A reconnect whose window starts past what the client holds leaves a gap between them.
-    state = show(state, viewOf([user(20, "Twenty")], {}, 15), client);
-    expect(state.snapshots[1]?.entries.map(({ id }) => id)).toEqual([11, 12, 20]);
-    expect(state.snapshots[1]?.gaps).toEqual([{ kind: "gap", after: 12, upTo: 20 }]);
+    snapshot = show(viewOf([user(20, "Twenty")], {}, 15), client);
+    expect(snapshot.entries.map(({ id }) => id)).toEqual([11, 12, 20]);
+    expect(snapshot.gaps).toEqual([{ kind: "gap", after: 12, upTo: 20 }]);
   });
 
-  it("keeps typing presence when the view changes", () => {
-    let state = sessionReducer(initialSessionState, {
-      type: "presence",
-      conversationId: 1,
-      usernames: ["Bob"],
-    });
-    state = show(state, viewOf([user(2, "Hi")]));
-    expect(state.snapshots[1]?.typing).toEqual(["Bob"]);
-  });
-
-  it("tracks typing presence per conversation", () => {
-    let state = sessionReducer(initialSessionState, {
-      type: "presence",
-      conversationId: 2,
-      usernames: ["Anne", "John"],
-    });
-    expect(state.snapshots[2]?.typing).toEqual(["Anne", "John"]);
-
-    state = sessionReducer(state, {
-      type: "presence",
-      conversationId: 2,
-      usernames: [],
-    });
-    expect(state.snapshots[2]?.typing).toEqual([]);
-  });
-
-  it("tracks the session activity graph from Activity.watch", () => {
-    const activity = {
-      tasks: {
-        "4": {
-          id: 4,
-          kind: "pi.generation",
-          conversationId: 1,
-          background: false,
-          abortRequested: false,
-          state: { status: "running", phase: "stream" },
-          conversations: [],
-        },
-      },
-    } as unknown as TaskGraph;
-
-    const state = sessionReducer(initialSessionState, { type: "activity", activity });
-    expect(state.activity?.tasks["4"]).toMatchObject({
-      kind: "pi.generation",
-      state: { status: "running", phase: "stream" },
-    });
-  });
-
-  it("keeps conversation owners in the conversation list", () => {
-    const state = sessionReducer(initialSessionState, {
-      type: "conversations",
-      conversations: [
-        conversation(1),
-        conversation(7, { owner: { conversationId: 1, taskId: 2 } }),
-      ],
-    });
-    expect(state.conversations).toEqual([
-      { id: 1 },
-      { id: 7, owner: { conversationId: 1, taskId: 2 } },
-    ]);
-  });
-
-  it("adds a committed subagent conversation without replacing the conversation list", () => {
-    const initial = sessionReducer(initialSessionState, {
-      type: "conversations",
-      conversations: [conversation(1)],
-    });
-    const state = sessionReducer(initial, {
-      type: "conversation",
-      conversation: conversation(7, { owner: { conversationId: 1, taskId: 2 } }),
-    });
-
-    expect(state.conversations).toEqual([
-      { id: 1 },
-      { id: 7, owner: { conversationId: 1, taskId: 2 } },
-    ]);
-  });
-
-  it("turns connection changes and failures into renderable state", () => {
-    let state = sessionReducer(initialSessionState, { type: "connection", status: "connected" });
-    expect(state.status).toBe("connected");
-
-    state = sessionReducer(state, { type: "error", message: "The session is not connected" });
-    expect(state.error).toBe("The session is not connected");
-
-    state = sessionReducer(state, { type: "clear-error" });
-    expect(state.error).toBeUndefined();
-
-    state = sessionReducer(state, { type: "connection", status: "failed" });
-    expect(state.status).toBe("failed");
+  it("renders the active conversation's typers", () => {
+    const snapshot = show(viewOf([user(2, "Hi")]), transcript(), ["Bob"]);
+    expect(snapshot.typing).toEqual(["Bob"]);
   });
 });

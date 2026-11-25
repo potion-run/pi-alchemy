@@ -2042,7 +2042,10 @@ export const resumableConversation = <Rpcs extends Rpc.Any = AgentRpcs>(
 
 // ------------------------------------------------------------------- atoms
 
-export interface AgentAtoms extends AtomRpc.AtomRpcClient<AgentAtoms, string, AgentRpcs> {}
+export interface AgentAtoms<
+  Name extends string = string,
+  Rpcs extends Rpc.Any = AgentRpcs,
+> extends AtomRpc.AtomRpcClient<AgentAtoms<Name, Rpcs>, `AgentClient:${Name}`, Rpcs> {}
 
 export interface AgentAtomsOptions {
   /**
@@ -2062,24 +2065,23 @@ export interface AgentAtomsOptions {
  * `docs/snippets/agent-atoms.ts` does.
  */
 /** What `AtomRpc` reads to build the atom client. */
-interface AgentAtomsSettings {
-  readonly group: RpcGroup.RpcGroup<AgentRpcs>;
+interface AgentAtomsSettings<Rpcs extends Rpc.Any> {
+  readonly group: RpcGroup.RpcGroup<Rpcs>;
   readonly protocol: Layer.Layer<RpcClient.Protocol>;
   // oxlint-disable-next-line enfect/prefer-option-over-null -- `AtomRpc`'s options take an absent `runtime` as "the registry's own"; an `Option` would have to be unwrapped back into that shape.
   readonly runtime: Atom.RuntimeFactory | undefined;
 }
 
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the Api and its protocol are the whole input; a pipeable form would pick one arbitrarily.
-export const makeAgentAtoms = (
-  api: { readonly apiName: string; readonly group: unknown },
+export const makeAgentAtoms = <Name extends string, Rpcs extends Rpc.Any = AgentRpcs>(
+  api: { readonly apiName: Name; readonly group: RpcGroup.RpcGroup<Rpcs> },
   protocol: Layer.Layer<RpcClient.Protocol>,
   options: AgentAtomsOptions = {},
-): AtomRpc.AtomRpcClient<AgentAtoms, string, AgentRpcs> => {
-  const make = AtomRpc.Service<AgentAtoms>();
+): AgentAtoms<Name, Rpcs> => {
+  const make = AtomRpc.Service<AgentAtoms<Name, Rpcs>>();
 
-  const settings: AgentAtomsSettings = {
-    // SAFETY: every agent Api publishes the calls `AgentRpcs` names.
-    group: api.group as RpcGroup.RpcGroup<AgentRpcs>,
+  const settings: AgentAtomsSettings<Rpcs> = {
+    group: api.group,
     protocol,
     runtime: options.runtime,
   };
@@ -2089,7 +2091,7 @@ export const makeAgentAtoms = (
       ? { group: settings.group, protocol: settings.protocol }
       : { group: settings.group, protocol: settings.protocol, runtime: settings.runtime };
 
-  return make<`AgentClient:${string}`, AgentRpcs, never, RpcClient.Protocol>(
+  return make<`AgentClient:${Name}`, Rpcs, never, RpcClient.Protocol>(
     `AgentClient:${api.apiName}`,
     chosen,
   );

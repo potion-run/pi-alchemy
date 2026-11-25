@@ -1,4 +1,4 @@
-import { agentProtocolHttp, makeAgentAtoms } from "@potion.run/pi-alchemy";
+import { agentProtocolHttp, makeAgentChat } from "@potion.run/pi-alchemy";
 import { exports } from "cloudflare:workers";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -11,6 +11,8 @@ import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vitest";
 import { ChatApi } from "../src/auth.ts";
+import { makePageEntries } from "../src/client/page-entries.ts";
+import { settledAtom } from "../src/client/settled-atom.ts";
 
 const workerHttpClient = (): Layer.Layer<HttpClient.HttpClient> =>
   Layer.succeed(
@@ -50,37 +52,38 @@ const settled = <A, E>(
     write();
   });
 
-const openAtoms = (sessionId: string) => {
-  const Agent = makeAgentAtoms(
+const openChat = (sessionId: string, headers?: Record<string, string>) => {
+  const chat = makeAgentChat(
     ChatApi,
     agentProtocolHttp(`https://example.com/api/sessions/${sessionId}/api/agent`).pipe(
       Layer.provide(workerHttpClient()),
     ),
+    headers === undefined ? {} : { headers },
   );
   const registry = AtomRegistry.make();
-  const submit = Agent.mutation("Submit");
+  const submit = chat.Submit;
 
   registry.mount(submit);
 
-  return { registry, submit };
+  return { chat, registry, submit };
 };
 
 const writeDraft = (commandId: string) => ({
   conversationId: 1,
   commandId,
-  draft: { type: "write" as const, entry: { kind: "app.note", data: { text: "from atoms" } } },
+  draft: {
+    type: "write" as const,
+    entry: { kind: "app.note", data: { text: "from the chat client" } },
+  },
 });
 
-describe("AgentApi atoms", () => {
-  it("submits a write through the mutation atom with the caller header", async () => {
-    const { registry, submit } = openAtoms("atom-submit");
+describe("AgentChat client", () => {
+  it("submits a write through the per-session client with its caller header", async () => {
+    const { registry, submit } = openChat("chat-submit", { "x-chat-user": "Alice" });
 
     try {
       const accepted = await settled(registry, submit, () => {
-        registry.set(submit, {
-          payload: writeDraft("atom-write"),
-          headers: { "x-chat-user": "Alice" },
-        });
+        registry.set(submit, writeDraft("chat-write"));
       });
 
       expect(accepted.conversationId).toBe(1);
@@ -89,16 +92,52 @@ describe("AgentApi atoms", () => {
     }
   });
 
-  it("refuses a mutation without the caller header", async () => {
-    const { registry, submit } = openAtoms("atom-refused");
+  it("refuses a write without the caller header", async () => {
+    const { registry, submit } = openChat("chat-refused");
 
     try {
       const refused = await settled(registry, submit, () => {
-        registry.set(submit, { payload: writeDraft("atom-refused") });
+        registry.set(submit, writeDraft("chat-refused"));
       }).catch((error: unknown) => error);
 
-      expect(refused).toBeInstanceOf(Error);
-      expect(String(refused)).toContain("x-chat-user");
+      expect(refused).toMatchObject({
+        _tag: "Rejected",
+        rejection: { message: expect.stringContaining("x-chat-user") },
+      });
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("pages the transcript through the app atom with the caller header", async () => {
+    const { chat, registry } = openChat("chat-page");
+
+    try {
+      const page = await settledAtom(
+        registry,
+        makePageEntries(chat, { "x-chat-user": "Alice" })(1),
+        {
+          query: { order: "ascending" },
+          limit: 10,
+        },
+      );
+
+      expect(Array.isArray(page.items)).toBe(true);
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("refuses a page without the caller header", async () => {
+    const { chat, registry } = openChat("chat-page-refused");
+
+    try {
+      const refused = await settledAtom(registry, makePageEntries(chat, {})(1), {
+        query: {},
+        limit: 10,
+      }).catch((error: unknown) => error);
+
+      expect(refused).toMatchObject({ message: expect.stringContaining("x-chat-user") });
     } finally {
       registry.dispose();
     }

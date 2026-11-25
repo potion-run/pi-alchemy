@@ -1,20 +1,19 @@
 import { useAtom } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { type SubmitEvent, useEffect, useState } from "react";
+import { SESSION_ROUTE } from "../routes.ts";
 import { ChatSession } from "./ChatSession.tsx";
 import { loadUsername, MAX_USERNAME_CHARACTERS, saveUsername } from "./identity.ts";
 import { createSession } from "./session-creation.ts";
-
-const sessionRoute = /^\/sessions\/([^/]+)\/?$/;
 
 export function App() {
   const pathname = window.location.pathname;
   if (pathname === "/") return <LandingPage />;
 
-  const match = sessionRoute.exec(pathname);
+  const match = SESSION_ROUTE.exec(pathname);
   if (match !== null && match[1].length > 0) {
-    // Keep the session ID as the opaque encoded path segment PartySocket will reuse.
-    return <ExistingSession sessionId={match[1]} />;
+    // Keep the session ID as the opaque encoded path segment the presence socket reuses.
+    return <ExistingSession key={match[1]} sessionId={match[1]} />;
   }
 
   return (
