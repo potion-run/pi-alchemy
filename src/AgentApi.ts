@@ -719,10 +719,12 @@ export interface AgentApiClass<Name extends string, Rpcs extends Rpc.Any = Agent
   /** {@link client} over {@link agentProtocolFetcher}: typed calls through a service binding, with no URL. */
   readonly clientFetcher: (
     fetcher: FetcherLike,
+    options?: AgentFetcherOptions,
   ) => Effect.Effect<AgentClient<Rpcs>, never, Scope.Scope | Rpc.MiddlewareClient<Rpcs>>;
   /** {@link layerClient} over {@link agentProtocolFetcher}. */
   readonly layerClientFetcher: (
     fetcher: FetcherLike,
+    options?: AgentFetcherOptions,
   ) => Layer.Layer<ClientKey<Name>, never, Rpc.MiddlewareClient<Rpcs>>;
   /** {@link client} over {@link agentProtocolInProcess}: the same calls, no network. */
   readonly clientInProcess: (
@@ -946,8 +948,8 @@ const buildAgentApi = <Name extends string, Rpcs extends Rpc.Any>(
     layerClient,
     clientHttp: (url) => clientOver(agentProtocolHttp(url)),
     layerClientHttp: (url) => layerOver(agentProtocolHttp(url)),
-    clientFetcher: (fetcher) => clientOver(agentProtocolFetcher(fetcher)),
-    layerClientFetcher: (fetcher) => layerOver(agentProtocolFetcher(fetcher)),
+    clientFetcher: (fetcher, options) => clientOver(agentProtocolFetcher(fetcher, options)),
+    layerClientFetcher: (fetcher, options) => layerOver(agentProtocolFetcher(fetcher, options)),
     clientInProcess: (agent, options) =>
       clientOver(makeProtocolInProcess(asAnyGroup(group), agent, options ?? {})),
     layerClientInProcess: (agent, options) =>
@@ -1829,7 +1831,18 @@ export const agentProtocolHttp = (
  * The URL a service binding calls. The binding ignores the host, so only the
  * path has to match the route `agentApiFetch` registered.
  */
-const FETCHER_URL = "http://agent-fetcher/api/agent";
+/**
+ * Where a fetcher-backed client sends its calls. The binding ignores the host;
+ * the path is the route the host Worker mounts the Api at, so it must match
+ * `agentApiHandler`'s `path`.
+ */
+const fetcherUrl = (path: string): string => `http://agent-fetcher${path}`;
+
+/** The route a fetcher-backed client calls. */
+export interface AgentFetcherOptions {
+  /** The route the agent's Api is served at. Default: `/api/agent`. */
+  readonly path?: string;
+}
 
 /**
  * The HTTP protocol for an agent Api over a service binding (NDJSON), so a
@@ -1837,8 +1850,11 @@ const FETCHER_URL = "http://agent-fetcher/api/agent";
  * {@link AgentApiClass.clientFetcher}, or provide it wherever a typed client
  * is built.
  */
-export const agentProtocolFetcher = (fetcher: FetcherLike): Layer.Layer<RpcClient.Protocol> =>
-  RpcClient.layerProtocolHttp({ url: FETCHER_URL }).pipe(
+export const agentProtocolFetcher = (
+  fetcher: FetcherLike,
+  options: AgentFetcherOptions = {},
+): Layer.Layer<RpcClient.Protocol> =>
+  RpcClient.layerProtocolHttp({ url: fetcherUrl(options.path ?? "/api/agent") }).pipe(
     Layer.provide(RpcSerialization.layerNdjson),
     Layer.provide(
       Layer.succeed(

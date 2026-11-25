@@ -94,17 +94,17 @@ describe("AgentApi.clientFetcher", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const agent = yield* PiDurable({ models });
-          const fetch = yield* AgentApi.fetch(agent);
+          const fetch = yield* AgentApi.fetch(agent, { path: "/api/chat" });
           const routed: Array<string> = [];
           const fetcher = yield* recordingFetcher(fetch, routed);
 
-          const client = yield* AgentApi.clientFetcher(fetcher);
+          const client = yield* AgentApi.clientFetcher(fetcher, { path: "/api/chat" });
 
           const page = yield* client.conversation(agent.conversationId).entries();
 
           expect(page.items).toStrictEqual([]);
           expect(routed).toHaveLength(1);
-          expect(routed[0]).toContain("/api/agent");
+          expect(routed[0]).toContain("/api/chat");
         }),
       ),
     );
