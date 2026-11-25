@@ -377,10 +377,7 @@ export interface OutputTap {
 }
 
 /** Decode a running command's output for its caller and keep the raw bytes for `spill`. */
-export const outputTapOf = (
-  context: PiContext,
-  options?: ShellExecOptions,
-): OutputTap => {
+export const outputTapOf = (context: PiContext, options?: ShellExecOptions): OutputTap => {
   const stdout = new StreamDecoder();
   const stderr = new StreamDecoder();
   const raw: Uint8Array[] = [];
@@ -435,7 +432,6 @@ export const outputTapOf = (
   };
 };
 
-
 export interface SpillFiles {
   readonly create: (context: PiContext) => Promise<Result<string, FileError>>;
   readonly write: (
@@ -445,15 +441,24 @@ export interface SpillFiles {
   ) => Promise<Result<void, FileError>>;
 }
 
+export interface SpillInput {
+  readonly files: SpillFiles;
+  readonly output: Uint8Array;
+  readonly bytes: number;
+  readonly lines: number;
+  readonly spill: ShellSpillOptions | undefined;
+  readonly context: PiContext;
+}
+
 /** Write a command's complete output to a fresh sandbox file once spill thresholds are crossed. */
-export const spillOf = async (
-  files: SpillFiles,
-  output: Uint8Array,
-  bytes: number,
-  lines: number,
-  spill: ShellSpillOptions | undefined,
-  context: PiContext,
-): Promise<Result<Option.Option<string>, ExecutionError>> => {
+export const spillOf = async ({
+  files,
+  output,
+  bytes,
+  lines,
+  spill,
+  context,
+}: SpillInput): Promise<Result<Option.Option<string>, ExecutionError>> => {
   if (spill === undefined) return ok(Option.none());
 
   if (!exceedsSpill(bytes, lines, spill)) return ok(Option.none());

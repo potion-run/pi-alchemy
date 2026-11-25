@@ -22,6 +22,7 @@ import {
   type WatchTarget,
 } from "@earendil-works/pi-durable/env";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -43,7 +44,6 @@ import {
   concatBytes,
   dirReaderOf,
   dirnameOf,
-  exceedsSpill,
   outputTapOf,
   normalizePath,
   readLines,
@@ -113,11 +113,11 @@ export interface SandboxFiles {
   ): Stream.Stream<SandboxWatchEvent, SandboxFailure, RuntimeContext>;
 }
 
-/** The options this adapter sends to E2B's `start`; E2B's own `StartOptions` satisfies it. */
-export interface SandboxStartOptions {
-  readonly cwd?: string;
-  readonly env?: Readonly<Record<string, string>>;
-}
+/** The start options this adapter applies; the rest of E2B's are not used. */
+export type SandboxStartOptions = Pick<Sandbox.ExecOptions, "cwd" | "env">;
+
+/** A command for the sandbox: a shell line, or a non-empty argument vector run without a shell. */
+export type SandboxCommand = Sandbox.Command;
 
 /** What a finished sandbox command printed; E2B's `ExecResult` satisfies it. */
 export interface SandboxExecResult {
@@ -132,11 +132,7 @@ export interface SandboxExecResult {
 export type SandboxOutput = SandboxEnvOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
-export interface SandboxChild {
-  readonly output: Stream.Stream<SandboxOutput, SandboxFailure, RuntimeContext>;
-  readonly kill: (
-    signal?: "SIGTERM" | "SIGKILL",
-  ) => Effect.Effect<void, SandboxFailure, RuntimeContext>;
+export interface SandboxChild extends Pick<Sandbox.Process<SandboxFailure>, "output" | "kill"> {
   readonly wait: Effect.Effect<SandboxExecResult, SandboxFailure, RuntimeContext>;
 }
 
@@ -145,7 +141,7 @@ export interface SandboxHandle {
   readonly sandboxId: string;
   readonly files: SandboxFiles;
   start(
-    command: string | readonly [string, ...string[]],
+    command: SandboxCommand,
     options?: SandboxStartOptions,
   ): Effect.Effect<SandboxChild, SandboxFailure, RuntimeContext | Scope.Scope>;
 }
@@ -393,7 +389,7 @@ const watchPlanFor = async (
 
     if (!info.ok) return info;
 
-    if (info.value.kind === "directory") {
+    if (info.value.kind === "directory" || fileKindOf(stat.value.type) === "directory") {
       return ok({
         base,
         root: base,
@@ -426,7 +422,8 @@ const watchPlanFor = async (
 
       if (!info.ok) return info;
 
-      if (info.value.kind === "directory") break;
+      if (info.value.kind === "directory" || fileKindOf(parentStat.value.type) === "directory")
+        break;
     } else if (parentStat.error.code !== "not_found") {
       return parentStat;
     }
@@ -561,14 +558,14 @@ const makeEnv = (
     options: ShellExecOptions | undefined,
     context: PiContext,
   ): Promise<Result<Option.Option<string>, ExecutionError>> =>
-    spillOf(
-      { create: createOutputFile, write: writeContent },
-      output.raw,
-      output.bytes,
-      output.lines,
-      options?.spill,
+    spillOf({
+      files: { create: createOutputFile, write: writeContent },
+      output: output.raw,
+      bytes: output.bytes,
+      lines: output.lines,
+      spill: options?.spill,
       context,
-    );
+    });
 
   const completed = async (
     result: SandboxExecResult,
@@ -657,7 +654,7 @@ const makeEnv = (
 
       if (!info.ok) return info;
 
-      if (info.value.kind === "directory") {
+      if (fileKindOf(stat.value.type) === "directory") {
         return err(
           new FileError("is_directory", "EISDIR: illegal operation on a directory, read", resolved),
         );
@@ -764,7 +761,7 @@ const makeEnv = (
 
       if (!info.ok) return info;
 
-      if (info.value.kind !== "directory") {
+      if (fileKindOf(stat.value.type) !== "directory") {
         return err(new FileError("not_directory", "Not a directory", resolved));
       }
 
@@ -973,7 +970,7 @@ const makeEnv = (
 
         if (!parentInfo.ok) return parentInfo;
 
-        if (parentInfo.value.kind !== "directory") {
+        if (fileKindOf(stat.value.type) !== "directory") {
           return err(new FileError("not_directory", "ENOTDIR: not a directory", parent));
         }
       }

@@ -1130,7 +1130,10 @@ describe("E2B envOf", () => {
       const fake = makeFakeE2B();
       const env = yield* builtFor(fake.client, alice);
 
-      const directory = yield* Effect.promise(() => env.createTempDir("pi-clean-", BACKGROUND_CONTEXT));
+      const directory = yield* Effect.promise(() =>
+        env.createTempDir("pi-clean-", BACKGROUND_CONTEXT),
+      );
+
       const file = yield* Effect.promise(() =>
         env.createTempFile({ prefix: "pi-clean-", suffix: ".txt" }, BACKGROUND_CONTEXT),
       );
@@ -1142,6 +1145,7 @@ describe("E2B envOf", () => {
       const directoryInfo = yield* Effect.promise(() =>
         env.fileInfo(directory.value, BACKGROUND_CONTEXT),
       );
+
       const fileInfo = yield* Effect.promise(() => env.fileInfo(file.value, BACKGROUND_CONTEXT));
 
       expect(directoryInfo.ok ? undefined : directoryInfo.error.code).toBe("not_found");

@@ -24,6 +24,7 @@ import {
   type TextLineReader,
   type WatchTarget,
 } from "@earendil-works/pi-durable/env";
+import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -76,9 +77,7 @@ export interface SandboxCommandOptions {
 export type SandboxOutput = SandboxEnvOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
-export interface SandboxChild {
-  readonly output: Stream.Stream<SandboxOutput, SandboxFault, SandboxRuntime>;
-  readonly kill: () => Effect.Effect<void, SandboxFault, SandboxRuntime>;
+export interface SandboxChild extends Pick<Sandbox.Process<SandboxFault>, "output" | "kill"> {
   readonly wait: Effect.Effect<{ readonly exitCode: number }, SandboxFault, SandboxRuntime>;
 }
 
@@ -1411,7 +1410,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       const spillFiles = {
         create: (spillContext: Context) => tempPath("pi-output-", ".log", spillContext),
         write: (path: string, content: string | Uint8Array, spillContext: Context) =>
-          writeBytes(path, content, spillContext),
+          writeBytes(path, bytesOf(content), spillContext),
       };
 
       if (!result.ok) {
@@ -1422,14 +1421,14 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
           return result;
         }
 
-        const spilled = await spillOf(
-          spillFiles,
-          output.raw,
-          output.bytes,
-          output.lines,
-          options?.spill,
-          withoutAbortSignal(context),
-        );
+        const spilled = await spillOf({
+          files: spillFiles,
+          output: output.raw,
+          bytes: output.bytes,
+          lines: output.lines,
+          spill: options?.spill,
+          context: withoutAbortSignal(context),
+        });
 
         if (spilled.ok && Option.isSome(spilled.value)) {
           result.error.spillPath = spilled.value.value;
@@ -1440,14 +1439,14 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
 
       if (!output.spilled || options?.spill === undefined) return result;
 
-      const spilled = await spillOf(
-        spillFiles,
-        output.raw,
-        output.bytes,
-        output.lines,
-        options.spill,
+      const spilled = await spillOf({
+        files: spillFiles,
+        output: output.raw,
+        bytes: output.bytes,
+        lines: output.lines,
+        spill: options.spill,
         context,
-      );
+      });
 
       if (!spilled.ok) return spilled;
 
