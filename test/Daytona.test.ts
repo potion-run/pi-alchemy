@@ -424,7 +424,7 @@ describe("Daytona envOf", () => {
     ),
   );
 
-  it.effect("reports a platform capability it cannot express instead of pretending", () =>
+  it.effect("supports watch and listFiles, and rejects inheritEnv:false", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fake = yield* scopedFake;
@@ -440,9 +440,19 @@ describe("Daytona envOf", () => {
           environment.watch([{ path: "AGENTS.md" }], () => undefined, BACKGROUND_CONTEXT),
         );
 
-        expect(watched.ok).toBe(false);
-        expect(watched.ok ? undefined : watched.error.code).toBe("not_supported");
-        expect("listFiles" in environment).toBe(false);
+        if (!watched.ok) throw watched.error;
+
+        expect(watched.value.mode).toBe("polling");
+
+        yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+
+        const listed = yield* Effect.promise(() =>
+          environment.listFiles === undefined
+            ? Promise.reject(new Error("listFiles must be supported"))
+            : environment.listFiles(".", undefined, BACKGROUND_CONTEXT),
+        );
+
+        expect(listed.ok).toBe(true);
 
         const inherited = yield* Effect.promise(() =>
           environment.exec("true", { inheritEnv: false }, BACKGROUND_CONTEXT),
@@ -958,7 +968,8 @@ describe("Daytona envOf", () => {
   const conformanceCases = Arr.filter(
     createEnvConformance({
       assertions: createExpectAssertions(expect),
-      symlinks: false,
+      symlinks: true,
+      listFiles: true,
       withEnv: (use) =>
         Effect.runPromise(
           Effect.gen(function* () {
@@ -979,7 +990,7 @@ describe("Daytona envOf", () => {
           }).pipe(Effect.provide(RuntimeContext.phantom)),
         ),
     }),
-    (testCase) => !S.startsWith("watch")(testCase.name) && !S.includes("exec")(testCase.name),
+    (testCase) => !S.includes("exec")(testCase.name),
   );
 
   for (const testCase of conformanceCases) {

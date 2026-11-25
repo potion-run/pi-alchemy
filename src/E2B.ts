@@ -54,6 +54,8 @@ import {
   type OutputTap,
   type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
+import { listFilesOf } from "./SandboxListing.ts";
+import { pollWatcherOf } from "./SandboxWatch.ts";
 
 /**
  * A failure the sandbox platform reported, read structurally.
@@ -498,6 +500,40 @@ const makeEnv = (
     return bytes.ok ? ok(decodeText(bytes.value)) : bytes;
   };
 
+  const readBytes = (path: string, context: PiContext): Promise<Result<Uint8Array, FileError>> => {
+    const resolved = resolve(path);
+
+    return file(sandbox.files.read(resolved), resolved, context);
+  };
+
+  const statFile = async (
+    path: string,
+    context: PiContext,
+  ): Promise<Result<FileInfo, FileError>> => {
+    const resolved = resolve(path);
+    const stat = await statEntry(resolved, context);
+
+    return stat.ok ? fileInfoOf(stat.value, resolved) : stat;
+  };
+
+  const list = async (
+    path: string,
+    context: PiContext,
+  ): Promise<Result<ReadonlyArray<FileInfo>, FileError>> => {
+    const resolved = resolve(path);
+    const listed = await file(sandbox.files.list(resolved, { depth: 1 }), resolved, context);
+
+    if (!listed.ok) return listed;
+
+    return ok(
+      Arr.flatMap(listed.value, (entry) => {
+        const info = fileInfoOf(entry, entry.path);
+
+        return info.ok ? [info.value] : [];
+      }),
+    );
+  };
+
   const writeContent = (
     path: string,
     content: string | Uint8Array,
@@ -738,19 +774,31 @@ const makeEnv = (
     },
 
     listDir: async (path, context) => {
-      const resolved = resolve(path);
-      const listed = await file(sandbox.files.list(resolved, { depth: 1 }), resolved, context);
+      const listed = await list(path, context);
 
-      if (!listed.ok) return listed;
-
-      return ok(
-        Arr.flatMap(listed.value, (entry) => {
-          const info = fileInfoOf(entry, entry.path);
-
-          return info.ok ? [info.value] : [];
-        }),
-      );
+      return listed.ok ? ok([...listed.value]) : listed;
     },
+
+    listFiles: (path, options, context) =>
+      listFilesOf(
+        {
+          list,
+          readText,
+          stat: statFile,
+          exists: async (target, callContext) => {
+            const info = await statFile(target, callContext);
+
+            return info.ok
+              ? ok(true)
+              : info.error.code === "not_found"
+                ? ok(false)
+                : err(info.error);
+          },
+        },
+        resolve(path),
+        options,
+        context,
+      ),
 
     openDirReader: async (path, context) => {
       const resolved = resolve(path);
@@ -766,18 +814,12 @@ const makeEnv = (
         return err(new FileError("not_directory", "Not a directory", resolved));
       }
 
-      const listed = await file(sandbox.files.list(resolved, { depth: 1 }), resolved, context);
+      const listed = await list(resolved, context);
 
       if (!listed.ok) return listed;
 
-      const entries = Arr.flatMap(listed.value, (entry) => {
-        const entryInfo = fileInfoOf(entry, entry.path);
-
-        return entryInfo.ok ? [entryInfo.value] : [];
-      });
-
       return ok(
-        dirReaderOf(entries, resolved, async (entry, callContext) => {
+        dirReaderOf(listed.value, resolved, async (entry, callContext) => {
           const updated = await file(sandbox.files.stat(entry.path), entry.path, callContext);
 
           return updated.ok ? fileInfoOf(updated.value, entry.path) : updated;
@@ -792,6 +834,28 @@ const makeEnv = (
       );
 
       if (aborted !== undefined) return aborted;
+
+      const resolvedTargets = Arr.map(targets, (target) => ({
+        ...target,
+        path: resolve(target.path),
+      }));
+
+      const stats = await Promise.all(
+        Arr.map(resolvedTargets, (target) => statEntry(target.path, context)),
+      );
+
+      for (const stat of stats) {
+        if (!stat.ok && stat.error.code !== "not_found") return stat;
+      }
+
+      if (Arr.some(stats, (stat) => stat.ok && stat.value.isSymlink)) {
+        return pollWatcherOf(
+          { stat: statFile, list, read: readBytes },
+          resolvedTargets,
+          onChange,
+          context,
+        );
+      }
 
       const plans: WatchPlan[] = [];
 

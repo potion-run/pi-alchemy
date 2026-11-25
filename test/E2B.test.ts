@@ -1188,6 +1188,7 @@ describe("E2B envOf", () => {
     createEnvConformance({
       assertions: createExpectAssertions(expect),
       symlinks: false,
+      listFiles: true,
       withEnv: (use) =>
         Effect.runPromise(
           Effect.gen(function* () {

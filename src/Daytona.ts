@@ -11,7 +11,6 @@ import {
   type BinaryReader,
   type DirReader,
   type ExecutionEnv,
-  type FileChange,
   type FileErrorCode,
   type FileInfo,
   type FileKind,
@@ -22,7 +21,6 @@ import {
   type ShellExecOptions,
   type ShellExecResult,
   type TextLineReader,
-  type WatchTarget,
 } from "@earendil-works/pi-durable/env";
 import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
@@ -52,6 +50,8 @@ import {
   timeoutSecondsOf,
   type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
+import { listFilesOf } from "./SandboxListing.ts";
+import { pollWatcherOf } from "./SandboxWatch.ts";
 
 /**
  * The alchemy runtime a sandbox client needs, read from the peer's own
@@ -1283,6 +1283,27 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       return ok(entries);
     },
 
+    listFiles: (path, options, context) =>
+      listFilesOf(
+        {
+          list,
+          readText,
+          stat: statFile,
+          exists: async (target, callContext) => {
+            const info = await statFile(target, callContext);
+
+            return info.ok
+              ? ok(true)
+              : info.error.code === "not_found"
+                ? ok(false)
+                : err(info.error);
+          },
+        },
+        resolve(path),
+        options,
+        context,
+      ),
+
     openDirReader: async (path, context) => {
       const absolute = resolve(path);
       const aborted = abortedResult<DirReader>(context, absolute);
@@ -1338,22 +1359,19 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       return aborted ?? (await tempPath(options?.prefix ?? "tmp-", options?.suffix ?? "", context));
     },
 
-    watch: (
-      _targets: ReadonlyArray<WatchTarget>,
-      _onChange: (change: FileChange) => void,
-      context,
-    ) => {
-      const aborted = abortedResult<FileWatcher>(context);
+    watch: (targets, onChange, context) => {
+      const aborted = abortedResult<FileWatcher>(
+        context,
+        targets[0] === undefined ? undefined : resolve(targets[0].path),
+      );
 
       if (aborted !== undefined) return Promise.resolve(aborted);
 
-      return Promise.resolve(
-        err(
-          new FileError(
-            "not_supported",
-            "A Daytona sandbox cannot report file changes: the toolbox has no file watch, and polling every conversation's sandbox would leave timers the host cannot stop. Fix: reload resources from a host filesystem that supports watching, and read sandbox files on demand.",
-          ),
-        ),
+      return pollWatcherOf(
+        { stat: statFile, list, read: readBytes, canonicalPath: realpath },
+        Arr.map(targets, (target) => ({ ...target, path: resolve(target.path) })),
+        onChange,
+        context,
       );
     },
 
