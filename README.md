@@ -722,6 +722,25 @@ A second Worker binds the same namespace with
 second `Cloudflare.DurableObject` declaration is involved; alchemy emits the
 cross-script binding and deploys the host first.
 
+`getByName` takes alchemy's placement options (`{ locationHint }`), and the
+namespace supports `jurisdiction("eu")` for residency. The stub it returns is a
+typed client: `stub.fetcher` works with any `AgentApiClass`, `stub.client` is
+the default `AgentApi` client, and `stub.root` resolves the object's root
+conversation. The declaration must serve `AgentApi` (`api: {}` or a path),
+otherwise the stub answers 404. The declaration must serve `AgentApi` (`api: {}` or a path),
+otherwise the stub answers 404:
+
+```typescript docs/snippets/cloudflare-agent-tag.ts#client
+export const typedConversation = (conversations: CloudflareAgentNamespace, name: string) =>
+  Effect.gen(function* () {
+    const stub = conversations.getByName(name);
+    const client = yield* stub.client;
+    const root = yield* stub.root;
+
+    return { client, root };
+  });
+```
+
 Publish the same one-shot surface to a terminal or an MCP client. Nothing is
 exposed by default, and a stream tag fails construction instead of being
 silently dropped:

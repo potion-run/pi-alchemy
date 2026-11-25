@@ -308,6 +308,8 @@ export default ChatWorker.make(
 
 A consumer Worker binds the same namespace with `yield* ChatAgent.from(ChatWorker)`. Use the inline `CloudflareAgent` when nothing else needs the class identity; use the tag when it does.
 
+`getByName(name, { locationHint })` mirrors alchemy's Durable Object namespace; `jurisdiction("eu")`, `get`, and `idFromName` are there too. The returned stub is a typed client: `stub.fetcher` works with any `AgentApiClass` (`ChatApi.clientFetcher(stub.fetcher, { path: stub.path })`), `stub.client` is the default `AgentApi` client, and `stub.root` resolves the object's root conversation.
+
 An app that owns its Durable Object class (a `wrangler` deployment, a class extending the platform `DurableObject` base, a Workerd suite that runs the class directly) uses `CloudflareAgentObject`. It binds the class like any alchemy async Worker, but its `config` can be `Models.fromConfig(...)` directly; the factory builds the `ConfigProvider` over `env`, so the app does not read `env.OPENAI_API_KEY`. The Worker's `env` still declares the key, because the object constructor runs after the deploy has bound it.
 
 ## Telemetry

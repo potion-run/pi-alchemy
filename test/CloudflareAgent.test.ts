@@ -1,5 +1,6 @@
 import type {
   DurableObjectLike,
+  DurableObjectStub,
   // oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- `DurableObjectShape` is alchemy's public contract name; aliasing the import is how this test names the exact upstream type it guards.
   DurableObjectShape as DurableObjectHandlers,
 } from "@alchemy.run/cloudflare";
@@ -17,6 +18,8 @@ import {
   CloudflareAgent,
   type CloudflareAgentBinding,
   type CloudflareAgentHandlers,
+  type CloudflareAgentNamespace,
+  type CloudflareAgentStub,
 } from "../src/CloudflareAgent.ts";
 import { AgentDeclarationError } from "../src/Errors.ts";
 
@@ -40,6 +43,14 @@ describe("CloudflareAgent", () => {
 
   it("returns a Durable Object-like binding", () => {
     expectTypeOf<CloudflareAgentBinding>().toExtend<DurableObjectLike<unknown>>();
+    expectTypeOf<CloudflareAgentStub>().toExtend<DurableObjectStub<{}>>();
+  });
+
+  it("takes alchemy's placement options and jurisdiction", () => {
+    expectTypeOf<CloudflareAgentNamespace["getByName"]>().toBeCallableWith("demo", {
+      locationHint: "apac",
+    });
+    expectTypeOf<CloudflareAgentNamespace["jurisdiction"]>().toBeCallableWith("eu");
   });
 
   it.effect("refuses an agent name that cannot be a Durable Object class", () =>

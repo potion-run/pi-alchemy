@@ -86,7 +86,8 @@ has not run: `pnpm install`.
   `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it applies.
   Platform surfaces stay out of the barrel and ship from subpaths:
   `Cloudflare.ts`, `CloudflareAgent.ts` (the inline declaration, the
-  `agentDurableObject` tag helper, and `CloudflareAgentBinding`),
+  `agentDurableObject` tag helper, `CloudflareAgentBinding`, and the typed
+  `CloudflareAgentStub` with `cloudflareAgentFetcher`/`cloudflareAgentStub`),
   `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`, `Rivet.ts`,
   `RivetAgentObject.ts`, `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
   `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`, `AgentFoldkit.ts`. The shared object core is neutral and stays
@@ -215,7 +216,11 @@ has not run: `pnpm install`.
   (`Cloudflare.Worker<Host, {}, ChatAgent>`) and a consumer uses
   `ChatAgent.from(Host)`. This is alchemy's cross-worker Durable Object
   binding: no `env` namespace, no `InferEnv`, and the host's implementation
-  Layer is tree-shaken out of the consumer.
+  Layer is tree-shaken out of the consumer. `getByName` mirrors alchemy's
+  Durable Object namespace (`get`, `idFromName`, `jurisdiction`, and
+  `locationHint`), and the returned stub carries `fetcher` (any `AgentApiClass`),
+  `client` (the default `AgentApi` client), and `root` (the object's root
+  conversation).
 
 ## The lint fence
 

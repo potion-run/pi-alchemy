@@ -1,7 +1,11 @@
+// oxlint-disable effecttsgo/missing-pipeable-signature -- the snippet's helpers are examples, not public API.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 // oxlint-disable anti-slop/no-shape-in-symbol-names -- `DurableObjectShape` is alchemy's public contract name; this snippet names the exact upstream type.
 import { Agent, Models } from "@potion.run/pi-alchemy";
-import { agentDurableObject } from "@potion.run/pi-alchemy/CloudflareAgent";
+import {
+  agentDurableObject,
+  type CloudflareAgentNamespace,
+} from "@potion.run/pi-alchemy/CloudflareAgent";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
@@ -65,3 +69,15 @@ export const consumer = (host: typeof ChatWorker) =>
     return chat.getByName("demo");
   });
 // #endregion consumer
+
+/** The typed client: any Api over `stub.fetcher`, or the default one over `stub.client`. */
+// #region client
+export const typedConversation = (conversations: CloudflareAgentNamespace, name: string) =>
+  Effect.gen(function* () {
+    const stub = conversations.getByName(name);
+    const client = yield* stub.client;
+    const root = yield* stub.root;
+
+    return { client, root };
+  });
+// #endregion client

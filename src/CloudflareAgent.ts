@@ -1,13 +1,28 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import type {
+  DurableObjectGetDurableObjectOptions,
+  DurableObjectId,
+  DurableObjectJurisdiction,
+  DurableObjectLocationHint,
+  DurableObjectStub,
+} from "@alchemy.run/cloudflare";
+import { toHttpClient } from "@alchemy.run/cloudflare/Fetcher";
 import * as Effect from "effect/Effect";
-import type * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
 import { define as defineAgent, type AgentDefinition } from "./Agent.ts";
-import type { HttpEffect } from "./AgentApi.ts";
+import {
+  AgentApi,
+  AgentApiError,
+  type AgentClient,
+  type AgentClientFailure,
+  type AgentConversation,
+  type FetcherLike,
+  type HttpEffect,
+} from "./AgentApi.ts";
 import type { AgentLiveSocket } from "./AgentLive.ts";
 import {
   agentObject,
@@ -86,14 +101,61 @@ export interface CloudflareAgentHandlers {
 
 /** One object's surface, as the Worker routes to it. */
 export interface CloudflareAgentRoute {
-  readonly fetch: (
-    request: HttpServerRequest.HttpServerRequest,
-  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, HttpServerError.HttpServerError>;
+  readonly fetch: DurableObjectStub<{}>["fetch"];
+}
+
+/** The regions a new conversation object may be placed near. */
+export type CloudflareAgentLocationHint = DurableObjectLocationHint;
+
+/** A jurisdiction a conversation object may be kept in. */
+export type CloudflareAgentJurisdiction = DurableObjectJurisdiction;
+
+/** What `getByName` and `get` accept, matching alchemy's Durable Object options. */
+export type CloudflareAgentGetOptions = DurableObjectGetDurableObjectOptions;
+
+/** A Durable Object id, structurally; the object id is the conversation id. */
+export type CloudflareAgentId = DurableObjectId;
+
+/**
+ * One conversation object as the typed client sees it: the Worker's fetch
+ * route, plus the published `AgentApi` client over the same object.
+ *
+ * `client` is the default `AgentApi` client. An app that publishes a narrower
+ * or middleware-guarded Api builds its own over `fetcher` and `path`, exactly
+ * as it would over a Worker service binding:
+ * `ChatApi.clientFetcher(stub.fetcher, { path: stub.path })`.
+ */
+// oxlint-disable-next-line anti-slop-effect/no-test-code-in-src -- "Stub" is alchemy's name for a Durable Object handle, not a test double.
+export interface CloudflareAgentStub extends DurableObjectStub<{}> {
+  /** The route the object serves `AgentApi` at. */
+  readonly path: string;
+  /** This object as an `AgentApi` `FetcherLike`, for any `AgentApiClass`. */
+  readonly fetcher: FetcherLike;
+  /**
+   * The default `AgentApi` client for this object; bind a conversation id with
+   * `client.conversation(id)`. The declaration must serve `AgentApi`
+   * (`api: {}` or a path), and the client lives in the caller's `Scope`.
+   */
+  readonly client: Effect.Effect<AgentClient, never, Scope.Scope>;
+  /**
+   * The object's root conversation, resolved through `Conversations.list`.
+   *
+   * The host opens `root` when it starts, and the list is oldest first, so this
+   * is the conversation the host created. The declaration must serve `AgentApi`
+   * (`api: {}` or a path). It performs one list request, and the client lives in
+   * the caller's `Scope`; resolve it in the effect that uses it.
+   */
+  readonly root: Effect.Effect<AgentConversation, AgentClientFailure, Scope.Scope>;
 }
 
 /** One declared class' namespace: the object id is the conversation id. */
 export interface CloudflareAgentNamespace {
-  readonly getByName: (name: string) => CloudflareAgentRoute;
+  readonly getByName: (name: string, options?: CloudflareAgentGetOptions) => CloudflareAgentStub;
+  readonly get: (id: CloudflareAgentId, options?: CloudflareAgentGetOptions) => CloudflareAgentStub;
+  readonly idFromName: (name: string) => CloudflareAgentId;
+  readonly idFromString: (id: string) => CloudflareAgentId;
+  readonly newUniqueId: () => CloudflareAgentId;
+  readonly jurisdiction: (jurisdiction: CloudflareAgentJurisdiction) => CloudflareAgentBinding;
 }
 
 /**
@@ -329,6 +391,60 @@ const implOf = <Name extends string>(
   });
 
 /**
+ * A Durable Object's fetch as an `AgentApi` fetcher. The stub keeps the Effect
+ * HTTP types; `agentProtocolFetcher` wants an `HttpClient`-shaped fetcher.
+ */
+export const cloudflareAgentFetcher = (fetch: CloudflareAgentRoute["fetch"]): FetcherLike => {
+  const http = toHttpClient({ fetch });
+
+  return { fetch: (request) => http.execute(request) };
+};
+
+/** Options for the typed stub `getByName` returns. */
+export interface CloudflareAgentStubOptions {
+  /** The route the object serves `AgentApi` at. Default: `/api/agent`. */
+  readonly path?: string;
+}
+
+/** Wrap one object's fetch route as the typed stub `getByName` returns. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature anti-slop-effect/no-test-code-in-src -- the route and its Api path are the whole input, and "Stub" is alchemy's name for a Durable Object handle, not a test double.
+export const cloudflareAgentStub = (
+  route: CloudflareAgentRoute,
+  options: CloudflareAgentStubOptions = {},
+): CloudflareAgentStub => {
+  const path = options.path ?? "/api/agent";
+  const fetcher = cloudflareAgentFetcher(route.fetch);
+  const client = AgentApi.clientFetcher(fetcher, { path });
+
+  const root = Effect.gen(function* () {
+    const running = yield* client;
+    const conversations = yield* running.Conversations.list();
+    const conversation = conversations[0];
+
+    if (conversation === undefined) {
+      return yield* AgentApiError.make({
+        reason: "AgentApiDefect",
+        message:
+          "The agent object listed no conversations. The host has not opened its root conversation yet. Fix: read `Conversations.list` after the host's first request, or call `Agent.get` with the id the host returned.",
+      });
+    }
+
+    return running.conversation(conversation.id);
+  });
+
+  return { ...route, path, fetcher, client, root };
+};
+
+const namespaceOf = (namespace: CloudflareAgentBinding, path?: string): CloudflareAgentBinding => ({
+  ...namespace,
+  getByName: (name, options) =>
+    cloudflareAgentStub(namespace.getByName(name, options), path === undefined ? {} : { path }),
+  get: (id, options) =>
+    cloudflareAgentStub(namespace.get(id, options), path === undefined ? {} : { path }),
+  jurisdiction: (jurisdiction) => namespaceOf(namespace.jurisdiction(jurisdiction), path),
+});
+
+/**
  * Declare the pi-durable agent as an inline Cloudflare Durable Object class and
  * return its binding (the namespace plus alchemy's Durable Object marker).
  *
@@ -372,5 +488,10 @@ export const CloudflareAgent = <Name extends string>(
     );
   }
 
-  return declare(definition.agentName, {}, implOf(definition, options));
+  const apiPath = options.api?.path;
+  const path = apiPath === undefined || apiPath === "*" ? undefined : apiPath;
+
+  return Effect.map(declare(definition.agentName, {}, implOf(definition, options)), (namespace) =>
+    namespaceOf(namespace, path),
+  );
 };

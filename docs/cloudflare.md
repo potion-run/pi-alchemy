@@ -136,6 +136,24 @@ export const consumer = (host: typeof ChatWorker) =>
   });
 ```
 
+`getByName` takes alchemy's placement options (`{ locationHint }`), and the
+namespace supports `jurisdiction("eu")` for residency. The stub is a typed
+client too: `stub.fetcher` works with any `AgentApiClass`, `stub.client` is the
+default `AgentApi` client, and `stub.root` resolves the object's root
+conversation. The declaration must serve `AgentApi` (`api: {}` or a path),
+otherwise the stub answers 404.
+
+```typescript docs/snippets/cloudflare-agent-tag.ts#client
+export const typedConversation = (conversations: CloudflareAgentNamespace, name: string) =>
+  Effect.gen(function* () {
+    const stub = conversations.getByName(name);
+    const client = yield* stub.client;
+    const root = yield* stub.root;
+
+    return { client, root };
+  });
+```
+
 This is alchemy's documented cross-worker Durable Object binding. The host's
 `Deps` entry is what makes `.from` type-check, the implementation Layer stays
 out of the consumer's bundle, and no `env` namespace or `Cloudflare.InferEnv`

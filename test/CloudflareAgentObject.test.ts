@@ -10,11 +10,14 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Str from "effect/String";
 import * as Agent from "../src/Agent.ts";
 import { AgentApi } from "../src/AgentApi.ts";
+import { cloudflareAgentStub } from "../src/CloudflareAgent.ts";
 import {
   CloudflareAgentObject,
   type CloudflareAgentObjectContext,
@@ -196,6 +199,23 @@ const objectClient = (fetch: (request: Request) => Promise<Response>): HttpClien
     }),
   );
 
+const typedStubOf = (
+  object: { fetch(request: Request): Promise<Response> },
+  options: { readonly path?: string } = {},
+) =>
+  cloudflareAgentStub(
+    {
+      fetch: (request) =>
+        Effect.gen(function* () {
+          const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+          const response = yield* Effect.promise(() => object.fetch(web));
+
+          return HttpServerResponse.fromWeb(response);
+        }),
+    },
+    options,
+  );
+
 describe("CloudflareAgentObject", () => {
   it.effect("opens the host, exposes the session, and arms the alarm from the constructor", () =>
     Effect.gen(function* () {
@@ -362,6 +382,55 @@ describe("CloudflareAgentObject", () => {
       const body = yield* Effect.promise(() => app.json());
 
       expect(body).toStrictEqual({ source: "app" });
+    }),
+  );
+
+  it.effect("wraps one object as the typed AgentApi client and its root conversation", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+        api: { path: "/api/agent" },
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+
+      const stub = typedStubOf(object);
+
+      const client = yield* stub.client;
+      const listed = yield* client.Conversations.list();
+
+      expect(Arr.map(listed, (conversation) => conversation.id)).toStrictEqual([
+        session.agent.conversationId,
+      ]);
+
+      const root = yield* stub.root;
+
+      expect(root.id).toBe(session.agent.conversationId);
+      expect((yield* root.entries()).items).toStrictEqual([]);
+    }),
+  );
+
+  it.effect("honors a custom AgentApi path on the typed stub", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+        api: { path: "/custom/agent" },
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+      const stub = typedStubOf(object, { path: "/custom/agent" });
+
+      expect(stub.path).toBe("/custom/agent");
+
+      const root = yield* stub.root;
+
+      expect(root.id).toBe(session.agent.conversationId);
     }),
   );
 
