@@ -88,17 +88,17 @@ export class AgentToolkitError extends Schema.TaggedError<
 }) {}
 
 /**
- * A deploy could not be assembled: the Durable Object class or binding name is
- * unusable, the entry module is missing, or the model lock has nothing to
- * check. Nothing was applied.
+ * A deploy could not be assembled: an agent's name cannot be a Durable Object
+ * class, or a declaration cannot describe the class it was given. Nothing was
+ * applied.
  *
  * A model reference the lock rejects is `AgentModelError`, the failure
- * `Models.validate` already returns; this tag is for the preset's own inputs.
+ * `Models.validate` already returns; this tag is for a declaration's own inputs.
  */
-export class AgentWorkerError extends Schema.TaggedError<
-  AgentWorkerError,
+export class AgentDeclarationError extends Schema.TaggedError<
+  AgentDeclarationError,
   { readonly brand: unique symbol }
->()("AgentWorkerError", {
+>()("AgentDeclarationError", {
   message: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {}
@@ -143,4 +143,4 @@ export type AgentError =
   | SandboxEnvError
   | AgentModelError
   | AgentToolkitError
-  | AgentWorkerError;
+  | AgentDeclarationError;

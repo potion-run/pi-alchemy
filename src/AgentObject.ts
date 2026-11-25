@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
-import { agentApiHandler, type AgentApiGroup } from "./AgentApi.ts";
+import { agentApiHandler, type AgentApiOptions } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   hibernatingAgentLive,
@@ -54,15 +54,29 @@ export interface AgentObjectRuntime<R = never> {
 }
 
 /** The route an object serves `AgentApi` at. */
-export interface AgentObjectApiOptions {
+export interface AgentObjectApiOptions extends Omit<AgentApiOptions, "path"> {
   /** The route the agent's published Api is served at. Default: `/api/agent`. */
   readonly path?: HttpRouter.PathInput;
-  /**
-   * The Api to publish. Default: `AgentApi`. A guarded Api (`AgentApi.make`
-   * with middleware) needs the middleware services at handler build time, so
-   * an object that serves one supplies its own `fetch` with `agentApiHandler`.
-   */
-  readonly group?: AgentApiGroup;
+}
+
+/**
+ * Sockets this object accepted but the agent's live transport does not own,
+ * e.g. a presence channel. Each hook sees every socket the runtime hands over;
+ * a transport ignores the sockets it did not accept, so an app keyed by socket
+ * identity ignores the agent's.
+ */
+export interface AgentObjectSocketHandlers {
+  readonly message?: (
+    socket: AgentLiveSocket,
+    message: string | ArrayBuffer | Uint8Array,
+  ) => void | Effect.Effect<void>;
+  readonly close?: (
+    socket: AgentLiveSocket,
+    code: number,
+    reason: string,
+  ) => void | Effect.Effect<void>;
+  // oxlint-disable-next-line anti-slop/no-unknown-parameters -- the platform hands a socket failure over unparsed; the app's handler reports or ignores it.
+  readonly error?: (socket: AgentLiveSocket, error: unknown) => void | Effect.Effect<void>;
 }
 
 /** What an app may add to an object. */
@@ -73,6 +87,11 @@ export interface AgentObjectOptions {
   onHarnessClosed?: (end: SessionEnd, session: AgentSession) => void;
   /** Serve the agent's live reads over a WebSocket at this path. */
   live?: HibernatingAgentLiveOptions;
+  /**
+   * Sockets the app accepted for its own protocol, e.g. presence. The agent's
+   * live transport ignores them, so both share the object's socket API.
+   */
+  socketHandlers?: AgentObjectSocketHandlers;
   /**
    * Built once, inside the object's scope, before the session opens. Compose
    * the graph yourself: `bridge.layer.pipe(Layer.provide(Handlers))`. A
@@ -123,9 +142,17 @@ interface AgentApiRoute {
 const routePath = (path: string): string =>
   path !== "/" && S.endsWith("/")(path) ? S.slice(0, -1)(path) : path;
 
-/** Whether a request's pathname belongs to the served Api. */
+/** Whether the request's pathname belongs to the served Api. */
 const servesPath = (route: AgentApiRoute, pathname: string): boolean =>
   route.path === "*" || routePath(route.path) === routePath(pathname);
+
+/** Await a hook a host may implement synchronously or as an Effect. */
+const settle = (call: () => void | Effect.Effect<void>): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const result = call();
+
+    return Effect.isEffect(result) ? result : Effect.void;
+  });
 
 /** Build the Api's handler and hand its dispose to the object's scope. */
 const serveApi = (
@@ -135,10 +162,7 @@ const serveApi = (
   Effect.gen(function* () {
     const path = options.path ?? "/api/agent";
 
-    const served =
-      options.group === undefined
-        ? agentApiHandler(agent, { path })
-        : agentApiHandler(agent, { path, group: options.group });
+    const served = agentApiHandler(agent, { ...options, path });
 
     yield* Effect.addFinalizer(() =>
       // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the handler's dispose is a settled promise; a rejection is a defect with no caller to recover it, and the finalizer must stay infallible.
@@ -210,6 +234,7 @@ export const agentObject = <R = never>(
     const current = Option.getOrUndefined(live);
     const alarm = runtime.alarm?.(config) ?? session.alarm;
     const api = options.api;
+    const appSockets = options.socketHandlers;
 
     // Built once per session: the handler closes over this one open agent.
     const serveRequested =
@@ -244,10 +269,28 @@ export const agentObject = <R = never>(
           return yield* Effect.promise(() => Promise.resolve(handler(request, session)));
         }),
       webSocketMessage: (socket, message) =>
-        current === undefined ? Effect.void : current.message(socket, message),
+        Effect.gen(function* () {
+          yield* current === undefined ? Effect.void : current.message(socket, message);
+
+          const hook = appSockets?.message;
+
+          if (hook !== undefined) yield* settle(() => hook(socket, message));
+        }),
       webSocketClose: (socket, code, reason) =>
-        current === undefined ? Effect.void : current.close(socket, code, reason),
+        Effect.gen(function* () {
+          yield* current === undefined ? Effect.void : current.close(socket, code, reason);
+
+          const hook = appSockets?.close;
+
+          if (hook !== undefined) yield* settle(() => hook(socket, code, reason));
+        }),
       webSocketError: (socket, error) =>
-        current === undefined ? Effect.void : current.error(socket, error),
+        Effect.gen(function* () {
+          yield* current === undefined ? Effect.void : current.error(socket, error);
+
+          const hook = appSockets?.error;
+
+          if (hook !== undefined) yield* settle(() => hook(socket, error));
+        }),
     };
   });

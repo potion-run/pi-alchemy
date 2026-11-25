@@ -6,6 +6,7 @@ import type {
   HarnessSettings,
 } from "@earendil-works/pi-durable";
 import * as Arr from "effect/Array";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
@@ -80,9 +81,47 @@ const apiKeyProviders = (providers: ReadonlyMap<string, Provider>): ReadonlyMap<
  * });
  * ```
  */
+/** Provider name to the `env` key alchemy binds its API key at. */
+export interface ModelsFromConfig {
+  /** The keys alchemy binds as secrets, e.g. `{ openai: "OPENAI_API_KEY" }`. */
+  readonly providers: Record<string, string>;
+}
+
 type FromSecrets = <R>(
   options: ModelsFromSecrets<R>,
 ) => Effect.Effect<PiModels, AgentModelError, R>;
+
+/**
+ * Build the same models from alchemy `Config` keys, so a Worker or Durable
+ * Object declares no `env` of its own:
+ *
+ * ```typescript
+ * const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
+ * ```
+ *
+ * Alchemy binds each key as a secret while the stack plans and re-reads it from
+ * the instance's environment at runtime, so one line serves both the deploy and
+ * the running object. A provider or key pi-ai cannot use dies with
+ * `AgentModelError`, because the deploy is what has to fail.
+ */
+type FromConfig = (options: ModelsFromConfig) => Effect.Effect<PiModels, Config.ConfigError>;
+
+const fromConfig: FromConfig = (options) =>
+  Effect.gen(function* () {
+    const secrets = yield* Effect.forEach(
+      Records.toEntries(options.providers),
+      ([name, key]) =>
+        Effect.map(
+          Config.Redacted(key),
+          (secret): readonly [string, Effect.Effect<ModelSecret>] => [name, Effect.succeed(secret)],
+        ),
+      { concurrency: 1 },
+    );
+
+    return yield* fromSecrets({ providers: Records.fromEntries(secrets) }).pipe(
+      Effect.catchTag("AgentModelError", Effect.die),
+    );
+  });
 
 const fromSecrets: FromSecrets = <R>(options: ModelsFromSecrets<R>) =>
   Effect.gen(function* () {
@@ -415,8 +454,9 @@ export const validate = (options: ModelLockOptions): Effect.Effect<void, AgentMo
     return yield* AgentModelError.make({ message: lockMessage(unknown, models, builtins) });
   });
 
-/** Model access from alchemy secrets plus the deploy-time model lock. */
+/** Model access from alchemy config or secrets, plus the deploy-time model lock. */
 export const Models = {
+  fromConfig,
   fromSecrets,
   validate,
 };

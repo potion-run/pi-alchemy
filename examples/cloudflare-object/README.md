@@ -1,17 +1,18 @@
 # cloudflare-object
 
-The smallest Cloudflare deployment on this package: one `CloudflareAgentObject`
-Durable Object and the published `AgentApi`, with no React, no custom protocol,
-and no hand-written constructor ceremony.
+The smallest alchemy-first Cloudflare deployment on this package: one
+`CloudflareAgent` declared inside a `Cloudflare.Worker`, with the published
+`AgentApi`, hibernating live reads, and no hand-written Durable Object class.
 
 ```sh
 pnpm install
 pnpm test
 ```
 
-`pnpm test` runs in real Workerd. It routes `AgentApi.clientHttp` through the Worker into
-the Durable Object, writes one entry, evicts the object, and reads the entry
-back from SQLite.
+`pnpm test` drives the same definition through the in-memory object host, so it
+needs no credentials and no model call. The Workerd runtime — eviction,
+hibernating sockets, SQLite recovery — is covered by this package's
+`pnpm test:cloudflare`, which hosts `CloudflareAgentObject` in real Workerd.
 
 ## Run it locally
 
@@ -22,45 +23,38 @@ Worker secret:
 OPENAI_API_KEY=... pnpm dev
 ```
 
-Open the URL alchemy prints. The site is a placeholder; the agent's surface is
-`/api/agent`, and `src/worker.ts` forwards every API request to the `demo`
-conversation. A real app names the conversation from the URL or a session, and
-keeps one object per conversation.
+Open the URL alchemy prints. The agent's surface is `/api/agent`, the live-read
+socket is `/api/agent/live`, and `src/worker.ts` forwards every request to the
+`demo` conversation. A real app names the conversation from the URL or a
+session, and keeps one object per conversation.
 
 ## What this proves
 
-- `CloudflareAgentObject<Env>(Assistant, { config, fetch, live })` owns the
-  constructor barrier, the session scope, the alarm delegation, and the default
-  reset when the Harness fails. The app writes only `config`, `fetch`, and the
-  optional live-read route.
-- `live: { path: "/api/agent/live" }` accepts sockets with
-  `ctx.acceptWebSocket`, so a connected live read survives Durable Object
-  hibernation; the Harness and the RPC server rebuild on wake.
-- `config(env)` builds models from the secret the preset bound
-  (`Models.fromSecrets`) and keeps the definition's identity, so the object
-  serves exactly one `Agent.define`.
-- `CloudflareAgentWorker<AssistantObject>()` declares the SQLite-backed
-  namespace, the `ASSISTANT` binding, the compatibility settings, the
-  `OPENAI_API_KEY` secret, and the one `Cloudflare.Website.Vite` call.
-  `CloudflareAgentEnv<typeof ObjectAgent>` types the Worker's `env`, so
-  `env.ASSISTANT` is a `DurableObjectNamespace<AssistantObject>` without a cast.
-- The transcript survives eviction because the Harness opened over the
-  object's SQLite storage; a new instance resumes the same conversation.
+- `CloudflareAgent(Agent.define(...), { api, live })` is the whole host: it
+  declares the Durable Object class inside the Worker's init, and alchemy
+  derives the class export, the namespace binding, and the SQLite migration
+  from that one declaration. The app writes no `className`, `binding`, `main`
+  binding map, migration list, `compatibility` block, or `env` type.
+- `Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } })` reads the
+  secret in the same init. Alchemy binds it as a Worker secret while it plans
+  and re-reads it from the object's environment at runtime, so the app writes
+  no secret plumbing.
+- The model lock runs while the stack plans: a settings reference the
+  configured catalog cannot resolve fails the deploy, not the first turn.
+- `conversations.getByName(id).fetch(request)` is the routing surface — a
+  namespace value from the init, not an `env` binding.
 
 ## Where to look
 
-- [`alchemy.run.ts`](./alchemy.run.ts) — the Worker, object namespace, secret,
-  and site.
-- [`src/agent.ts`](./src/agent.ts) — the one definition.
-- [`src/object.ts`](./src/object.ts) — `CloudflareAgentObject` with the
-  env-derived models and the published API.
-- [`src/worker.ts`](./src/worker.ts) — the route to the conversation.
-- [`src/env.ts`](./src/env.ts) — the env type derived from the stack.
-- [`test/object.test.ts`](./test/object.test.ts) — Workerd, eviction, and
-  SQLite recovery.
+- [`alchemy.run.ts`](./alchemy.run.ts) — the stack: one Worker, nothing else.
+- [`src/worker.ts`](./src/worker.ts) — the Worker class, the models from
+  `Config`, and the `CloudflareAgent` declaration.
+- [`src/agent.ts`](./src/agent.ts) — the one definition, platform-free.
+- [`test/agent.test.ts`](./test/agent.test.ts) — the Api route over the
+  in-memory host.
 
 ## Next
 
 [`../cloudflare-chat`](../cloudflare-chat) adds the React client, live reads,
-forks, scheduling, telemetry, and a presence socket. This example is the
-smallest version of the same host.
+forks, scheduling, telemetry, and a presence socket. It hosts a Durable Object
+class it owns, like alchemy's async Workers do.

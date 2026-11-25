@@ -83,7 +83,7 @@ export {
   AgentRequestError,
   AgentStartError,
   AgentToolkitError,
-  AgentWorkerError,
+  AgentDeclarationError,
   SandboxEnvError,
   type AgentError,
 } from "./Errors.ts";

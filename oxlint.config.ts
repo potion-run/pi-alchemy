@@ -152,7 +152,12 @@ export default defineConfig({
       // signature, and the group's own `requests` keys are the only evidence
       // that maps one to a tag. Every value crossing the boundary is encoded by
       // that RPC's own codec.
-      files: ["src/AgentApi.ts", "src/AgentCli.ts", "src/AgentMcp.ts"],
+      // `CloudflareAgent` is the declaration boundary: alchemy's inline
+      // `DurableObject` overload types one implementation stage while its
+      // runtime runs two, and the platform adapters narrow the native Durable
+      // Object state and socket to the members they call. Every cast is
+      // documented with a `SAFETY:` and changes no runtime value.
+      files: ["src/AgentApi.ts", "src/AgentCli.ts", "src/AgentMcp.ts", "src/CloudflareAgent.ts"],
       rules: {
         "anti-slop/no-chained-type-assertions": "off",
         "anti-slop/require-safety-comment-for-type-assertion": "off",

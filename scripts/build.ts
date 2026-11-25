@@ -8,15 +8,17 @@
  *
  * Steps:
  *
- * 1. `tsrs -p tsconfig.build.json` emits `lib/*.js` and `lib/*.d.ts`, with
+ * 1. Clear `lib/`, so a module deleted from `src/` cannot survive in the
+ *    published output and ship through the `./*` export.
+ * 2. `tsrs -p tsconfig.build.json` emits `lib/*.js` and `lib/*.d.ts`, with
  *    `rewriteRelativeImportExtensions` turning `./Foo.ts` into `./Foo.js`.
- * 2. Copy `NOTICE` next to the output.
- * 3. Verify `exports` names only files the build produced — every literal
+ * 3. Copy `NOTICE` next to the output.
+ * 4. Verify `exports` names only files the build produced — every literal
  *    target, and every `src/*.ts` module behind the `./*` wildcard — so a
  *    missing entry point fails here instead of in a consumer's install.
  */
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as Arr from "effect/Array";
@@ -92,6 +94,10 @@ const compiler = join(
   ".bin",
   process.platform === "win32" ? "tsrs.cmd" : "tsrs",
 );
+
+// `pnpm pack` ships `lib/` as-is, and `tsrs` never prunes: without this, a
+// module deleted from `src/` keeps resolving through the `./*` export.
+rmSync(join(repositoryRoot, "lib"), { recursive: true, force: true });
 
 runCommand(compiler, ["-p", "tsconfig.build.json"]);
 

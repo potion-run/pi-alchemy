@@ -49,17 +49,13 @@ failpoints, is in [`docs/testing.md`](./docs/testing.md).
 - `MemoryHost()` and `CloudflareHost(state)` / `CloudflareAlarm(state, config)` —
   the process hosts. `MemoryHost({ now, setTimer, readOnly })` adds deterministic
   clock/timer controls and a read-only viewer without changing the default;
-- `Models.fromSecrets({ providers })` and `Models.validate({ models, settings })` from
-  `/Models` (re-exported by `/ModelLock`; the root barrel exposes the same
-  `Models`) — pi-ai models from the secrets alchemy provisioned (an unknown or
-  OAuth-only provider is a typed failure, never a silent drop), plus the
-  deploy-time model lock that rejects a settings reference pi-ai does not ship
-  before deploying;
-- `AgentWorker(name, options)` from `/AgentWorker` — the alchemy `Workers` preset
-  that owns the Durable Object namespace binding, compatibility settings, and
-  secrets. The binding is declared with `storage: "sqlite"`, so alchemy derives
-  the SQLite class migration; the preset can also gate the deploy on
-  `Models.validate`;
+- `Models.fromConfig({ providers })`, `Models.fromSecrets({ providers })`, and
+  `Models.validate({ models, settings })` from `/Models` (re-exported by
+  `/ModelLock`; the root barrel exposes the same `Models`) — pi-ai models from
+  the `Config` keys alchemy binds as secrets (or from secrets you already hold;
+  an unknown or OAuth-only provider is a typed failure, never a silent drop),
+  plus the deploy-time model lock that rejects a settings reference pi-ai does
+  not ship before deploying;
 - `envOf(sandboxes)` from `/E2B` and `/Daytona` — the conversation's files and
   shell on one sandbox per conversation, paused and resumed with it;
 - `Registry.fromToolkit(toolkit)` from `/Domain` — a `@alchemy.run/domain` Api
@@ -125,15 +121,15 @@ failpoints, is in [`docs/testing.md`](./docs/testing.md).
 - `MemoryAgentObject` / `memoryAgentSockets` — the object ceremony over
   `MemoryHost`, with fake sockets, so `fetch`/`api`/`live`/failed-Harness
   behaviour is a normal test instead of a Workerd-only one;
-- `CloudflareAgentWorker<Session>()("Chat", options)` from
-  `/CloudflareAgentWorker` — the Cloudflare deployment preset. It is curried so
-  the Durable Object class and the `binding`/`secrets` literal keys are both
-  inferred, owns the one `Cloudflare.Website.Vite` call, and types the app's
-  `env` through `CloudflareAgentEnv<typeof Chat>` (`Cloudflare.InferEnv`), so
-  the app writes no `env as never`. A `classes` list declares several agent
-  classes in one Worker, with one namespace binding per class and one
-  `new_sqlite_classes` migration naming all of them. The subpath carries the
-  optional `@alchemy.run/cloudflare` peer;
+- `CloudflareAgent(definition, options)` from `/CloudflareAgent` — the alchemy
+  path for a deployed agent. It runs inside a `Cloudflare.Worker` init: the
+  definition's models come from `Models.fromConfig` in that same init (alchemy
+  binds each `Config` key as a Worker secret while it plans), the Durable Object
+  class is declared inline, and the returned namespace routes requests to a
+  conversation (`conversations.getByName(id).fetch(request)`). The app writes no
+  `main`, `className`, `binding`, migration, compatibility setting, or `env`
+  type. `CloudflareAgentObject` remains for an app that owns its own class (a
+  `wrangler` deployment, a class extending the platform base);
 - `Registry.fromRpcGroup({ apiName, group, client, expose })` from `/Domain` —
   tools for an Api reached over a network client, for an agent that runs in its
   own Worker (where `DomainAi.toToolkit`'s in-process client does not apply);
@@ -201,7 +197,8 @@ a leak backstop.
 pnpm add @potion.run/pi-alchemy effect @earendil-works/pi-durable @earendil-works/chord
 ```
 
-`/CloudflareAgentWorker` imports `@alchemy.run/cloudflare` at runtime, and
+`/CloudflareAgent` (like `/Cloudflare`, `/CloudflareAgentObject`, and
+`/CloudflareAgentLive`) imports `@alchemy.run/cloudflare` at runtime, and
 `/Rivet` imports `@alchemy.run/rivet`, so install those optional peers only
 when you use the subpath:
 
@@ -674,10 +671,12 @@ An agent is another client of the published language, not a second backend:
   conversation config because pi-durable's `SubmissionDraft` has no actor
   field. Durable attribution is the app's own commit, keyed by the `commandId`
   the caller sent; pass the caller's headers to the toolkit explicitly.
-- Deploy with `CloudflareAgentWorker<Session>()("Chat", options)` from
-  `/CloudflareAgentWorker`, and type `env` as `CloudflareAgentEnv<typeof Chat>`
-  (`Cloudflare.InferEnv`). The preset owns the namespace binding, the secret,
-  and the one site call; the app writes no `env as never`.
+- Deploy with `CloudflareAgent(definition, options)` from `/CloudflareAgent`
+  inside a `Cloudflare.Worker` init, and route to the returned namespace. The
+  declaration owns the class export, the namespace binding, the migration, and
+  the deploy-time model lock; an app that owns its Durable Object class instead
+  binds it with `Cloudflare.DurableObject` and types `env` with
+  `Cloudflare.InferEnv`.
 - Keep composition platform-free: `Agent.define("Assistant", { ... })` holds
   models, registry, extensions, and prompt sections; `Session.ts` owns the host
   and the alarm; the web imports `AgentApi`, never the Harness.
@@ -706,16 +705,17 @@ tools are another agent's published `AgentApi`, through
 `Registry.fromRpcGroup` and `AgentApi.clientInProcess`.
 
 [`examples/cloudflare-object`](./examples/cloudflare-object) is the minimal
-Cloudflare deployment: `CloudflareAgentObject` for the Durable Object ceremony
-and `CloudflareAgentWorker` for the namespace, secret, and site. It has a real
-Workerd test, including eviction and SQLite recovery.
+alchemy-first Cloudflare deployment: one `CloudflareAgent` declared inside a
+`Cloudflare.Worker`, the published `AgentApi`, and live reads, with no
+hand-written Durable Object class and no `env` plumbing. Its suite drives the
+same definition over the in-memory object host.
 
 [`examples/cloudflare-foldkit-chat`](./examples/cloudflare-foldkit-chat) is the
 same published `AgentApi` as a Foldkit client: `agentFoldkit(ChatApi)` gives the
 Commands and the folded conversation Subscription, `ChatApi.layerClientHttp` is
-the page's only transport, and `CloudflareAgentWorker` hosts the site and the
-object. It has no React and a Workerd test that submits through the Worker,
-evicts the object, and reads the note back.
+the page's only transport, and a `Cloudflare.Website.Vite` site hosts the app
+and its app-owned `ChatSession` class. It has no React and a Workerd test that
+submits through the Worker, evicts the object, and reads the note back.
 
 [`examples/`](./examples/README.md) is a ladder from the smallest definition to
 a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,
@@ -724,10 +724,11 @@ a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,
 
 [`examples/cloudflare-chat`](./examples/cloudflare-chat) is the
 [`pi-durable-cloudflare`](https://github.com/earendil-works/pi-durable-cloudflare)
-chat app ported to this package and alchemy: `CloudflareAgentWorker<Session>()`
-declares the SQLite-backed Durable Object and the site, `CloudflareAgentEnv`
-types its `env`, `CloudflareAgentSession` opens the host and the alarm, and
-`agentApiHandler` serves the published surface from `Session.fetch`.
+chat app ported to this package and alchemy: a `Cloudflare.Website.Vite` site
+declares the app's `Session` Durable Object class and binds it in `env`,
+`Cloudflare.InferEnv` types that env, `CloudflareAgentSession` opens the host and
+the alarm, and `agentApiHandler` serves the published surface from
+`Session.fetch`.
 `effect/http-api` still owns `POST /api/sessions`, and an `AtomHttpApi` mutation
 creates a session from the React client. The browser reads through
 `AgentApi` (`Conversations.watch`, `resumableConversation`,
@@ -758,7 +759,7 @@ pnpm --dir examples/rivet-object test
 
 The root entry carries no optional peer. Modules that reach a platform ship
 from subpaths (`@potion.run/pi-alchemy/Cloudflare`, `/CloudflareAgentObject`,
-`/CloudflareAgentWorker`, `/Rivet`, `/RivetAgentObject`, `/RivetAgentWorker`, `/AgentWorker`,
+`/CloudflareAgent`, `/Rivet`, `/RivetAgentObject`, `/RivetAgentWorker`,
 `/E2B`, `/Daytona`, `/Domain`, `/AgentFoldkit`), so an Effect test that only
 needs `MemoryHost` never installs alchemy or foldkit, and neither installs into
 a runtime-only consumer. `AgentObject` and `AgentLive` carry no peer, so the shared seam stays

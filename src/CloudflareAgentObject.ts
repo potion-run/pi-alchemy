@@ -189,6 +189,10 @@ const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => (
  * the sockets from their attachments when the object wakes. The app's `fetch`
  * still owns every other route; the live path is reserved.
  *
+ * An app deployed through alchemy declares the class with `CloudflareAgent`
+ * (`@potion.run/pi-alchemy/CloudflareAgent`) inside a `Cloudflare.Worker` init
+ * instead; this factory is for an app that owns the class itself.
+ *
  * Extending the platform's `DurableObject` base is left to the app: this
  * factory returns a plain class with the same `(ctx, env)` constructor and
  * `fetch`/`alarm` handlers, so the module stays importable outside Workerd and

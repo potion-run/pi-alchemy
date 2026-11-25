@@ -5,13 +5,13 @@ chat example, ported to this repository's seam:
 
 - **alchemy** declares and deploys the whole app in `alchemy.run.ts`. There is
   no `wrangler.jsonc` in the deploy path.
-- **pi-alchemy** hosts and deploys the agent: `CloudflareAgentWorker` declares
-  the SQLite-backed Durable Object and the Vite site, `CloudflareAgentEnv` types
-  the Worker's `env`, and `CloudflareAgentSession(ctx, Assistant)` opens the
-  host, acquires the `Agent.define("Chat", ...)` definition, and arms the
-  conversation's single alarm in one scoped effect. The same Session passes
-  `agentTelemetry` to the definition, so the durable run joins the request's
-  OTLP trace.
+- **pi-alchemy** hosts the agent: a `Cloudflare.Website.Vite` site declares the
+  SQLite-backed `Session` Durable Object class and binds it in `env`,
+  `Cloudflare.InferEnv` types the Worker's `env`, and
+  `CloudflareAgentSession(ctx, Assistant)` opens the host, acquires the
+  `Agent.define("Chat", ...)` definition, and arms the conversation's single
+  alarm in one scoped effect. The same Session passes `agentTelemetry` to the
+  definition, so the durable run joins the request's OTLP trace.
 - **Effect** runs the HTTP surface (`effect/http-api`) and the client's async
   fetch (`effect/reactivity` + `@effect/atom-react`).
 
@@ -48,13 +48,15 @@ imports the workspace package through its published export map.
 
 ## Where to look
 
-- [`alchemy.run.ts`](./alchemy.run.ts) — the stack.
-  `CloudflareAgentWorker<Session>()` owns the SQLite-backed Durable Object
-  namespace, the `SESSIONS` binding, the OpenAI secret, the deploy-time model
-  lock, and the one `Cloudflare.Website.Vite` call that builds and serves the
-  React client and the Worker entry together. [`src/env.ts`](./src/env.ts)
-  derives `AgentEnv` from it with `CloudflareAgentEnv<typeof Chat>`, so
-  `env.SESSIONS` is a `DurableObjectNamespace<Session>` and the app never casts.
+- [`alchemy.run.ts`](./alchemy.run.ts) — the stack. A
+  `Cloudflare.Website.Vite` site owns the build, the `SESSIONS` namespace
+  binding to the app-owned `Session` class, the OpenAI secret, and the
+  `new_sqlite_classes` migration alchemy derives from the binding;
+  `Models.validate` runs while the stack plans. [`src/env.ts`](./src/env.ts)
+  derives `AgentEnv` from it with `Cloudflare.InferEnv`, so `env.SESSIONS` is a
+  `DurableObjectNamespace<Session>` and the app never casts. The class is the
+  app's own because this example also runs it directly in Workerd;
+  `CloudflareAgent` is the declaration to reach for when it need not.
 - [`src/session.ts`](./src/session.ts) — the `Session` Durable Object. It opens
   `CloudflareAgentSession` once, then serves the published `AgentApi` at
   `/api/sessions/:id/api/agent` through `agentApiHandler`; `ChatApi` declares a
@@ -118,8 +120,9 @@ it, so the app works without a collector. Turn both on by binding
 `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_HEADERS` or
 `OTEL_EXPORTER_OTLP_HEADERS`) on the deployed Worker; a Durable Object sees the
 Worker's bindings, so the relay and the Session's tracer read the same
-destination. The preset does not expose an `env` or telemetry option yet, so
-that binding needs a change in `alchemy.run.ts` or the preset. The relay itself
+destination. The site's `env` in `alchemy.run.ts` binds the app's own keys; add
+the telemetry destination there (it reaches the Session, because a Durable
+Object sees the Worker's bindings). The relay itself
 accepts only `POST /api/telemetry/v1/traces` (405 otherwise, 404 for another
 signal, 413 over 1 MiB) and is a public endpoint: this demo has no session
 cookie to gate it with, so add authentication and rate limiting before exposing
@@ -156,11 +159,11 @@ model credentials.
 ## Tests and the deploy path
 
 The tests drive the Worker through `@cloudflare/vitest-plugin` in real Workerd.
-`vitest.config.ts` derives `wrangler.test.jsonc` from the same
-`CloudflareAgentWorker` options the stack deploys, through the preset's
-`cloudflareWorkerTestConfig`; the file is generated and gitignored, so the test
-namespace, class, and SQLite migration cannot drift from `alchemy.run.ts`. It
-is not used to deploy.
+`wrangler.test.jsonc` is the plugin's own harness file, checked in beside
+`vitest.config.ts`: it names the module, the class, and the SQLite migration the
+test Workerd hosts. It is not part of the deploy path — `alchemy.run.ts`
+declares the class and the namespace binding, and alchemy derives the deployed
+migration from that binding.
 
 Upstream pinned pi-durable 1.5.2. This port uses 1.6.0, where one open Harness
 drives a storage. The tests that used to seed a second Harness beside the live

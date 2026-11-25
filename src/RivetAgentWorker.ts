@@ -67,7 +67,7 @@ const propsOf = <PoolR>(options: RivetAgentWorkerOptions<PoolR>): DurableObjectP
  * hand-written RivetKit registry wires `db({ onMigrate: migrateStorage })`
  * itself.
  *
- * Unlike `CloudflareAgentWorker` there is no worker props/env to assemble:
+ * Unlike `CloudflareAgent`, this declaration is the whole deployment:
  * Rivet's pool comes from the provider's `SwarmPool`/`EcsPool` Layer, and the
  * actor is reached through the control plane rather than a namespace binding.
  *

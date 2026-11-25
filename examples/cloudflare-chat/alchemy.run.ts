@@ -1,5 +1,5 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import { CloudflareAgentWorker } from "@potion.run/pi-alchemy/CloudflareAgentWorker";
+import { Models } from "@potion.run/pi-alchemy";
 import * as Alchemy from "alchemy";
 import { Config } from "effect";
 import * as Effect from "effect/Effect";
@@ -7,35 +7,31 @@ import { chatModels } from "./src/chat.ts";
 import type { Session } from "./src/session.ts";
 
 /**
- * The chat app, deployed the same way the rest of an alchemy stack is.
+ * The chat app, deployed the way every alchemy site is: a Vite Worker that
+ * hosts the app-owned `Session` Durable Object class through one namespace
+ * binding, with the OpenAI key bound as a Worker secret.
  *
- * `CloudflareAgentWorker` owns the agent plumbing and the one
- * `Cloudflare.Website.Vite` call: the SQLite-backed Durable Object
- * namespace, its binding, the compatibility date, the OpenAI secret the
- * Session reads, and a deploy-time model lock. The `<Session>` type argument
- * is phantom: it types `env.SESSIONS` as `DurableObjectNamespace<Session>`
- * through `Cloudflare.InferEnv`, without a runtime value or a hand-written
- * binding type in the app.
+ * The class is the app's own because this example also runs it in real Workerd
+ * from `src/worker.ts`; `CloudflareAgent` is the declaration an app uses when it
+ * does not need to own the class.
  */
-export const Chat = CloudflareAgentWorker<Session>()("Chat", {
+export const Chat = Cloudflare.Website.Vite("Chat", {
   main: "./src/worker.ts",
-  className: "Session",
-  binding: "SESSIONS",
-  compatibilityDate: "2026-09-23",
-  compatibilityFlags: ["nodejs_compat"],
-  models: chatModels(),
-  secrets: { OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY") },
-  site: {
-    assets: {
-      notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/api/*"],
-    },
-    memo: {
-      // The app imports this package's `src/` through its `worker` export, so
-      // an edit there must rebuild the Worker.
-      include: ["src/**", "index.html", "package.json", "vite.config.ts", "../../src/**"],
-      lockfile: true,
-    },
+  compatibility: { date: "2026-09-23", flags: ["nodejs_compat"] },
+  env: {
+    // SQLite is what `CloudflareAgentSession` needs, and alchemy's default.
+    SESSIONS: Cloudflare.DurableObject<Session>("Session", { className: "Session" }),
+    OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY"),
+  },
+  assets: {
+    notFoundHandling: "single-page-application",
+    runWorkerFirst: ["/api/*"],
+  },
+  memo: {
+    // The app imports this package's `src/` through its `worker` export, so an
+    // edit there must rebuild the Worker.
+    include: ["src/**", "index.html", "package.json", "vite.config.ts", "../../src/**"],
+    lockfile: true,
   },
 });
 
@@ -46,9 +42,11 @@ export default Alchemy.Stack(
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {
-    // Assembly failures (a bad class name, a model the catalog does not ship)
-    // are fatal, not configuration the stack can recover from.
-    const site = yield* Chat.pipe(Effect.orDie);
+    // The model lock runs while the stack plans: a settings reference the
+    // configured catalog cannot resolve fails the deploy, not the first turn.
+    yield* Models.validate({ models: chatModels() }).pipe(Effect.orDie);
+
+    const site = yield* Chat;
 
     return { url: site.url.as<string>() };
   }),

@@ -73,8 +73,9 @@ has not run: `pnpm install`.
   `Protocol.ts` holds the wire schemas `AgentApi` publishes, and
   `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it applies.
   Platform surfaces stay out of the barrel and ship from subpaths:
-  `Cloudflare.ts`, `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`,
-  `Rivet.ts`, `RivetAgentObject.ts`, `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
+  `Cloudflare.ts`, `CloudflareAgent.ts`, `CloudflareAgentObject.ts`,
+  `CloudflareAgentLive.ts`, `Rivet.ts`, `RivetAgentObject.ts`,
+  `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
   `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`, `AgentFoldkit.ts`. The shared object core is neutral and stays
   in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
   `AgentLive.ts`, `MemoryAgentObject.ts`. `AgentStory.ts` and `Transcript.ts`
@@ -95,9 +96,10 @@ has not run: `pnpm install`.
 - `examples/agent-of-agents/` — a supervisor whose tools are another agent's
   published `AgentApi`, over `Registry.fromRpcGroup` and
   `AgentApi.clientInProcess`.
-- `examples/cloudflare-object/` — the minimal Cloudflare deployment:
-  `CloudflareAgentObject` and `CloudflareAgentWorker`, a Workerd test, and no
-  React. It has its own install, typecheck, and test suite.
+- `examples/cloudflare-object/` — the minimal alchemy-first Cloudflare
+  deployment: one `CloudflareAgent` declared inside a `Cloudflare.Worker`, the
+  published Api, and no hand-written class, `env`, or migration. It has its own
+  install, typecheck, and test suite.
 - `examples/rivet-object/` — the same shared object behind
   `RivetAgentObject`, driven by a fake actor activation over `node:sqlite`, so
   the peer is proved without a pool. It has its own install, typecheck, and
@@ -179,6 +181,15 @@ has not run: `pnpm install`.
   builds `CloudflareHost`, acquires the agent, and arms the alarm in one scoped
   effect. An app must not build the host once per request or arm a second
   alarm.
+- **A deployed agent is declared in the Worker, not configured beside it.**
+  `CloudflareAgent(definition, options)` yields the agent's Durable Object class
+  from a `Cloudflare.Worker` init, so alchemy derives the class export, the
+  namespace binding, and the SQLite migration. No `main`, `className`,
+  `binding`, migration list, compatibility block, or `env` type restates what
+  the declaration already says, and secrets come from `Config` in the same init
+  (`Models.fromConfig`). An app that owns its class (`CloudflareAgentObject`)
+  binds it with `Cloudflare.DurableObject` and types the env with
+  `Cloudflare.InferEnv`, as alchemy's async Workers do.
 
 ## The lint fence
 

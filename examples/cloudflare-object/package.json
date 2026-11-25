@@ -2,7 +2,7 @@
   "name": "@potion.run/example-cloudflare-object",
   "version": "0.0.0",
   "private": true,
-  "description": "A minimal CloudflareAgentObject Worker: the preferred Durable Object helper, no React.",
+  "description": "The minimal alchemy-first Cloudflare agent: one CloudflareAgent declared inside a Worker.",
   "type": "module",
   "scripts": {
     "check": "pnpm format:check && pnpm typecheck && pnpm test",
@@ -23,7 +23,6 @@
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
-    "@cloudflare/vitest-plugin": "1.6.1",
     "@cloudflare/workers-types": "5.20261109.1",
     "@types/node": "26.6.6",
     "alchemy": "2.0.0-beta.87",

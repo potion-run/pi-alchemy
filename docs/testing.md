@@ -96,10 +96,10 @@ must be the ones the first activation committed.
 ## Deploy the whole loop
 
 The fakes prove the host; only a deploy proves the packaging. `pnpm test:deploy`
-runs `alchemy deploy` on `test/deploy/fixtures/Stack.ts` (one
-`CloudflareAgentWorker`, the Api and live routes), calls the deployed Worker
-through the typed client, opens a live socket, and runs `alchemy destroy` for the
-scratch stage. It is opt-in: without `CLOUDFLARE_API_TOKEN`,
+runs `alchemy deploy` on `test/deploy/fixtures/Stack.ts` (one `CloudflareAgent`
+declared inside the Worker init, the Api and live routes), calls the deployed
+Worker through the typed client, opens a live socket, and runs `alchemy destroy`
+for the scratch stage. It is opt-in: without `CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, and `OPENAI_API_KEY` the suite is skipped. Passive calls
 never reach the model, so the OpenAI key only satisfies the Worker secret.
 

@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Match from "effect/Match";
@@ -120,6 +121,37 @@ describe("Models.fromSecrets", () => {
       expect(failure._tag).toBe("AgentModelError");
       expect(failure.message).toContain("OAuth");
     }),
+  );
+});
+
+describe("Models.fromConfig", () => {
+  it.effect("binds the key alchemy names and registers the provider it belongs to", () =>
+    Effect.gen(function* () {
+      const models = yield* Models.fromConfig({
+        providers: { openai: "PI_ALCHEMY_CONFIG_OPENAI_KEY" },
+      });
+
+      const auth = yield* Effect.promise(() => models.getAuth("openai"));
+
+      expect(auth?.auth.apiKey).toBe("config-openai-secret");
+      expect(models.getModels("openai").length).toBeGreaterThan(0);
+    }).pipe(
+      // Alchemy installs the provider a Worker init reads; a test supplies the same shape.
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({ PI_ALCHEMY_CONFIG_OPENAI_KEY: "config-openai-secret" }),
+      ),
+    ),
+  );
+
+  it.effect("fails with the config error when the key is not bound", () =>
+    Effect.gen(function* () {
+      const failure = yield* Models.fromConfig({
+        providers: { openai: "PI_ALCHEMY_MISSING_KEY" },
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("ConfigError");
+    }).pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({}))),
   );
 });
 
@@ -249,12 +281,16 @@ describe("Models.validate", () => {
 });
 
 describe("Models surface", () => {
-  it("exposes fromSecrets and validate from the root barrel, /Models, and /ModelLock", () => {
+  it("exposes fromConfig, fromSecrets, and validate from the root barrel, /Models, and /ModelLock", () => {
     expect(RootModels).toBe(Models);
     expect(ModelLockModels).toBe(Models);
     expect(Arr.sort(Records.keys(RootModels), Order.String)).toStrictEqual(
       Arr.sort(Records.keys(Models), Order.String),
     );
-    expect(Arr.sort(Records.keys(Models), Order.String)).toStrictEqual(["fromSecrets", "validate"]);
+    expect(Arr.sort(Records.keys(Models), Order.String)).toStrictEqual([
+      "fromConfig",
+      "fromSecrets",
+      "validate",
+    ]);
   });
 });

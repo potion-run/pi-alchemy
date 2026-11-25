@@ -14,7 +14,7 @@
     "skipLibCheck": true,
     "strict": true,
     "target": "ES2022",
-    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types"],
+    "types": ["@cloudflare/workers-types"],
     "verbatimModuleSyntax": true
   },
   "include": ["alchemy.run.ts", "src/**/*.ts", "test/**/*.ts", "vitest.config.ts"]
