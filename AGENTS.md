@@ -171,7 +171,10 @@ has not run: `pnpm install`.
 - **One published language.** A browser, MCP server, CLI, or in-process tool
   reaches a conversation through `AgentApi`, never through a hand-written wire
   protocol and never through `harness`. A write carries a client-allocated
-  `commandId`, which becomes the submission's durable `requestId`.
+  `commandId`, which becomes the submission's durable `requestId`. A host
+  mounts it as an `HttpEffect` (`AgentApi.fetch`); a Worker reaches another
+  through a fetcher client (`AgentApi.clientFetcher`) rather than a raw
+  `fetch`.
 - **The agent is a domain client.** Its tools come from the domain's published
   Api (`DomainAi.toToolkit` + `Registry.fromToolkit` in process, or
   `Registry.fromRpcGroup` over a network client), expose only the calls the

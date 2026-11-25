@@ -101,7 +101,9 @@ Rules:
 - A live conversation read sends a snapshot first, then Chord operations. Keep `applyImmutable` on the client instead of sending the whole view again.
 - Never expose `AgentHandle.harness` over the wire. It is the in-process escape hatch.
 - Publish only what a caller needs with `AgentApi.subset({ expose })` and serve it with `agentApiHandler(agent, { group: subset.group })`. An unknown tag fails at construction; it is never silently dropped.
-- One client, any protocol: `AgentApi.client` with `agentProtocolHttp(url)` or `agentProtocolInProcess(agent)`. `clientHttp`/`clientInProcess`/`layerClient*` provide one for you, and `Client`/`layerClient` are the service form. There is no second constructor per transport.
+- One client, any protocol: `AgentApi.client` with `agentProtocolHttp(url)`, `agentProtocolFetcher(binding)`, or `agentProtocolInProcess(agent)`. `clientHttp`/`clientFetcher`/`clientInProcess`/`layerClient*` provide one for you, and `Client`/`layerClient` are the service form. There is no second constructor per transport.
+- Serve it as an `HttpEffect` with `AgentApi.fetch(agent, { path })` for an in-process host (a Lambda, a Node server, a Durable Object's own `fetch`); `agentApiHandler` returns the `{ handler, dispose }` pair an async Worker's `fetch` needs.
+- A Worker reaches the agent's Worker through a service binding: `env.CHAT` is typed as a `Fetcher` by `Cloudflare.InferEnv`, and `AgentApi.clientFetcher(env.CHAT, { path })` gives the typed client with no URL and no CORS.
 
 ## Connect the frontend
 

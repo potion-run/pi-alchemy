@@ -81,8 +81,10 @@ failpoints, is in [`docs/testing.md`](./docs/testing.md).
   class: `Submit`, `Submission.status`/`Submission.wait`, `Agent.get`/
   `Conversation.configure`, `Conversation.watch`/`Conversations.watch`, the
   live task graph, and paged entries. `AgentApi.client` takes any protocol
-  (`agentProtocolHttp(url)`, `agentProtocolInProcess(agent)`), and
-  `clientHttp`/`clientInProcess`/`layerClient*` provide one. Host-wide calls
+  (`agentProtocolHttp(url)`, `agentProtocolInProcess(agent)`, `agentProtocolFetcher(binding)`), and
+  `clientHttp`/`clientFetcher`/`clientInProcess`/`layerClient*` provide one: a
+  browser uses the URL, a Worker bound to the agent's Worker uses the `Fetcher`
+  with no URL or CORS, and an in-process host uses the agent directly. Host-wide calls
   sit on the client (`client.Conversations.list`, `client.CreateConversation`),
   a conversation's calls hang off `client.conversation(id)` (there is no
   payload repeating its id), and the root signature `client("Submit", payload)`
@@ -97,7 +99,10 @@ failpoints, is in [`docs/testing.md`](./docs/testing.md).
   one typed client reach both; `agentApiHandler(agent, { group, serve })`
   forwards each merged tag to the client that serves it.
   `AgentApi.subset({ expose })` publishes only the named calls, and an unknown
-  tag fails at construction with `AgentApiConfigError`;
+  tag fails at construction with `AgentApiConfigError`. `AgentApi.fetch(agent)`
+  mounts the same Api as an `HttpEffect` for an in-process host, while
+  `agentApiHandler` returns the `{ handler, dispose }` pair a Worker's async
+  `fetch` needs;
 - `Middleware` — authentication as an `RpcMiddleware.Service`, copied from
   `@alchemy.run/domain`: `AgentApi.make("ChatApi", { middleware: [Session] })`
   refuses a call (typed, on both the client and the server) before its handler

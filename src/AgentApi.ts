@@ -1850,6 +1850,7 @@ export interface AgentFetcherOptions {
  * {@link AgentApiClass.clientFetcher}, or provide it wherever a typed client
  * is built.
  */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the fetcher is the resource this protocol binds, as `agentProtocolInProcess(agent)` binds the agent; a pipeable form would make the fetcher the `this`.
 export const agentProtocolFetcher = (
   fetcher: FetcherLike,
   options: AgentFetcherOptions = {},

@@ -10,8 +10,14 @@ fails the gate instead of leaving a stale example in the docs.
 
 - [`testing.md`](./testing.md) — how to test an agent: real Harness, scripted
   models, stories, host conformance, and failpoints.
+- [`cloudflare.md`](./cloudflare.md) — deploying one: the inline `CloudflareAgent`
+  declaration versus an app-owned class, secrets and the model lock, and the
+  transports a caller uses.
 - [`snippets/hello-agent.ts`](./snippets/hello-agent.ts) — a credential-free
   definition, host, and ask.
+- [`snippets/cloudflare-deploy.ts`](./snippets/cloudflare-deploy.ts) — the Worker
+  declaration, a fetcher-backed client, an in-process `HttpEffect`, and the
+  shared definition.
 - [`snippets/testing.ts`](./snippets/testing.ts) — an `AgentStory` with history.
 - [`snippets/scripted-model.ts`](./snippets/scripted-model.ts) — inspecting a
   scripted catalog.
