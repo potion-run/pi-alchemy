@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
 import { define as defineAgent, type AgentDefinition } from "./Agent.ts";
+import type { HttpEffect } from "./AgentApi.ts";
 import type { AgentLiveSocket } from "./AgentLive.ts";
 import {
   agentObject,
@@ -61,9 +62,12 @@ export interface CloudflareAgentSocket {
  * the bridge accepts this shape without a cast.
  */
 export interface CloudflareAgentHandlers {
-  readonly fetch: (
-    request: HttpServerRequest.HttpServerRequest,
-  ) => Effect.Effect<HttpServerResponse.HttpServerResponse>;
+  /**
+   * An `HttpEffect`, not a function: the Durable Object bridge runs it with the
+   * event's `HttpServerRequest` and `Scope` in context, and calls `.pipe` on the
+   * value it returns.
+   */
+  readonly fetch: HttpEffect;
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- the platform hands the alarm invocation over unparsed; this handler ignores it, so a schema would parse a value nothing reads.
   readonly alarm: (alarmInfo?: unknown) => Effect.Effect<void>;
   readonly webSocketMessage: (
@@ -189,13 +193,13 @@ const handlersOf = (
   core: AgentObjectCore,
   socketHandlers: Option.Option<AgentObjectSocketHandlers>,
 ): CloudflareAgentHandlers => ({
-  fetch: (request) =>
-    Effect.gen(function* () {
-      const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
-      const response = yield* core.fetch(web);
+  fetch: Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+    const response = yield* core.fetch(web);
 
-      return responseOf(response);
-    }),
+    return responseOf(response);
+  }),
   alarm: () => core.alarm.pipe(Effect.orDie),
   webSocketMessage: (socket, message) =>
     Effect.gen(function* () {

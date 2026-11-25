@@ -1,3 +1,5 @@
+// oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- `DurableObjectShape` is alchemy's public contract name; aliasing the import is how this test names the exact upstream type it guards.
+import type { DurableObjectShape as DurableObjectHandlers } from "@alchemy.run/cloudflare";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -6,8 +8,9 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as S from "effect/String";
+import { expectTypeOf } from "vitest";
 import * as Agent from "../src/Agent.ts";
-import { CloudflareAgent } from "../src/CloudflareAgent.ts";
+import { CloudflareAgent, type CloudflareAgentHandlers } from "../src/CloudflareAgent.ts";
 import { AgentDeclarationError } from "../src/Errors.ts";
 
 const models = createModels();
@@ -22,6 +25,12 @@ const isDeclarationError = Schema.is(Schema.instanceOf(AgentDeclarationError));
  * branch is drivable here; `test/deploy` exercises the deployment end to end.
  */
 describe("CloudflareAgent", () => {
+  // The bridge runs the shape it is given: `fetch` must be an `HttpEffect` (it
+  // calls `.pipe` on it), not a function a host calls with a request.
+  it("exports the handler shape the Durable Object bridge runs", () => {
+    expectTypeOf<CloudflareAgentHandlers>().toExtend<DurableObjectHandlers>();
+  });
+
   it.effect("refuses an agent name that cannot be a Durable Object class", () =>
     Effect.gen(function* () {
       const exit = yield* CloudflareAgent(Agent.define("Chat App", { models })).pipe(Effect.exit);
