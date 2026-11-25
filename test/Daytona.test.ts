@@ -814,7 +814,9 @@ describe("Daytona envOf", () => {
           cancellation.context,
         );
 
-        yield* Effect.sleep("50 millis");
+        // Give the real process time to start and print before aborting; the
+        // command still has ~1.5s of sleep left.
+        yield* Effect.sleep("500 millis");
         cancellation.abort();
 
         const result = yield* Effect.promise(() => running);
@@ -851,7 +853,9 @@ describe("Daytona envOf", () => {
         const result = yield* Effect.promise(() =>
           environment.exec(
             ["sh", "-c", "printf partial; sleep 2"],
-            { timeout: 0.05, spill: { afterBytes: 1, afterLines: 100 } },
+            // The budget only has to outlast process startup; the command still
+            // sleeps 2s, so the timeout is real and the output is captured.
+            { timeout: 0.5, spill: { afterBytes: 1, afterLines: 100 } },
             BACKGROUND_CONTEXT,
           ),
         );
