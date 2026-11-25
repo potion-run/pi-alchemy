@@ -5,7 +5,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
-import type { AgentDefinition } from "./Agent.ts";
+import { define as defineAgent, type AgentDefinition } from "./Agent.ts";
 import type { AgentLiveSocket } from "./AgentLive.ts";
 import {
   agentObject,
@@ -17,9 +17,34 @@ import { CloudflareAgentSession, type AgentObjectState } from "./Cloudflare.ts";
 import { cloudflareAgentSockets, type CloudflareAgentLiveState } from "./CloudflareAgentLive.ts";
 import { AgentDeclarationError } from "./Errors.ts";
 import { Models } from "./ModelLock.ts";
+import type { PiDurableOptions } from "./PiDurable.ts";
 
 /** What an app may add to a declared agent class: the whole shared object surface. */
 export type CloudflareAgentOptions = AgentObjectOptions;
+
+/**
+ * What `CloudflareAgent` accepts: a platform-free definition, or the options
+ * that name one when the app has no reason to share it with a test. The second
+ * form mirrors `PiDurable(input)`, so a definition and a bare config reach the
+ * host the same way.
+ */
+export type CloudflareAgentInput<Name extends string = string> =
+  | AgentDefinition<Name>
+  | (PiDurableOptions & { readonly name: Name });
+
+const isDefinition = <Name extends string>(
+  input: CloudflareAgentInput<Name>,
+): input is AgentDefinition<Name> => "kind" in input && input.kind === "AgentDefinition";
+
+const definitionOf = <Name extends string>(
+  input: CloudflareAgentInput<Name>,
+): AgentDefinition<Name> => {
+  if (isDefinition(input)) return input;
+
+  const { name, ...options } = input;
+
+  return defineAgent(name, options);
+};
 
 /** The platform's socket wrapper, as these handlers read it: the native socket. */
 export interface CloudflareAgentSocket {
@@ -213,10 +238,15 @@ const implOf = <Name extends string>(
   options: CloudflareAgentOptions,
 ): CloudflareAgentDeclaration =>
   Effect.gen(function* () {
-    yield* Models.validate({
-      models: definition.config.models,
-      settings: definition.config.settings,
-    }).pipe(Effect.orDie);
+    // The model lock is deploy work. A plan or a local run evaluates this branch
+    // (`undefined` in source); a deployed isolate folds it to `false`, so no
+    // conversation pays for the catalog walk.
+    if (globalThis.__ALCHEMY_RUNTIME__ !== true) {
+      yield* Models.validate({
+        models: definition.config.models,
+        settings: definition.config.settings,
+      }).pipe(Effect.orDie);
+    }
 
     const state = yield* Cloudflare.DurableObjectState;
 
@@ -281,9 +311,11 @@ const implOf = <Name extends string>(
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the resource this declaration closes over, as `Cloudflare.DurableObject(name, props, impl)`; a pipeable form would invent a self.
 export const CloudflareAgent = <Name extends string>(
-  definition: AgentDefinition<Name>,
+  input: CloudflareAgentInput<Name>,
   options: CloudflareAgentOptions = {},
 ): Effect.Effect<CloudflareAgentNamespace> => {
+  const definition = definitionOf(input);
+
   if (classNamed(definition.agentName) !== definition.agentName) {
     return Effect.die(
       declarationError(

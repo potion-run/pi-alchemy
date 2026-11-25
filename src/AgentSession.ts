@@ -63,4 +63,4 @@ export const agentSession = <Key extends object>(
     yield* alarm;
 
     return { agent, alarm, close: agent.close };
-  });
+  }).pipe(Effect.withSpan("AgentSession.open"));

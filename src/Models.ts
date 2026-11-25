@@ -83,8 +83,8 @@ const apiKeyProviders = (providers: ReadonlyMap<string, Provider>): ReadonlyMap<
  */
 /** Provider name to the `env` key alchemy binds its API key at. */
 export interface ModelsFromConfig {
-  /** The keys alchemy binds as secrets, e.g. `{ openai: "OPENAI_API_KEY" }`. */
-  readonly providers: Record<string, string>;
+  /** The `env` key alchemy binds, or a secret source, e.g. `{ openai: "OPENAI_API_KEY" }`. */
+  readonly providers: Record<string, ModelSecretSource>;
 }
 
 type FromSecrets = <R>(
@@ -92,17 +92,43 @@ type FromSecrets = <R>(
 ) => Effect.Effect<PiModels, AgentModelError, R>;
 
 /**
- * Build the same models from alchemy `Config` keys, so a Worker or Durable
- * Object declares no `env` of its own:
+ * A model secret as the deploy resolves it: the `env` key alchemy binds, a
+ * literal `Redacted`, or any Effect that resolves to one (a `Config`, a
+ * resource output).
+ */
+export type ModelSecretSource =
+  | string
+  | ModelSecret
+  | Effect.Effect<ModelSecret, Config.ConfigError>;
+
+const secretEffect = (
+  source: ModelSecretSource,
+): Effect.Effect<ModelSecret, Config.ConfigError> => {
+  if (Schema.is(Schema.String)(source)) return Config.Redacted(source);
+
+  if (Effect.isEffect(source)) return source;
+
+  return Effect.succeed(source);
+};
+
+/**
+ * Build the same models from alchemy `Config` keys or a secret already in hand,
+ * so a Worker or Durable Object declares no `env` of its own:
  *
  * ```typescript
- * const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
+ * const models = yield* Models.fromConfig({
+ *   providers: {
+ *     openai: "OPENAI_API_KEY",                 // the key alchemy binds
+ *     anthropic: Config.Redacted("ANTHROPIC_API_KEY"),
+ *   },
+ * });
  * ```
  *
- * Alchemy binds each key as a secret while the stack plans and re-reads it from
- * the instance's environment at runtime, so one line serves both the deploy and
- * the running object. A provider or key pi-ai cannot use dies with
- * `AgentModelError`, because the deploy is what has to fail.
+ * Alchemy binds each `Config` while the stack plans and re-reads it from the
+ * instance's environment at runtime, so one line serves both the deploy and the
+ * running object. A provider or key pi-ai cannot use dies with
+ * `AgentModelError`, because the deploy is what has to fail; a missing `Config`
+ * stays a `ConfigError` the caller's init may declare.
  */
 type FromConfig = (options: ModelsFromConfig) => Effect.Effect<PiModels, Config.ConfigError>;
 
@@ -110,9 +136,9 @@ const fromConfig: FromConfig = (options) =>
   Effect.gen(function* () {
     const secrets = yield* Effect.forEach(
       Records.toEntries(options.providers),
-      ([name, key]) =>
+      ([name, source]) =>
         Effect.map(
-          Config.Redacted(key),
+          secretEffect(source),
           (secret): readonly [string, Effect.Effect<ModelSecret>] => [name, Effect.succeed(secret)],
         ),
       { concurrency: 1 },

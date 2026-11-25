@@ -410,5 +410,5 @@ export const PiDurable = (
         "close the platform layer's scope instead, so its finalizer owns the close",
         () => harness.close(BACKGROUND_CONTEXT),
       ),
-    };
-  });
+    } satisfies AgentHandle;
+  }).pipe(Effect.withSpan("PiDurable.acquire"));

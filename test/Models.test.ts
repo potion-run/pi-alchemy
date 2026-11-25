@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -140,6 +141,28 @@ describe("Models.fromConfig", () => {
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({ PI_ALCHEMY_CONFIG_OPENAI_KEY: "config-openai-secret" }),
+      ),
+    ),
+  );
+
+  it.effect("accepts a literal secret and a shared Config, not just an env key", () =>
+    Effect.gen(function* () {
+      const models = yield* Models.fromConfig({
+        providers: {
+          openai: Redacted.make("literal-openai-secret"),
+          anthropic: Config.Redacted("PI_ALCHEMY_SHARED_ANTHROPIC_KEY"),
+        },
+      });
+
+      const openai = yield* Effect.promise(() => models.getAuth("openai"));
+      const anthropic = yield* Effect.promise(() => models.getAuth("anthropic"));
+
+      expect(openai?.auth.apiKey).toBe("literal-openai-secret");
+      expect(anthropic?.auth.apiKey).toBe("shared-anthropic-secret");
+    }).pipe(
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({ PI_ALCHEMY_SHARED_ANTHROPIC_KEY: "shared-anthropic-secret" }),
       ),
     ),
   );
