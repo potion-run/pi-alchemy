@@ -53,7 +53,10 @@ pnpm test            # vitest against a real Harness
 proves the published tarball. A change is done when `pnpm check` and `pnpm build`
 are green. `.github/workflows/ci.yml` runs the same gate on every push and pull
 request, plus the Workerd suite, the local deploy-path suite, the seam model, the
-coverage floor, and every example.
+coverage floor, and every example. The local deploy-path suite is the only
+credential-free proof that the inline `CloudflareAgent` declaration serves real
+workerd; the examples keep `@cloudflare/vitest-plugin` where their suites inspect
+Durable Objects directly (`runInDurableObject`, eviction, alarm storage).
 
 ## Pins
 

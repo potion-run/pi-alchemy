@@ -28,3 +28,11 @@ pnpm --dir examples/rivet-object check
 ```
 
 The root gate only formats them.
+
+Two harnesses prove different things. `pnpm test:deploy` at the package root
+boots `test/deploy/fixtures/Stack.ts` — the same inline `CloudflareAgent`
+declaration — in local workerd through `@alchemy.run/test` in dev mode, so the
+deploy path needs no credentials. The chat examples keep
+`@cloudflare/vitest-plugin` because their suites inspect Durable Objects
+directly (`runInDurableObject`, `evictDurableObject`, alarm storage), which a
+stack driven over HTTP cannot reach.

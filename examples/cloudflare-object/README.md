@@ -10,9 +10,12 @@ pnpm test
 ```
 
 `pnpm test` drives the same definition through the in-memory object host, so it
-needs no credentials and no model call. The Workerd runtime — eviction,
-hibernating sockets, SQLite recovery — is covered by this package's
-`pnpm test:cloudflare`, which hosts `CloudflareAgentObject` in real Workerd.
+needs no credentials and no model call. The deploy path — this exact inline
+declaration running in real workerd — is proven at the package root by
+`pnpm test:deploy`, which boots it through `@alchemy.run/test` in dev mode and
+drives the Api and a live socket, with no credentials. Eviction and SQLite
+recovery are covered by `pnpm test:cloudflare`, which hosts
+`CloudflareAgentObject` in real Workerd.
 
 ## Run it locally
 
