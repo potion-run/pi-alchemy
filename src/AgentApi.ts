@@ -25,8 +25,15 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import type * as Headers from "effect/http/Headers";
+import type * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
+import type * as HttpClientError from "effect/http/HttpClientError";
+import type * as HttpClientRequest from "effect/http/HttpClientRequest";
+import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpRouter from "effect/http/HttpRouter";
+import type * as HttpServerError from "effect/http/HttpServerError";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -461,6 +468,29 @@ export interface ClientKey<Name extends string> {
   readonly "~potion/pi-alchemy/AgentApi/Client": Name;
 }
 
+/**
+ * The handler an alchemy host accepts as its `fetch`: one request in, the
+ * server's response out. It is declared here rather than imported from
+ * `alchemy/Http` so the root barrel never depends on alchemy at runtime.
+ */
+export type HttpEffect = Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  HttpServerError.HttpServerError | HttpBody.HttpBodyError,
+  HttpServerRequest.HttpServerRequest | Scope.Scope
+>;
+
+/**
+ * The slice of a Cloudflare `Fetcher` binding an agent client calls. alchemy's
+ * `Fetcher.fetch(HttpClientRequest)` has exactly this shape, so a frontend
+ * Worker bound with `Cloudflare.InferEnv` reaches the agent with no URL and no
+ * CORS.
+ */
+export interface FetcherLike {
+  fetch(
+    request: HttpClientRequest.HttpClientRequest,
+  ): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>;
+}
+
 /** Every middleware refusal the Api's calls can answer with; `never` when it declares none. */
 type MiddlewareErrorsOf<Rpcs extends Rpc.Any> =
   Rpcs extends Rpc.Rpc<string, any, any, any, infer Middleware, any>
@@ -686,6 +716,14 @@ export interface AgentApiClass<Name extends string, Rpcs extends Rpc.Any = Agent
   readonly layerClientHttp: (
     url: string,
   ) => Layer.Layer<ClientKey<Name>, never, HttpClient.HttpClient | Rpc.MiddlewareClient<Rpcs>>;
+  /** {@link client} over {@link agentProtocolFetcher}: typed calls through a service binding, with no URL. */
+  readonly clientFetcher: (
+    fetcher: FetcherLike,
+  ) => Effect.Effect<AgentClient<Rpcs>, never, Scope.Scope | Rpc.MiddlewareClient<Rpcs>>;
+  /** {@link layerClient} over {@link agentProtocolFetcher}. */
+  readonly layerClientFetcher: (
+    fetcher: FetcherLike,
+  ) => Layer.Layer<ClientKey<Name>, never, Rpc.MiddlewareClient<Rpcs>>;
   /** {@link client} over {@link agentProtocolInProcess}: the same calls, no network. */
   readonly clientInProcess: (
     agent: AgentHandle,
@@ -698,6 +736,11 @@ export interface AgentApiClass<Name extends string, Rpcs extends Rpc.Any = Agent
   ) => Layer.Layer<ClientKey<Name>, never, Rpc.MiddlewareClient<Rpcs>>;
   /** The server side: the Api served for one open agent, at one path. */
   readonly handler: (agent: AgentHandle, options?: Omit<AgentApiOptions, "group">) => WebHandler;
+  /** {@link handler}, as an `HttpEffect` an alchemy host returns as its `fetch`. */
+  readonly fetch: (
+    agent: AgentHandle,
+    options?: Omit<AgentApiOptions, "group">,
+  ) => Effect.Effect<HttpEffect, never, Scope.Scope>;
   /** Publish only the named calls; an unknown tag fails at construction. */
   readonly subset: <const Expose extends ReadonlyArray<string>>(
     options: AgentApiSubsetOptions<Expose>,
@@ -903,12 +946,16 @@ const buildAgentApi = <Name extends string, Rpcs extends Rpc.Any>(
     layerClient,
     clientHttp: (url) => clientOver(agentProtocolHttp(url)),
     layerClientHttp: (url) => layerOver(agentProtocolHttp(url)),
+    clientFetcher: (fetcher) => clientOver(agentProtocolFetcher(fetcher)),
+    layerClientFetcher: (fetcher) => layerOver(agentProtocolFetcher(fetcher)),
     clientInProcess: (agent, options) =>
       clientOver(makeProtocolInProcess(asAnyGroup(group), agent, options ?? {})),
     layerClientInProcess: (agent, options) =>
       layerOver(makeProtocolInProcess(asAnyGroup(group), agent, options ?? {})),
     handler: (agent, options) =>
       agentApiHandler(agent, { ...options, group: group as unknown as RpcGroup.RpcGroup<Rpc.Any> }),
+    fetch: (agent, options) =>
+      agentApiFetch(agent, { ...options, group: group as unknown as RpcGroup.RpcGroup<Rpc.Any> }),
     subset: (options) =>
       buildAgentApi<Name, AgentApiRpc<typeof options.expose>>(
         name,
@@ -1695,19 +1742,16 @@ export const agentApiLayer = <R = never>(
   apiLayerOf((options.group ?? AgentApi.group) as RpcGroup.RpcGroup<AgentRpcs>, agent, options);
 
 /**
- * Serve an agent Api over HTTP (NDJSON), for a Worker, a Durable Object, or an
- * Effect server. The handler is self-contained: provide the middleware the
- * group declares through `provide`, and nothing else.
+ * The one place the HTTP wire layer is built: the RPC route, its handlers, the
+ * group's middleware, and the caller's tracer. `agentApiHandler` and
+ * `agentApiFetch` differ only in how they hand the built router to a host.
  */
-// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the handler binds; a pipeable form would make the handle the `this`.
-export const agentApiHandler = <R = never>(
+const httpServerLayerOf = <R>(
+  group: RpcGroup.RpcGroup<Rpc.Any>,
   agent: AgentHandle,
-  options: AgentApiOptions<R> = {},
-): WebHandler => {
-  // SAFETY: the option is the structurally-read group; the server dispatches only its own tags.
-  const group = (options.group ?? AgentApi.group) as RpcGroup.RpcGroup<Rpc.Any>;
-
-  // SAFETY: `toWebHandler` needs the router, which it provides; the server layer itself produces no service the caller reads.
+  options: AgentApiOptions<R>,
+): Layer.Layer<never, never, HttpRouter.HttpRouter> => {
+  // SAFETY: `toWebHandler` and `toHttpEffect` need the router, which they provide; the server layer itself produces no service the caller reads.
   const wire = RpcServer.layerHttp({
     group,
     path: options.path ?? "/api/agent",
@@ -1729,10 +1773,46 @@ export const agentApiHandler = <R = never>(
   // Merging exposes the tracer in the built handler context, which is the
   // environment every RPC handler runs under; providing it to `server` would
   // instead ask the server layer to require it just to produce nothing.
-  const layer = tracing === undefined ? server : Layer.merge(server, tracing);
-
-  return HttpRouter.toWebHandler(layer, { disableLogger: true });
+  return tracing === undefined ? server : Layer.merge(server, tracing);
 };
+
+/**
+ * Serve an agent Api over HTTP (NDJSON), for a Worker, a Durable Object, or an
+ * Effect server. The handler is self-contained: provide the middleware the
+ * group declares through `provide`, and nothing else.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the handler binds; a pipeable form would make the handle the `this`.
+export const agentApiHandler = <R = never>(
+  agent: AgentHandle,
+  options: AgentApiOptions<R> = {},
+): WebHandler => {
+  // SAFETY: the option is the structurally-read group; the server dispatches only its own tags.
+  const group = (options.group ?? AgentApi.group) as RpcGroup.RpcGroup<Rpc.Any>;
+
+  return HttpRouter.toWebHandler(httpServerLayerOf(group, agent, options), { disableLogger: true });
+};
+
+/**
+ * Serve an agent Api over HTTP as an `HttpEffect`, so an alchemy host can
+ * return `{ fetch }`. The effect builds the router once in the caller's scope;
+ * keep that scope open for as long as the host serves requests.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the server binds; a pipeable form would make the handle the `this`.
+export const agentApiFetch = <R = never>(
+  agent: AgentHandle,
+  options: AgentApiOptions<R> = {},
+): Effect.Effect<HttpEffect, never, Scope.Scope> =>
+  Effect.map(
+    HttpRouter.toHttpEffect(
+      httpServerLayerOf(
+        // SAFETY: the option is the structurally-read group; the router dispatches only its own tags.
+        (options.group ?? AgentApi.group) as RpcGroup.RpcGroup<Rpc.Any>,
+        agent,
+        options,
+      ),
+    ),
+    (fetch): HttpEffect => fetch,
+  );
 
 // ------------------------------------------------------------------ protocol
 
@@ -1744,6 +1824,29 @@ export const agentProtocolHttp = (
   url: string,
 ): Layer.Layer<RpcClient.Protocol, never, HttpClient.HttpClient> =>
   RpcClient.layerProtocolHttp({ url }).pipe(Layer.provide(RpcSerialization.layerNdjson));
+
+/**
+ * The URL a service binding calls. The binding ignores the host, so only the
+ * path has to match the route `agentApiFetch` registered.
+ */
+const FETCHER_URL = "http://agent-fetcher/api/agent";
+
+/**
+ * The HTTP protocol for an agent Api over a service binding (NDJSON), so a
+ * frontend Worker reaches the agent with no URL and no CORS. Pair it with
+ * {@link AgentApiClass.clientFetcher}, or provide it wherever a typed client
+ * is built.
+ */
+export const agentProtocolFetcher = (fetcher: FetcherLike): Layer.Layer<RpcClient.Protocol> =>
+  RpcClient.layerProtocolHttp({ url: FETCHER_URL }).pipe(
+    Layer.provide(RpcSerialization.layerNdjson),
+    Layer.provide(
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => fetcher.fetch(request)),
+      ),
+    ),
+  );
 
 /**
  * Serve the Api in the caller's process over the same encoded protocol the HTTP
