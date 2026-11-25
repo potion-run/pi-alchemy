@@ -95,23 +95,27 @@ must be the ones the first activation committed.
 
 ## Deploy the whole loop
 
-The fakes prove the host; only a deploy proves the packaging. `pnpm test:deploy`
-runs `alchemy deploy` on `test/deploy/fixtures/Stack.ts` (one `CloudflareAgent`
-declared inside the Worker init, the Api and live routes), calls the deployed
-Worker through the typed client, opens a live socket, and runs `alchemy destroy`
-for the scratch stage. It is opt-in: without `CLOUDFLARE_API_TOKEN`,
-`CLOUDFLARE_ACCOUNT_ID`, and `OPENAI_API_KEY` the suite is skipped. Passive calls
-never reach the model, so the OpenAI key only satisfies the Worker secret.
+The fakes prove the host; the dev suite proves the packaging. `pnpm test:deploy`
+uses `@alchemy.run/test` with `dev: true` to boot
+`test/deploy/fixtures/Stack.ts` in local workerd: one `CloudflareAgent` declared
+inside the Worker init, the published Api, and the live route. It writes and
+reads an entry, opens a live snapshot, and destroys the local stage in
+`afterAll`. No credentials are needed.
+
+`pnpm test:deploy:live` runs the same assertions against a real stage and is
+opt-in: without `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and
+`OPENAI_API_KEY` it skips itself. Passive calls never reach the model, so the
+OpenAI key only satisfies the Worker secret.
 
 ```sh
 CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... OPENAI_API_KEY=... \
-  pnpm test:deploy
+  pnpm test:deploy:live
 ```
 
 `PI_ALCHEMY_DEPLOY_STAGE` pins a stage, and `NO_DESTROY=1` keeps the deployed
-stack for inspection. The suite destroys the stage before deploying too, so an
-interrupted run is reclaimed. Keep the live set small: a deploy costs minutes and
-a real account.
+stack for inspection. The live suite destroys the stage before deploying too, so
+an interrupted run is reclaimed. Keep the live set small: a deploy costs minutes
+and a real account.
 
 ## Enforce a coverage floor
 

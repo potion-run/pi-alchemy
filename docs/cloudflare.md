@@ -118,8 +118,10 @@ fails the deploy rather than the first turn.
   the smallest rung and needs no credentials.
 - `MemoryAgentObject` runs the same object ceremony over `MemoryHost`, so
   `api`, `live`, and the failed-Harness policy are normal tests.
-- `pnpm test:deploy` deploys the fixture stack and drives the published Api and
-  a live socket; `test/deploy/` shows the alchemy harness wiring.
+- `pnpm test:deploy` boots the fixture stack in local workerd through
+  `@alchemy.run/test` — no credentials — and drives the published Api and a live
+  socket; `pnpm test:deploy:live` runs the same assertions against a real
+  account.
 
 ## Layout
 

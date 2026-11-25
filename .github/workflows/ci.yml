@@ -45,6 +45,12 @@ jobs:
       - name: Cloudflare runtime tests
         run: pnpm test:cloudflare
 
+      # The local half of the scratch stack boots workerd through alchemy's own
+      # harness, so the inline `CloudflareAgent` declaration is exercised with
+      # no credentials. The live half stays opt-in.
+      - name: Local deploy path
+        run: pnpm test:deploy
+
       - name: Verify seam model
         run: pnpm verify:seam
 
