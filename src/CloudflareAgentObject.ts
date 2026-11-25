@@ -1,4 +1,7 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
+import { reifyBoundConfigProvider } from "alchemy/Runtime";
+import type * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
@@ -35,7 +38,7 @@ export interface CloudflareAgentObjectContext extends AgentObjectState {
 /** What an app's session config resolver may return, synchronously or as an Effect. */
 export type CloudflareAgentObjectConfig<Env> = (
   env: Env,
-) => AgentConfig | Effect.Effect<AgentConfig, AgentModelError>;
+) => AgentConfig | Effect.Effect<AgentConfig, AgentModelError | Config.ConfigError>;
 
 /** The session and bindings an app's fetch handler receives. */
 export interface CloudflareAgentObjectRoute<Env> {
@@ -69,11 +72,17 @@ export type CloudflareAgentObjectHarnessClosedHandler<Env> = (
 /** What the object factory accepts. */
 export interface CloudflareAgentObjectOptions<Env> {
   /**
-   * Resolve the platform half of the agent config from the object's `env`,
-   * e.g. `Models.fromSecrets`. The definition's identity is always kept, so
-   * the first argument stays the one definition this object serves.
+   * Resolve the platform half of the agent config. A function receives the
+   * object's `env`; an Effect may read `Config` (for example
+   * `Models.fromConfig`), which the factory resolves through a `ConfigProvider`
+   * built over that `env`. The Worker must still declare the key in its `env`
+   * when the Effect runs here, because this constructor runs after the deploy
+   * has bound it. The definition's identity is always kept, so the first
+   * argument stays the one definition this object serves.
    */
-  readonly config?: CloudflareAgentObjectConfig<Env>;
+  readonly config?:
+    | CloudflareAgentObjectConfig<Env>
+    | Effect.Effect<AgentConfig, AgentModelError | Config.ConfigError>;
   /** The app's HTTP surface. Omitted, every request answers 404. */
   readonly fetch?: CloudflareAgentObjectFetch<Env>;
   /** Replace the default failed-Harness handler. */
@@ -161,28 +170,24 @@ const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => (
 
 /**
  * The whole Durable Object ceremony in one class factory: resolve the agent's
- * config from `env`, open the shared agent object inside the constructor's
+ * config, open the shared agent object inside the constructor's
  * `blockConcurrencyWhile`, keep the scope for the object's lifetime, delegate
  * `alarm()` to it, and reset the object when the Harness ends `failed`.
+ *
+ * A `config` Effect may read `Config` (for example `Models.fromConfig`); the
+ * factory provides a `ConfigProvider` over the object's `env`, so the app does
+ * not read `env.OPENAI_API_KEY` itself. A function `config: (env) => ...` is
+ * still accepted for bindings that are not `Config` keys.
  *
  * The behavior is the shared {@link agentObject} in `AgentObject.ts`; this
  * factory adapts Cloudflare's constructor and handler shape
  * (`blockConcurrencyWhile`, `fetch`, `alarm`, `webSocket*`). Its Rivet peer is
- * `RivetAgentObject`.
+ * `RivetAgentObject`. For a class alchemy itself declares and another Worker
+ * can bind with `.from(Host)`, use `agentDurableObject` from
+ * `@potion.run/pi-alchemy/CloudflareAgent` instead.
  *
  * The `env` type argument is explicit because the factory has no other place
  * to read it from; everything else is inferred.
- *
- * ```typescript
- * export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, {
- *   config: (env) =>
- *     Effect.map(
- *       Models.fromSecrets({ providers: { openai: env.OPENAI_API_KEY } }),
- *       (models) => ({ ...Assistant.config, models }),
- *     ),
- *   live: { path: "/api/agent/live" },
- * }) {}
- * ```
  *
  * `live` accepts hibernatable sockets with `ctx.acceptWebSocket`, routes
  * `webSocketMessage`/`Close`/`Error` into an Effect RPC server, and restores
@@ -191,7 +196,9 @@ const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => (
  *
  * An app deployed through alchemy declares the class with `CloudflareAgent`
  * (`@potion.run/pi-alchemy/CloudflareAgent`) inside a `Cloudflare.Worker` init
- * instead; this factory is for an app that owns the class itself.
+ * instead; this factory is for an app that owns the class itself. It imports
+ * `alchemy/Runtime` for the `ConfigProvider` reifier, so install the `alchemy`
+ * optional peer next to `@alchemy.run/cloudflare`.
  *
  * Extending the platform's `DurableObject` base is left to the app: this
  * factory returns a plain class with the same `(ctx, env)` constructor and
@@ -215,8 +222,24 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
       this.ctx = ctx;
       this.env = env;
 
-      const chosen = options.config?.(env) ?? definition.config;
+      const chosen = Effect.isEffect(options.config)
+        ? options.config
+        : (options.config?.(env) ?? definition.config);
+
       const config = Effect.isEffect(chosen) ? chosen : Effect.succeed(chosen);
+
+      // SAFETY: a Durable Object's `env` is the Worker's binding record. The
+      // provider reads string values and reifies the markers alchemy binds, so
+      // `Config` sees the same values a Worker init would. The fallback also
+      // pins `ALCHEMY_PHASE` to `runtime`, matching alchemy's Worker provider.
+      // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- a Durable Object's `env` is the platform's untyped binding record; every value is parsed through `ConfigProvider` before use.
+      const bindings = env as Record<string, unknown>;
+
+      const provider = ConfigProvider.orElse(
+        ConfigProvider.fromUnknown({ ALCHEMY_PHASE: "runtime" }),
+        reifyBoundConfigProvider(ConfigProvider.fromUnknown(bindings), bindings),
+      );
+
       const resolved = Effect.map(config, (value) => resolvedConfig(definition, value));
 
       // The scope lives with the object: the Harness is closed by the platform's
@@ -228,7 +251,10 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
         Effect.runPromise(
           Effect.flatMap(resolved, (value) =>
             agentObject(value, coreOptions(ctx, env, options), coreRuntime(ctx)),
-          ).pipe(Scope.provide(scope)),
+          ).pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, provider),
+            Scope.provide(scope),
+          ),
         ),
       );
     }

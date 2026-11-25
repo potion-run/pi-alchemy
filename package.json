@@ -50,7 +50,9 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "build:package": "node scripts/build.ts",
-    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types && pnpm check:snippets && pnpm test",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm lint:types && pnpm check:snippets && pnpm check:docs && pnpm test",
+    "check:docs": "node scripts/docs/check.ts",
+    "docs:sync": "node scripts/docs/check.ts --write",
     "fix": "oxlint -c oxlint.config.ts --fix && oxfmt",
     "format": "oxfmt",
     "format:check": "oxfmt --check",

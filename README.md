@@ -130,11 +130,18 @@ failpoints, is in [`docs/testing.md`](./docs/testing.md).
   path for a deployed agent. It runs inside a `Cloudflare.Worker` init: the
   definition's models come from `Models.fromConfig` in that same init (alchemy
   binds each `Config` key as a Worker secret while it plans), the Durable Object
-  class is declared inline, and the returned namespace routes requests to a
-  conversation (`conversations.getByName(id).fetch(request)`). The app writes no
-  `main`, `className`, `binding`, migration, compatibility setting, or `env`
-  type. `CloudflareAgentObject` remains for an app that owns its own class (a
-  `wrangler` deployment, a class extending the platform base);
+  class is declared inline, and the returned `CloudflareAgentBinding` routes
+  requests to a conversation (`conversations.getByName(id).fetch(request)`).
+  The app writes no `main`, `className`, `binding`, migration, compatibility
+  setting, or `env` type. When a class must be bound by another Worker, declare
+  a `Cloudflare.DurableObject` tag and build it with `agentDurableObject`; the
+  host publishes the tag in its `Deps` and consumers use `.from(Host)`, the
+  same cross-script Durable Object binding alchemy documents. The inline
+  declaration remains the one-file form when nothing else needs the class
+  identity. `CloudflareAgentObject` remains for an app that owns its own class
+  (a `wrangler` deployment, a class extending the platform base); its `config`
+  now also accepts a `Config` effect and resolves it through a provider built
+  over the object's `env`;
 - `Registry.fromRpcGroup({ apiName, group, client, expose })` from `/Domain` —
   tools for an Api reached over a network client, for an agent that runs in its
   own Worker (where `DomainAi.toToolkit`'s in-process client does not apply);
@@ -163,8 +170,11 @@ behaves exactly as before.
 
 ## Testing
 
-`pnpm check` runs lint, formatting, both type checks, the doc snippets, and the
-credential-free test suite. The sandbox adapters run the pi-durable
+`pnpm check` runs lint, formatting, both type checks, the doc snippets and the
+fences that render them, and the credential-free test suite. A TypeScript fence
+in this README or in `docs/*.md` names a module under `docs/snippets/` (or one
+`// #region` of it) or says why it cannot; `pnpm docs:sync` rewrites it from
+that module. The sandbox adapters run the pi-durable
 `ExecutionEnv` conformance suite against fakes, and the host suites run the
 shared `HostConformance` contract plus a restart over their own storage; none of
 it touches E2B or Daytona.
@@ -203,13 +213,14 @@ a leak backstop.
 pnpm add @potion.run/pi-alchemy effect @earendil-works/pi-durable @earendil-works/chord
 ```
 
-`/CloudflareAgent` (like `/Cloudflare`, `/CloudflareAgentObject`, and
-`/CloudflareAgentLive`) imports `@alchemy.run/cloudflare` at runtime, and
-`/Rivet` imports `@alchemy.run/rivet`, so install those optional peers only
-when you use the subpath:
+`/CloudflareAgent` (like `/Cloudflare` and `/CloudflareAgentLive`) imports
+`@alchemy.run/cloudflare` at runtime; `/CloudflareAgentObject` imports
+`alchemy/Runtime` for the `ConfigProvider` reifier; and `/Rivet` imports
+`@alchemy.run/rivet`. Install those optional peers only when you use the
+subpath:
 
 ```sh
-pnpm add @alchemy.run/cloudflare
+pnpm add @alchemy.run/cloudflare alchemy
 pnpm add @alchemy.run/rivet
 pnpm add foldkit        # /AgentFoldkit, for a Foldkit frontend
 ```
@@ -234,13 +245,14 @@ the consumer owns the one-time `setup`.
 
 ## Quick start
 
-```typescript
+```typescript docs/snippets/quick-start.ts
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { Agent, MemoryHost, PiDurable, Transcript } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 
 const models = createModels();
+
 models.setProvider(openaiProvider()); // reads OPENAI_API_KEY
 
 const Assistant = Agent.define("Assistant", {
@@ -249,7 +261,7 @@ const Assistant = Agent.define("Assistant", {
   agent: { model: { provider: "openai", modelId: "gpt-6-luna" } },
 });
 
-const program = Effect.gen(function* () {
+export const program = Effect.gen(function* () {
   const agent = yield* PiDurable(Assistant);
   const answer = yield* agent.ask("What is the capital of France?");
 
@@ -281,15 +293,13 @@ Authentication is an `RpcMiddleware.Service`, the same way a domain declares
 it. It runs before every handler, including every stream before it opens,
 and its typed refusal is what the client sees:
 
-```typescript
-import { AgentApi, AgentApiError, agentApiHandler } from "@potion.run/pi-alchemy";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-
-class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", {
-  message: Schema.String,
-}) {}
+```typescript docs/snippets/agent-api.ts#publish
+class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
+  "Unauthorized",
+  {
+    message: Schema.String,
+  },
+) {}
 
 class Session extends RpcMiddleware.Service<Session>()("Chat/Session", {
   error: Unauthorized,
@@ -308,14 +318,15 @@ const SessionLive = Layer.succeed(Session, (effect, { headers }) =>
 
 export const ChatApi = AgentApi.make("ChatApi", { middleware: [Session] });
 
-const { handler } = agentApiHandler(agent, {
-  path: "/api/agent",
-  group: ChatApi.group,
-  provide: SessionLive,
-  // Optional: the ambient tracer for the RPC server and its handlers.
-  tracing: agentTracing(env),
-});
-return { fetch: handler };
+export const serve = (agent: AgentHandle) => {
+  const { handler } = agentApiHandler(agent, {
+    path: "/api/agent",
+    group: ChatApi.group,
+    provide: SessionLive,
+  });
+
+  return { fetch: handler };
+};
 ```
 
 A defect thrown by a handler or by middleware is returned as `AgentApiError`
@@ -324,67 +335,74 @@ error type.
 
 The same surface in Effect code, with per-call headers:
 
-```typescript
-const client = yield * ChatApi.clientHttp("https://app.example/api/agent");
+```typescript docs/snippets/agent-client.ts#client
+const client = yield* ChatApi.clientHttp("https://app.example/api/agent");
 
 const call = { headers: { authorization: `Bearer ${token}` } };
-const draft = { type: "write", entry: { kind: "app.note", data: { text: "hello" } } };
+
+const draft: SubmissionDraft = {
+  type: "write",
+  entry: { kind: "app.note", data: { text: "hello" } },
+};
 
 // Bind the conversation once; every call below leaves the id out.
 const chat = client.conversation(conversationId);
 
 // `commandId` becomes the submission's durable `requestId`: the same id is the
 // same submission, not a second note.
-const accepted = yield * chat.submit({ commandId: crypto.randomUUID(), draft }, call);
+const accepted = yield* chat.submit(draft, { commandId: crypto.randomUUID(), ...call });
 
 // The first frame is the whole view; every later frame is Chord operations.
 const frames = chat.watch({}, call);
-const first = yield * frames.pipe(Stream.take(1), Stream.runHead);
-const view = Option.isSome(first) && first.value.kind === "snapshot" ? first.value.view : undefined;
+const first = yield* frames.pipe(Stream.take(1), Stream.runHead);
+
+const view =
+  Option.isSome(first) && first.value.kind === "snapshot" ? first.value.view : undefined;
 
 // Resolves from the durable record, so a reopen does not lose the answer.
-const settled = yield * chat.wait(accepted.submissionId, call);
+const settled = yield* chat.wait(accepted.submissionId, call);
 
 // One turn: submit and wait.
-const answered = yield * chat.ask("hello", call);
+const answered = yield* chat.ask("hello", call);
 
 // Create and fork are retry-safe with a `commandId`; without one, each call
 // creates a new conversation.
-const created = yield * client.CreateConversation({ commandId: crypto.randomUUID() }, call);
-const forked =
-  yield *
-  client.ForkConversation({ conversationId, entryId, commandId: crypto.randomUUID() }, call);
+const created = yield* client.CreateConversation({ commandId: crypto.randomUUID() }, call);
 
-const info = yield * chat.get(call);
+const forked = yield* client.ForkConversation(
+  { conversationId, entryId, commandId: crypto.randomUUID() },
+  call,
+);
+
+const info = yield* chat.get(call);
 // `null` clears a field; an absent field leaves it as it is.
-const configured = yield * chat.configure({ thinkingLevel: "high" }, call);
+const configured = yield* chat.configure({ thinkingLevel: "high" }, call);
 ```
 
 The same client in process, and an agent as another agent's tool:
 
-```typescript
+```typescript docs/snippets/agent-tools.ts#calls
 // No socket: the client writes straight into the Api's in-process server.
-const inProcess = yield * AgentApi.clientInProcess(agent);
-const page = yield * inProcess.conversation(conversationId).entries();
+const inProcess = yield* AgentApi.clientInProcess(agent);
+const page = yield* inProcess.conversation(1).entries();
 
 // One agent's published Api as another agent's tools.
-import { Registry } from "@potion.run/pi-alchemy/Domain";
+const subAgent = yield* PiDurable(Assistant);
+
 const bridge = Registry.fromRpcGroup({
   apiName: "Agent",
   group: AgentApi.group,
   client: AgentApi.clientInProcess(subAgent),
   expose: ["Submit", "Submission.status", "Entries.list"],
 });
-// Provide bridge.layer where the supervisor runs.
 ```
 
 A browser surface can publish less than the full group:
 
-```typescript
-const BrowserApi = AgentApi.subset({
+```typescript docs/snippets/agent-api.ts#subset
+export const BrowserApi = AgentApi.subset({
   expose: ["Conversation.watch", "Conversation.configure", "Entries.list", "Conversations.list"],
 });
-const { handler } = agentApiHandler(agent, { path: "/api/agent", group: BrowserApi.group });
 ```
 
 `client.Conversations.watch(call)` opens with a
@@ -403,14 +421,18 @@ keyed by the `commandId` you sent.
 
 React reads the same group through `effect/reactivity` atoms:
 
-```tsx
-// src/agent.ts — once per origin, at module scope
-import { AgentApi, agentProtocolHttp, makeAgentAtoms } from "@potion.run/pi-alchemy";
+```typescript docs/snippets/agent-atoms.ts#atoms
+export const Agent = makeAgentAtoms(
+  ChatApi,
+  agentProtocolHttp("/api/agent").pipe(Layer.provide(FetchHttpClient.layer)),
+);
 
-export const Agent = makeAgentAtoms(ChatApi, agentProtocolHttp("/api/agent"));
+export const submit = Agent.mutation("Submit");
+
+export const frames = Agent.query("Conversation.watch", { conversationId: 1 });
 ```
 
-```tsx
+```tsx no-check needs react and @effect/atom-react, which this package does not install
 import { applyImmutable } from "@earendil-works/chord/delta";
 import type { ConversationView } from "@earendil-works/pi-durable";
 import { useAtom } from "@effect/atom-react";
@@ -513,28 +535,26 @@ For a continuously live view, prefer the typed client in an Effect fiber: it
 delivers every frame without a write per frame and without accumulating frame
 history. Fold it with the same function:
 
-```typescript
-import { AgentApi, agentProtocolHttp } from "@potion.run/pi-alchemy";
-import * as Stream from "effect/Stream";
-
-const client = yield * AgentApi.client(agentProtocolHttp("/api/agent"));
-const chat = client.conversation(conversationId);
+```typescript docs/snippets/agent-frames.ts#stream
+const client = yield* AgentApi.clientHttp("https://app.example/api/agent");
+const chat = client.conversation(1);
 
 const views = chat.watch().pipe(
-  Stream.mapAccum(
-    (): ConversationView | undefined => undefined,
+  Stream.mapAccum<Option.Option<ConversationView>, ConversationFrame, ConversationView>(
+    () => Option.none<ConversationView>(),
     (view, frame) => {
       const next = applyFrame(view, frame);
 
-      return [next, [next]];
+      return [next, Option.toArray(next)];
     },
   ),
 );
 ```
 
 The pull atom is the right tool for a view read on demand; the client stream is
-the right tool for a view that is always live. Both snippets were typechecked
-against `@effect/atom-react`, `@earendil-works/chord`, and this package.
+the right tool for a view that is always live. The stream is typechecked against
+`@earendil-works/chord` and this package; the React component needs `react` and
+`@effect/atom-react`, which this package does not install.
 
 ### Foldkit
 
@@ -545,7 +565,7 @@ Subscriptions. Failures keep domain's shape: `Rejected` carries the host's typed
 lost reply or a defect (retry it with the same `commandId`). `foldkit` is an
 optional peer, so the barrel never loads it.
 
-```typescript
+```typescript no-check Foldkit update and subscription literals; examples/cloudflare-foldkit-chat is the runnable module
 import { AgentApi } from "@potion.run/pi-alchemy";
 import { agentFoldkit, next } from "@potion.run/pi-alchemy/AgentFoldkit";
 import { Command } from "foldkit";
@@ -604,7 +624,7 @@ For a Durable Object, `CloudflareAgentSession` owns the host ceremony and the
 object's single alarm (`config` is the definition, usually
 `const Assistant = Agent.define("Assistant", { models })`):
 
-```typescript
+```typescript no-check extends the cloudflare:workers DurableObject base, which this Node project cannot typecheck
 export class Session extends DurableObject<Env> {
   readonly #session = this.ctx.blockConcurrencyWhile(() =>
     Effect.runPromise(
@@ -621,38 +641,92 @@ export class Session extends DurableObject<Env> {
 ## Objects, CLI, MCP
 
 The Durable Object ceremony is one class factory; the app writes only the HTTP
-surface and the env-derived config:
+surface and, optionally, a `Config` effect. `CloudflareAgentObject` builds a
+`ConfigProvider` over the object's `env`, so `Models.fromConfig` reads the
+secret without the app touching `env.OPENAI_API_KEY`. The Worker still declares
+that key in its `env` (for example `OPENAI_API_KEY: Config.Redacted(...)`);
+the object's resolver reads the binding the Worker already deployed. Resolving
+`Models.fromConfig` in the Worker's Construction phase is what creates the
+binding automatically.
 
-```typescript
-import { CloudflareAgentObject } from "@potion.run/pi-alchemy/CloudflareAgentObject";
-
+```typescript docs/snippets/cloudflare-object.ts#object
 export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, {
-  config: (env) =>
-    Effect.map(Models.fromSecrets({ providers: { openai: env.OPENAI_API_KEY } }), (models) => ({
-      ...Assistant.config,
-      models,
-    })),
+  config: Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+    Effect.map((models) => ({ ...Assistant.config, models })),
+  ),
   api: { path: "/api/agent" },
   // Optional: hibernating live reads, authorized before the socket is accepted.
   live: {
     path: "/api/agent/live",
-    authorizeUpgrade: (request) => verifyOriginOrCookie(request),
+    authorizeUpgrade: verifyOriginOrCookie,
   },
 }) {}
 ```
 
 The constructor opens the host and arms the object's single alarm; `alarm()`
 delegates to the session, and a failed Harness calls `ctx.abort` unless
-`onHarnessClosed` replaces it.
+`onHarnessClosed` replaces it. A function `config: (env) => ...` is still
+accepted when the app needs a binding that is not a `Config` key.
+
+For a class another Worker binds by identity, the agent is an ordinary alchemy
+Durable Object tag. `agentDurableObject` returns the lifecycle handlers `.make`
+expects; the host publishes the tag in its `Deps`, and a consumer calls
+`.from(Host)`:
+
+```typescript docs/snippets/cloudflare-agent-tag.ts#deployment
+export class ChatAgent extends Cloudflare.DurableObject<ChatAgent, Cloudflare.DurableObjectShape>()(
+  "ChatAgent",
+) {}
+
+export const ChatAgentLive = ChatAgent.make(
+  Effect.gen(function* () {
+    // Construction phase: `Config` binds the key while the stack plans, so the
+    // object never reads `env.OPENAI_API_KEY`.
+    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+      Effect.orDie,
+    );
+
+    const definition = Agent.define("Chat", { models });
+
+    return yield* agentDurableObject(definition, {
+      api: { path: "/api/agent" },
+      live: { path: "/api/agent/live" },
+    });
+  }),
+);
+
+/**
+ * The host Worker publishes `ChatAgent` in its `Deps` type, which is what makes
+ * `ChatAgent.from(ChatWorker)` type-check in another script.
+ */
+export class ChatWorker extends Cloudflare.Worker<ChatWorker, {}, ChatAgent>()("ChatWorker") {}
+
+export default ChatWorker.make(
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    const chat = yield* ChatAgent.from(ChatWorker);
+
+    return {
+      fetch: Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+
+        return yield* chat.getByName("demo").fetch(request);
+      }),
+    };
+  }).pipe(Effect.provide(ChatAgentLive)),
+);
+```
+
+A second Worker binds the same namespace with
+`yield* ChatAgent.from(ChatWorker)`. No `env` key, `InferEnv`, or
+second `Cloudflare.DurableObject` declaration is involved; alchemy emits the
+cross-script binding and deploys the host first.
 
 Publish the same one-shot surface to a terminal or an MCP client. Nothing is
 exposed by default, and a stream tag fails construction instead of being
 silently dropped:
 
-```typescript
-import { agentCli } from "@potion.run/pi-alchemy/AgentCli";
-import { agentMcp } from "@potion.run/pi-alchemy/AgentMcp";
-
+```typescript docs/snippets/agent-cli-mcp.ts#surfaces
 const cli = agentCli(AgentApi.clientHttp("https://app.example/api/agent"), {
   expose: ["Submit", "Submission.wait", "Entries.list", "Conversations.list"],
   headers: { authorization: `Bearer ${token}` },
@@ -678,11 +752,14 @@ An agent is another client of the published language, not a second backend:
   field. Durable attribution is the app's own commit, keyed by the `commandId`
   the caller sent; pass the caller's headers to the toolkit explicitly.
 - Deploy with `CloudflareAgent(definition, options)` from `/CloudflareAgent`
-  inside a `Cloudflare.Worker` init, and route to the returned namespace. The
+  inside a `Cloudflare.Worker` init, and route to the returned binding. The
   declaration owns the class export, the namespace binding, the migration, and
-  the deploy-time model lock; an app that owns its Durable Object class instead
-  binds it with `Cloudflare.DurableObject` and types `env` with
-  `Cloudflare.InferEnv`.
+  the deploy-time model lock. When another Worker must bind the class, declare
+  a `Cloudflare.DurableObject` tag and build it with `agentDurableObject`; the
+  host publishes it in `Deps` and the consumer calls `.from(Host)`. An app that
+  owns its Durable Object class instead uses `CloudflareAgentObject`, whose
+  `config` can be a `Config` effect (the factory supplies the provider from
+  `env`).
 - Keep composition platform-free: `Agent.define("Assistant", { ... })` holds
   models, registry, extensions, and prompt sections; `Session.ts` owns the host
   and the alarm; the web imports `AgentApi`, never the Harness.

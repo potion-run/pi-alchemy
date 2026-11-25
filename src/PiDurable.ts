@@ -186,14 +186,6 @@ export const toAgentConfig = (input: PiDurableInput): AgentConfig => {
  * conversation. The Harness lives for the layer's lifetime, so a submit and
  * the entries read after it see one conversation.
  *
- * ```typescript
- * Effect.gen(function* () {
- *   const agent = yield* PiDurable({ models });
- *   yield* agent.submit({ type: "write", entry: { kind: "app.note", data: { text: "hi" } } });
- *   return yield* agent.entries();
- * }).pipe(Effect.provide(MemoryHost()))
- * ```
- *
  * @layer
  * @requires @potion.run/pi-alchemy/AgentHost
  */

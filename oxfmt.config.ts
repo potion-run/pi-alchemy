@@ -11,7 +11,9 @@ export default defineConfig({
   ternaries: true,
   sortPackageJson: true,
   insertFinalNewline: true,
-  embeddedLanguageFormatting: "auto",
+  // Docs fences render `docs/snippets/` modules verbatim (`pnpm docs:sync`);
+  // formatting them here would make the fence and its module disagree.
+  embeddedLanguageFormatting: "off",
   sortImports: {
     newlinesBetween: false,
   },

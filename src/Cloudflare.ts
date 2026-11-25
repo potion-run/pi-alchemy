@@ -120,10 +120,6 @@ const cloudflarePlatform = (input: CloudflareObjectState): AgentHostPlatform => 
  * The object id is the conversation id, so the host opens `root`. The host
  * memoizes one Harness for the layer's lifetime, arms the object's single alarm
  * from `onWake`, and closes the Harness when the layer's scope closes.
- *
- * ```typescript
- * const layer = CloudflareHost(ctx);
- * ```
  */
 export const CloudflareHost = (
   state: CloudflareObjectState,
@@ -141,21 +137,6 @@ export type CloudflareAgentSession = AgentSession;
  *
  * A Durable Object opens it in `blockConcurrencyWhile`, with a scope it keeps:
  *
- * ```typescript
- * export class Session extends DurableObject<Env> {
- *   readonly #scope = Scope.makeUnsafe();
- *   readonly #session = this.ctx.blockConcurrencyWhile(() =>
- *     Effect.runPromise(
- *       CloudflareAgentSession(this.ctx, config).pipe(Scope.provide(this.#scope)),
- *     ),
- *   );
- *
- *   async alarm(): Promise<void> {
- *     await Effect.runPromise(Effect.flatMap(Effect.promise(() => this.#session), (s) => s.alarm));
- *   }
- * }
- * ```
- *
  * The app still owns the Durable Object class, its `main` module, and any
  * WebSocket or HTTP surface; this helper owns only the storage, the Harness,
  * and the single alarm.
@@ -170,14 +151,6 @@ export const CloudflareAgentSession = (
 /**
  * What a Durable Object's `alarm()` handler delegates to: re-arm from the
  * memoized host's current wake, then resume work a lost instance left behind.
- *
- * ```typescript
- * // Build `CloudflareHost(ctx)` once in the constructor, so its scope owns the
- * // Harness for the whole object lifetime.
- * async alarm(): Promise<void> {
- *   await Effect.runPromise(CloudflareAlarm(ctx, config));
- * }
- * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- `CloudflareAlarm` takes the platform state and the agent config together from a Durable Object's `alarm()`; a pipeable curried form would invent a calling convention the platform does not use.
 export const CloudflareAlarm = (

@@ -10,6 +10,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
  * migration, so no `className`, `binding`, migration list, or `env` type
  * appears here.
  */
+// #region worker
 export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
   "ChatWorker",
   { main: import.meta.url },
@@ -40,6 +41,7 @@ export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
     };
   }),
 ) {}
+// #endregion worker
 
 /** A frontend Worker bound to `ChatWorker` reaches it without a URL or CORS. */
 export const clientThroughBinding = (fetcher: FetcherLike) =>

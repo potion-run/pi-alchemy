@@ -2,6 +2,8 @@
   "extends": "../tsconfig.base.json",
   "include": ["snippets/**/*.ts"],
   "compilerOptions": {
+    "declaration": false,
+    "declarationMap": false,
     "paths": {
       "@potion.run/pi-alchemy": ["../src/index.ts"],
       "@potion.run/pi-alchemy/*": ["../src/*.ts"]

@@ -286,11 +286,6 @@ export interface MemoryAgentObjectOptions extends AgentObjectOptions {
  * shared `agentObject` with an in-process session, the in-memory socket host,
  * and no instance reset. It owns no process, so the caller's scope closes the
  * Harness.
- *
- * ```typescript
- * const core = yield* MemoryAgentObject(Assistant, { api: {}, live: {} });
- * const response = yield* core.fetch(new Request("https://agent.test/api/agent"));
- * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the resource this factory closes over, as `CloudflareAgentObject(definition, options)`; a pipeable form would invent a self.
 export const MemoryAgentObject = (

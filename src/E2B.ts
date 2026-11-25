@@ -1428,15 +1428,6 @@ const sandboxError = (what: string, fix: string, failure?: SandboxFailure): Sand
  * The sandbox outlives the environment: `cleanup` kills nothing, because the
  * conversation resumes the same sandbox on its next wake.
  *
- * ```typescript
- * Effect.gen(function* () {
- *   const sandboxes = yield* E2B.CreateSandbox(Agent);
- *   const env = yield* E2B.envOf(sandboxes, { create: { autoPause: true, timeout: 600 } });
- *   const agent = yield* PiDurable({ models, env });
- *   return yield* agent.entries();
- * }).pipe(Effect.provide(E2B.CreateSandboxHttp))
- * ```
- *
  * @requires alchemy/RuntimeContext
  */
 export const envOf = Effect.fn("E2B.envOf")(function* (

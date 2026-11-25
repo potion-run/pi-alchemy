@@ -36,15 +36,6 @@ export interface AgentDefinition<Name extends string = string> {
 /**
  * Name an agent once, then hand the definition to `PiDurable` or
  * `Agent.layer`.
- *
- * ```typescript
- * const Assistant = Agent.define("Assistant", { models });
- *
- * const progress = Effect.gen(function* () {
- *   const agent = yield* PiDurable(Assistant);
- *   return yield* agent.entries();
- * }).pipe(Effect.provide(MemoryHost()));
- * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- `define(name, options)` names a new definition; there is no value to pipe into it.
 export const define = <const Name extends string>(
@@ -84,21 +75,6 @@ export type AgentScript = HarnessOptions["models"] & AgentScriptInspection;
  * script that the agent never reached, and `assertExhausted` fails when a
  * scripted response is left over. A script that outlives the turn is a bug,
  * because it hides a turn the test expected.
- *
- * ```typescript
- * const models = Agent.script([
- *   fauxAssistantMessage([fauxText("Hi.")]),
- *   fauxAssistantMessage([fauxText("Again.")]),
- * ]);
- *
- * const Assistant = Agent.define("Assistant", {
- *   models,
- *   agent: { model: { provider: "faux", modelId: "faux-1" } },
- * });
- *
- * // In a test, after one turn:
- * yield * models.assertExhausted;
- * ```
  */
 export const script = (responses: ReadonlyArray<AssistantMessage>): AgentScript => {
   const faux = fauxProvider();
@@ -132,10 +108,6 @@ export const script = (responses: ReadonlyArray<AssistantMessage>): AgentScript 
  * host: no storage is opened and no Harness is running. A model reference the
  * configured catalog does not ship fails here instead of at the conversation's
  * first run.
- *
- * ```typescript
- * const problems = yield * Agent.verify(Assistant);
- * ```
  */
 export const verify = (definition: AgentDefinition): Effect.Effect<ReadonlyArray<AgentError>> =>
   Models.validate({
@@ -163,12 +135,6 @@ export class AgentRuntime extends Context.Service<AgentRuntime, AgentHandle>()(
 
 /**
  * Acquire the definition once for the layer's lifetime and expose its handle.
- *
- * ```typescript
- * const AssistantLive = Agent.layer(Assistant).pipe(
- *   Layer.provide(CloudflareHost(ctx)),
- * );
- * ```
  */
 export const layer = <Name extends string>(
   definition: AgentDefinition<Name>,

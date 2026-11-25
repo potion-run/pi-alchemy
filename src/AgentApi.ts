@@ -2058,15 +2058,8 @@ export interface AgentAtomsOptions {
  * The same typed surface as `effect/reactivity` atoms, for a React app, over
  * any protocol: pass `agentProtocolHttp("/api/agent")` in the browser and
  * `agentProtocolInProcess(agent)` in a test. Use it once per origin at module
- * scope:
- *
- * ```typescript
- * const Agent = makeAgentAtoms(AgentApi, agentProtocolHttp("/api/agent"));
- * const submit = Agent.mutation("Submit");
- * const frames = Agent.query("Conversation.watch", { conversationId });
- *
- * submit({ payload: { conversationId, commandId: crypto.randomUUID(), draft } });
- * ```
+ * scope; `Agent.mutation` and `Agent.query` build the atoms it serves, as
+ * `docs/snippets/agent-atoms.ts` does.
  */
 /** What `AtomRpc` reads to build the atom client. */
 interface AgentAtomsSettings {

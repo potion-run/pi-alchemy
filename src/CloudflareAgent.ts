@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
+import type * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
@@ -87,7 +88,7 @@ export interface CloudflareAgentHandlers {
 export interface CloudflareAgentRoute {
   readonly fetch: (
     request: HttpServerRequest.HttpServerRequest,
-  ) => Effect.Effect<HttpServerResponse.HttpServerResponse>;
+  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, HttpServerError.HttpServerError>;
 }
 
 /** One declared class' namespace: the object id is the conversation id. */
@@ -96,12 +97,26 @@ export interface CloudflareAgentNamespace {
 }
 
 /**
+ * A declared agent as alchemy's Durable Object resource: the namespace a Worker
+ * routes through, plus the marker `Cloudflare.DurableObject` carries.
+ *
+ * The marker makes the inline declaration a real resource value, so it can be
+ * passed where a `DurableObjectLike` is expected. A cross-script consumer still
+ * needs the class tag and `.from(Host)`, because an inline declaration is hosted
+ * by the Worker that yields it.
+ */
+export interface CloudflareAgentBinding extends CloudflareAgentNamespace {
+  readonly kind: Cloudflare.DurableObjectLike["kind"];
+  readonly name: string;
+}
+
+/**
  * The two phases `Cloudflare.DurableObject` runs for an inline class: the outer
  * Effect yields the object's infrastructure (and is the only phase a plan
  * evaluates), and the inner Effect builds one instance's handlers.
  */
 type CloudflareAgentDeclaration = Effect.Effect<
-  Effect.Effect<CloudflareAgentHandlers, never, Scope.Scope>,
+  Effect.Effect<CloudflareAgentHandlers, never, Scope.Scope | Cloudflare.DurableObjectState>,
   never,
   Cloudflare.DurableObjectState
 >;
@@ -112,12 +127,12 @@ type CloudflareAgentDeclaration = Effect.Effect<
  * `packages/cloudflare/src/Workers/DurableObject.ts`), the same retyping
  * Domain's Cloudflare host does.
  */
-// SAFETY: `Cloudflare.DurableObject` accepts exactly this two-stage implementation at runtime; only its public overload spells the single-stage form, and the value it returns is the namespace.
+// SAFETY: `Cloudflare.DurableObject` accepts this two-stage implementation at runtime; its inline overload infers the implementation's shape instead of the two-phase constructor, so this retype is what gives the declaration its binding-shaped return. The `Worker` requirement is deliberately erased: the app and this package can resolve two peer variations of `@alchemy.run/cloudflare`, and naming `Cloudflare.Worker` here makes the declaration unassignable to the app's Worker. A caller outside a Worker init still fails at runtime with a missing service.
 const declare = Cloudflare.DurableObject as unknown as (
   name: string,
   props: { readonly className?: string },
   impl: CloudflareAgentDeclaration,
-) => Effect.Effect<CloudflareAgentNamespace, never>;
+) => Effect.Effect<CloudflareAgentBinding, never>;
 
 const classNamed = (agentName: string): string => {
   const sanitized = S.replace(/[^A-Za-z0-9_$]/g, "_")(S.trim(agentName));
@@ -237,6 +252,61 @@ const handlersOf = (
     }),
 });
 
+const agentDurableObjectHandlers = <Name extends string>(
+  state: Cloudflare.DurableObjectState["Service"],
+  definition: AgentDefinition<Name>,
+  options: CloudflareAgentOptions,
+): Effect.Effect<CloudflareAgentHandlers, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const core = yield* agentObject<never>(definition.config, options, {
+      // The object's scope owns the Harness: alchemy provides it for the
+      // instance's lifetime, and the bridge closes it when the instance ends.
+      open: (config) => CloudflareAgentSession(nativeState(state), config),
+      sockets: cloudflareAgentSockets(nativeLive(state)),
+      abort: (reason) => state.raw.abort?.(reason),
+    }).pipe(Effect.orDie);
+
+    return handlersOf(core, Option.fromNullishOr(options.socketHandlers));
+  });
+
+/**
+ * The construction phase of a tagged agent Durable Object: run the deploy-time
+ * model lock, resolve the object's state, and return the per-instance handlers
+ * alchemy's class form expects.
+ *
+ * Use it from a tagged class when another Worker must bind the agent by
+ * identity instead of re-declaring a namespace binding:
+ *
+ * The host Worker provides the class Layer and declares the tag in its `Deps`
+ * (`Cloudflare.Worker<Host, {}, ChatAgent>`); a consumer Worker binds it with
+ * `ChatAgent.from(Host)`. No `env` key, `InferEnv`, or second
+ * `Cloudflare.DurableObject` declaration is needed.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the resource this helper closes over, like `CloudflareAgent(definition, options)`; a pipeable form would invent a self to pipe into a construction phase.
+export const agentDurableObject = <Name extends string>(
+  definition: AgentDefinition<Name>,
+  options: CloudflareAgentOptions = {},
+): Effect.Effect<
+  Effect.Effect<CloudflareAgentHandlers, never, Scope.Scope>,
+  never,
+  Cloudflare.DurableObjectState
+> =>
+  Effect.gen(function* () {
+    // The same deploy-time lock the inline declaration runs. A deployed isolate
+    // folds the guard out, so a hibernation wake does not walk the catalog.
+    if (globalThis.__ALCHEMY_RUNTIME__ !== true) {
+      yield* Models.validate({
+        models: definition.config.models,
+        settings: definition.config.settings,
+      }).pipe(Effect.orDie);
+    }
+
+    const state = yield* Cloudflare.DurableObjectState;
+
+    // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- this helper returns the per-instance Effect the Durable Object class form runs for each activation.
+    return agentDurableObjectHandlers(state, definition, options);
+  });
+
 const implOf = <Name extends string>(
   definition: AgentDefinition<Name>,
   options: CloudflareAgentOptions,
@@ -254,23 +324,13 @@ const implOf = <Name extends string>(
 
     const state = yield* Cloudflare.DurableObjectState;
 
-    // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- the two-stage declaration is the contract: the outer phase yields the object's infrastructure (all a plan evaluates) and returns the per-instance constructor, which only a runtime runs.
-    return Effect.gen(function* () {
-      const core = yield* agentObject<never>(definition.config, options, {
-        // The object's scope owns the Harness: alchemy provides it for the
-        // instance's lifetime, and the bridge closes it when the instance ends.
-        open: (config) => CloudflareAgentSession(nativeState(state), config),
-        sockets: cloudflareAgentSockets(nativeLive(state)),
-        abort: (reason) => state.raw.abort?.(reason),
-      }).pipe(Effect.orDie);
-
-      return handlersOf(core, Option.fromNullishOr(options.socketHandlers));
-    });
+    // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- the inline declaration has the same two-stage contract: this generator returns the per-instance Effect, which the Durable Object bridge runs for each activation.
+    return agentDurableObjectHandlers(state, definition, options);
   });
 
 /**
  * Declare the pi-durable agent as an inline Cloudflare Durable Object class and
- * return its namespace, the way every alchemy resource is declared.
+ * return its binding (the namespace plus alchemy's Durable Object marker).
  *
  * The class is hosted by the Worker that yields it, so the app writes no
  * `main`, `className`, `binding`, migration, or `env` type: alchemy derives the
@@ -280,34 +340,18 @@ const implOf = <Name extends string>(
  * secrets while it plans and re-reads from the instance's environment at
  * runtime:
  *
- * ```typescript
- * // src/worker.ts
- * export default class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
- *   "ChatWorker",
- *   { main: import.meta.url },
- *   Effect.gen(function* () {
- *     const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
- *     const Chat = Agent.define("Chat", { ...chatOptions(models) });
- *     const conversations = yield* CloudflareAgent(Chat, {
- *       api: {},
- *       live: {},
- *     });
- *
- *     return {
- *       fetch: Effect.gen(function* () {
- *         const request = yield* HttpServerRequest;
- *         const id = conversationOf(request);
- *         return yield* conversations.getByName(id).fetch(request);
- *       }),
- *     };
- *   }),
- * ) {}
- * ```
- *
  * The model lock runs here, while the stack plans, so a settings reference the
  * configured catalog cannot resolve fails the deploy rather than the first turn.
  * The object id is the conversation id, so the app names the conversation and
  * the host opens `root`: one host, one conversation.
+ *
+ * For a class another Worker must bind by identity, declare a
+ * `Cloudflare.DurableObject` tag and build it with {@link agentDurableObject}.
+ * The host Worker then declares the tag in its `Deps`
+ * (`Cloudflare.Worker<Host, {}, ChatAgent>`) and a consumer binds it with
+ * `ChatAgent.from(Host)`, so no `env` namespace or `InferEnv` is written either.
+ * This inline form remains the one-file declaration when nothing else needs the
+ * class identity.
  *
  * `CloudflareAgentObject` remains the escape hatch for an app that owns the
  * Durable Object class itself (a `wrangler` deployment, a class that must extend
@@ -317,7 +361,7 @@ const implOf = <Name extends string>(
 export const CloudflareAgent = <Name extends string>(
   input: CloudflareAgentInput<Name>,
   options: CloudflareAgentOptions = {},
-): Effect.Effect<CloudflareAgentNamespace> => {
+): Effect.Effect<CloudflareAgentBinding> => {
   const definition = definitionOf(input);
 
   if (classNamed(definition.agentName) !== definition.agentName) {

@@ -133,13 +133,6 @@ const make = (options: MemoryHostOptions) =>
  * conversation. Nothing is persisted: reopen with a durable host (Cloudflare,
  * Rivet) to survive a restart.
  *
- * ```typescript
- * Effect.gen(function* () {
- *   const agent = yield* PiDurable({ models });
- *   return yield* agent.entries();
- * }).pipe(Effect.provide(MemoryHost()))
- * ```
- *
  * Pass `now`/`setTimer` to drive sleeps from a fake clock, or `readOnly` for a viewer.
  */
 export const MemoryHost = (options: MemoryHostOptions = {}): Layer.Layer<AgentHost> =>

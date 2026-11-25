@@ -47,6 +47,40 @@ session, and keeps one object per conversation.
 - `conversations.getByName(id).fetch(request)` is the routing surface — a
   namespace value from the init, not an `env` binding.
 
+## Cross-worker binding
+
+The inline declaration above is the one-file form: it returns the namespace the
+Worker routes through. When a second Worker must bind the same agent by
+identity, use alchemy's tagged Durable Object form instead of re-declaring an
+`env` namespace:
+
+```ts
+export class ChatAgent extends Cloudflare.DurableObject<ChatAgent, Cloudflare.DurableObjectShape>()(
+  "ChatAgent",
+) {}
+
+export const ChatAgentLive = ChatAgent.make(
+  Effect.gen(function* () {
+    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+      Effect.orDie,
+    );
+    return yield* agentDurableObject(Agent.define("Chat", chatOptions(models)), {
+      api: {},
+      live: {},
+    });
+  }),
+);
+
+export class ChatWorker extends Cloudflare.Worker<ChatWorker, {}, ChatAgent>()("ChatWorker") {}
+```
+
+The host Worker declares `ChatAgent` in its `Deps`, so a consumer can
+`yield* ChatAgent.from(ChatWorker)` and call `getByName` with no `env` type,
+no `Cloudflare.InferEnv`, and no second `Cloudflare.DurableObject`
+declaration. `agentDurableObject` is exported from
+`@potion.run/pi-alchemy/CloudflareAgent`; the same pattern is the
+alchemy-standard cross-worker Durable Object binding.
+
 ## Where to look
 
 - [`alchemy.run.ts`](./alchemy.run.ts) — the stack: one Worker, nothing else.

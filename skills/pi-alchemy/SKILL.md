@@ -17,14 +17,14 @@ Do not open a second `Harness` beside the host's. One host, one conversation, on
 
 ## Choose the host
 
-| Where the agent runs        | Host                                                                                                                                                                                                                                                                                             |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| A test or local script      | `MemoryHost()`, or `AgentStory.make(Assistant)` (which owns its host)                                                                                                                                                                                                                            |
-| A Cloudflare Durable Object | `CloudflareAgent(Assistant, { api, live? })` inside a `Cloudflare.Worker` init (preferred), or `CloudflareAgentObject(Assistant, { config, api, live? })` when the app owns the class, or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
-| A Rivet actor               | `RivetAgentObject(Assistant, { methods, api, live? })` (preferred), or `RivetAgentSession(Assistant)`, or `RivetHost` + `RivetAlarm(Assistant)`                                                                                                                                                  |
-| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                                                                                                                                                |
+| Where the agent runs        | Host                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A test or local script      | `MemoryHost()`, or `AgentStory.make(Assistant)` (which owns its host)                                                                                                                                                                                                                                                                                                                                  |
+| A Cloudflare Durable Object | `CloudflareAgent(Assistant, { api, live? })` inside a `Cloudflare.Worker` init (preferred), or a `Cloudflare.DurableObject` tag built with `agentDurableObject` when another Worker must bind it, or `CloudflareAgentObject(Assistant, { config, api, live? })` when the app owns the class, or `CloudflareAgentSession(ctx, Assistant)`, or `CloudflareHost(ctx)` + `CloudflareAlarm(ctx, Assistant)` |
+| A Rivet actor               | `RivetAgentObject(Assistant, { methods, api, live? })` (preferred), or `RivetAgentSession(Assistant)`, or `RivetHost` + `RivetAlarm(Assistant)`                                                                                                                                                                                                                                                        |
+| A browser                   | Never. The browser gets a typed client; the agent runs on a host.                                                                                                                                                                                                                                                                                                                                      |
 
-`CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies `config(env)`, optionally `api` (serve `AgentApi` at a path), `provide` (a layer graph built inside the object's scope: a toolkit bridge, a sandbox env), and `fetch` for its own routes. `live: { path, authorizeUpgrade }` adds hibernating WebSocket live reads: `authorizeUpgrade(request)` refuses the handshake before any socket is accepted (a browser cannot set custom headers, so check the origin cookie or a signed query token), then the object accepts with `ctx.acceptWebSocket`, routes `webSocketMessage`/`Close`/`Error` into the Effect RPC server, and restores sockets from attachments after a wake. the Api's middleware still guards every RPC after the handshake. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
+`CloudflareAgentObject` owns the constructor, the session scope, the alarm delegation, and the default reset on a failed Harness; the app supplies `config` (an `AgentConfig`, a function over `env`, or a `Config` effect such as `Models.fromConfig`; the factory provides a `ConfigProvider` over `env`), optionally `api` (serve `AgentApi` at a path), `provide` (a layer graph built inside the object's scope: a toolkit bridge, a sandbox env), and `fetch` for its own routes. `live: { path, authorizeUpgrade }` adds hibernating WebSocket live reads: `authorizeUpgrade(request)` refuses the handshake before any socket is accepted (a browser cannot set custom headers, so check the origin cookie or a signed query token), then the object accepts with `ctx.acceptWebSocket`, routes `webSocketMessage`/`Close`/`Error` into the Effect RPC server, and restores sockets from attachments after a wake. the Api's middleware still guards every RPC after the handshake. If you use `CloudflareAgentSession` directly, keep its scope for the object's lifetime.
 
 On Rivet, `RivetAgentObject(Assistant, options)` returns the actor record for `Rivet.DurableObject(id, props, RivetAgentObject(Assistant))`; it runs the same `agentObject` as `CloudflareAgentObject` and only changes the constructor shape. It has no instance reset, so an app that recovers a failed Harness supplies `onHarnessClosed`. `RivetHost` is a layer value because the actor state is ambient; `RivetAgentSession(Assistant)` opens the whole ceremony in a scope, and `RivetAlarm(Assistant)` mirrors the Cloudflare alarm. Keep `@alchemy.run/rivet` out of the root import: ship from `/Rivet` or `/RivetAgentObject`.
 
@@ -276,7 +276,39 @@ export default Alchemy.Stack(
 
 No `className`, `binding`, migration, compatibility setting, or `env` type appears: the declaration names the Durable Object class after the definition, alchemy derives the SQLite migration from it, and `Models.fromConfig` binds each `Config` key as a Worker secret while the stack plans. The object id is the conversation id, so the app names the conversation and the host opens `root`. The model lock runs at plan time; there is no opt-out to forget. A Worker may yield several `CloudflareAgent` declarations (one conversation namespace each); they share the Worker's one migration.
 
-An app that owns its Durable Object class (a `wrangler` deployment, a class extending the platform `DurableObject` base, a Workerd suite that runs the class directly) uses `CloudflareAgentObject` and binds the class like any alchemy async Worker: `env: { SESSIONS: Cloudflare.DurableObject<Session>("Session", { className: "Session" }) }`, with `Cloudflare.InferEnv` typing the env.
+When another Worker must bind the agent by identity, declare a tag and build it with `agentDurableObject`. This is alchemy's cross-script Durable Object pattern: the host publishes the tag in `Deps`, a consumer calls `.from(Host)`, and no `env` namespace or `InferEnv` is written:
+
+```ts
+export class ChatAgent extends Cloudflare.DurableObject<ChatAgent, Cloudflare.DurableObjectShape>()(
+  "ChatAgent",
+) {}
+
+export const ChatAgentLive = ChatAgent.make(
+  Effect.gen(function* () {
+    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+      Effect.orDie,
+    );
+    return yield* agentDurableObject(Agent.define("Chat", chatOptions(models)), {
+      api: {},
+      live: {},
+    });
+  }),
+);
+
+export class ChatWorker extends Cloudflare.Worker<ChatWorker, {}, ChatAgent>()("ChatWorker") {}
+
+export default ChatWorker.make(
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    const chat = yield* ChatAgent.from(ChatWorker);
+    return { fetch: Effect.die("route each request to chat.getByName(id).fetch(request)") };
+  }).pipe(Effect.provide(ChatAgentLive)),
+);
+```
+
+A consumer Worker binds the same namespace with `yield* ChatAgent.from(ChatWorker)`. Use the inline `CloudflareAgent` when nothing else needs the class identity; use the tag when it does.
+
+An app that owns its Durable Object class (a `wrangler` deployment, a class extending the platform `DurableObject` base, a Workerd suite that runs the class directly) uses `CloudflareAgentObject`. It binds the class like any alchemy async Worker, but its `config` can be `Models.fromConfig(...)` directly; the factory builds the `ConfigProvider` over `env`, so the app does not read `env.OPENAI_API_KEY`. The Worker's `env` still declares the key, because the object constructor runs after the deploy has bound it.
 
 ## Telemetry
 
@@ -322,7 +354,7 @@ if (problems.length > 0) throw new Error(problems.map((p) => p.message).join("\n
 ```
 
 ```sh
-pnpm check     # lint, format, typecheck, typed diagnostics, doc snippets
+pnpm check     # lint, format, typecheck, typed diagnostics, doc snippets and fences
 pnpm test      # a real Harness through MemoryHost
 pnpm build
 ```

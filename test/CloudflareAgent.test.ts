@@ -1,5 +1,8 @@
-// oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- `DurableObjectShape` is alchemy's public contract name; aliasing the import is how this test names the exact upstream type it guards.
-import type { DurableObjectShape as DurableObjectHandlers } from "@alchemy.run/cloudflare";
+import type {
+  DurableObjectLike,
+  // oxlint-disable-next-line anti-slop/no-shape-in-symbol-names -- `DurableObjectShape` is alchemy's public contract name; aliasing the import is how this test names the exact upstream type it guards.
+  DurableObjectShape as DurableObjectHandlers,
+} from "@alchemy.run/cloudflare";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -10,7 +13,11 @@ import * as Schema from "effect/Schema";
 import * as S from "effect/String";
 import { expectTypeOf } from "vitest";
 import * as Agent from "../src/Agent.ts";
-import { CloudflareAgent, type CloudflareAgentHandlers } from "../src/CloudflareAgent.ts";
+import {
+  CloudflareAgent,
+  type CloudflareAgentBinding,
+  type CloudflareAgentHandlers,
+} from "../src/CloudflareAgent.ts";
 import { AgentDeclarationError } from "../src/Errors.ts";
 
 const models = createModels();
@@ -29,6 +36,10 @@ describe("CloudflareAgent", () => {
   // calls `.pipe` on it), not a function a host calls with a request.
   it("exports the handler shape the Durable Object bridge runs", () => {
     expectTypeOf<CloudflareAgentHandlers>().toExtend<DurableObjectHandlers>();
+  });
+
+  it("returns a Durable Object-like binding", () => {
+    expectTypeOf<CloudflareAgentBinding>().toExtend<DurableObjectLike<unknown>>();
   });
 
   it.effect("refuses an agent name that cannot be a Durable Object class", () =>

@@ -74,13 +74,6 @@ const attributesOf = (
  *
  * Pass it where the host opens the Harness:
  *
- * ```typescript
- * const Assistant = Agent.define("Assistant", {
- *   models,
- *   telemetry: agentTelemetry({ tracer: yield* Tracer.Tracer, serviceName: "assistant" }),
- * });
- * ```
- *
  * `propagation` uses the W3C `traceparent` carrier, so a caller's trace joins
  * the durable run when its carrier is passed through.
  */

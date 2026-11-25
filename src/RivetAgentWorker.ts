@@ -52,14 +52,6 @@ const propsOf = <PoolR>(options: RivetAgentWorkerOptions<PoolR>): DurableObjectP
  * on the pool's nodes; the pool is provided to the class phase here, so the
  * app writes one call and never builds the declaration itself:
  *
- * ```typescript
- * export const AssistantObject = RivetAgentWorker(
- *   "Assistant",
- *   { main: import.meta.url, pool: Default },
- *   RivetAgentObject(Assistant, { api: {}, live: {} }),
- * );
- * ```
- *
  * The SQLite migration `RivetHost` needs is the one alchemy's actor runtime
  * installs on every `Rivet.DurableObject` (`db({ onMigrate: (database) =>
  * migrateStorage(database) })`, see `@alchemy.run/rivet`'s node runtime), so

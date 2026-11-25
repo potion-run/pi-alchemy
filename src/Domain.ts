@@ -164,19 +164,6 @@ const answer = <T extends ToolkitTools>(
  *
  * Deliberate exposure stays the caller's: domain's `toToolkit({ expose })`
  * already filters, and the bridge exposes exactly the tools the toolkit holds.
- *
- * ```typescript
- * import * as DomainAi from "@alchemy.run/domain/Ai";
- *
- * const { registry, layer } = Registry.fromToolkit(
- *   DomainAi.toToolkit(CustomerApi, { expose: ["TransferMoney"] }),
- * );
- *
- * Effect.gen(function* () {
- *   const agent = yield* PiDurable({ models, registry });
- *   return yield* agent.entries();
- * }).pipe(Effect.provide(layer), Effect.provide(MemoryHost()));
- * ```
  */
 
 /** A flat RPC client: `(tag, payload)` returns the call's effect or stream. */

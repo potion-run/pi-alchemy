@@ -213,11 +213,7 @@ const rivetPlatform = (state: DurableObjectState["Service"]): Effect.Effect<Agen
  * `onWake`, and closes the Harness when the layer's scope closes.
  *
  * Build it once per activation, with the `DurableObjectState` the actor runtime
- * provides:
- *
- * ```typescript
- * Agent.layer(Assistant).pipe(Layer.provide(RivetHost));
- * ```
+ * provides.
  */
 export const RivetHost: Layer.Layer<AgentHost, AgentStartError, DurableObjectState> = Layer.unwrap(
   Effect.gen(function* () {
@@ -238,16 +234,6 @@ export type RivetAgentSession = AgentSession;
  *
  * An actor instance returns it once, from the Effect the actor runtime runs per
  * activation:
- *
- * ```typescript
- * return Effect.gen(function* () {
- *   const session = yield* RivetAgentSession(Assistant);
- *   return {
- *     ask: (text: string) => session.agent.submit({ type: "input", text }),
- *     alarm: () => RivetAlarm(Assistant).pipe(Effect.orDie),
- *   };
- * });
- * ```
  *
  * The app still owns the actor declaration, its database migration, and any
  * HTTP or WebSocket surface; this helper owns only the storage, the Harness,
@@ -272,10 +258,6 @@ export const RivetAgentSession = (
 /**
  * What an actor's `alarm` handler delegates to: re-arm from the memoized host's
  * current wake, then resume work a lost instance left behind.
- *
- * ```typescript
- * alarm: () => RivetAlarm(Assistant).pipe(Effect.orDie),
- * ```
  *
  * A deadlock that waits on the actor's own transaction cannot be recovered by
  * retrying, so this stays a typed failure the actor runtime reports.

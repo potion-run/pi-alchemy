@@ -552,14 +552,6 @@ const runSteps = (
  * Build a story runner for one definition. Each run opens a fresh
  * `MemoryHost` in its own scope, acquires the agent, and runs the steps in
  * order, so a story needs no `it.layer`.
- *
- * ```typescript
- * const story = AgentStory.make(Assistant, {
- *   models: Agent.script([fauxAssistantMessage([fauxText("Hi.")])]),
- * });
- *
- * yield* story(AgentStory.when("hello"), AgentStory.replied("Hi."));
- * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and its story options are the whole input; a data-last form would make the definition the `this`, not a value.
 export const make = (definition: AgentDefinition, options: StoryOptions = {}): StoryRunner => {

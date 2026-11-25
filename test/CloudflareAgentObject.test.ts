@@ -19,6 +19,7 @@ import {
   CloudflareAgentObject,
   type CloudflareAgentObjectContext,
 } from "../src/CloudflareAgentObject.ts";
+import { Models } from "../src/Models.ts";
 
 const models = createModels();
 
@@ -223,6 +224,24 @@ describe("CloudflareAgentObject", () => {
       expect(seen).toStrictEqual(["test-key"]);
       expect(entries[0]?.kind).toBe("app.note");
       expect(fake.calls.length).toBeGreaterThan(0);
+    }),
+  );
+
+  it.effect("resolves Config from the object's env without an env read in the app", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: Models.fromConfig({ providers: { openai: "AGENT_API_KEY" } }).pipe(
+          Effect.map((models) => ({ ...Assistant.config, models })),
+        ),
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+      const entries = yield* session.agent.entries();
+
+      expect(entries).toStrictEqual([]);
     }),
   );
 

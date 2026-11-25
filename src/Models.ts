@@ -71,15 +71,6 @@ const apiKeyProviders = (providers: ReadonlyMap<string, Provider>): ReadonlyMap<
  * id) still applies around the key. A name pi-ai does not ship, or a provider
  * that only accepts OAuth, fails with `AgentModelError` rather than dropping
  * the secret.
- *
- * ```typescript
- * const models = yield* Models.fromSecrets({
- *   providers: {
- *     anthropic: AnthropicApiKey,
- *     openai: OpenAIKey,
- *   },
- * });
- * ```
  */
 /** Provider name to the `env` key alchemy binds its API key at. */
 export interface ModelsFromConfig {
@@ -113,22 +104,16 @@ const secretEffect = (
 
 /**
  * Build the same models from alchemy `Config` keys or a secret already in hand,
- * so a Worker or Durable Object declares no `env` of its own:
+ * so the app never reads `env` itself:
  *
- * ```typescript
- * const models = yield* Models.fromConfig({
- *   providers: {
- *     openai: "OPENAI_API_KEY",                 // the key alchemy binds
- *     anthropic: Config.Redacted("ANTHROPIC_API_KEY"),
- *   },
- * });
- * ```
- *
- * Alchemy binds each `Config` while the stack plans and re-reads it from the
- * instance's environment at runtime, so one line serves both the deploy and the
- * running object. A provider or key pi-ai cannot use dies with
- * `AgentModelError`, because the deploy is what has to fail; a missing `Config`
- * stays a `ConfigError` the caller's init may declare.
+ * Alchemy binds each `Config` read in a Worker's Construction phase while the
+ * stack plans and re-reads it from the instance's environment at runtime. The
+ * same code inside a Durable Object constructor only reads the binding the
+ * Worker already declares, so that Worker still needs the key in its `env`
+ * (for example `OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY")`). A provider
+ * or key pi-ai cannot use dies with `AgentModelError`, because the deploy is
+ * what has to fail; a missing `Config` stays a `ConfigError` the caller's init
+ * may declare.
  */
 type FromConfig = (options: ModelsFromConfig) => Effect.Effect<PiModels, Config.ConfigError>;
 
@@ -446,10 +431,6 @@ export interface ModelLockOptions {
  * resolves each against the configured registry plus pi-ai's builtin catalog.
  * One failure lists every unknown id, so a deploy does not need a fix-and-retry
  * loop for each typo.
- *
- * ```typescript
- * yield* Models.validate({ models, settings });
- * ```
  */
 export const validate = (options: ModelLockOptions): Effect.Effect<void, AgentModelError> =>
   Effect.gen(function* () {

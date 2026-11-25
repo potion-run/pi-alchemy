@@ -218,14 +218,6 @@ const cases: ReadonlyArray<HostConformanceCase> = [
  * The host contract as runner-independent cases. Register them with the test
  * vocabulary you already use:
  *
- * ```ts
- * it.layer(MemoryHost(), { buildPerTest: true })((it) => {
- *   for (const testCase of HostConformance.hostConformance()) {
- *     it.effect(testCase.name, () => testCase.run);
- *   }
- * });
- * ```
- *
  * Pass `capabilities` only for a host that genuinely cannot express one; a
  * host that can and does not is the bug the suite exists to find.
  */

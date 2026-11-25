@@ -139,14 +139,6 @@ const coreOptions = <Methods extends Record<string, unknown>>(
  *
  * The behavior is the shared {@link agentObject}; this adapter only changes the
  * constructor shape. Its Cloudflare peer is `CloudflareAgentObject`.
- *
- * ```typescript
- * export const AssistantActor = Rivet.DurableObject()(
- *   "Assistant",
- *   { main: import.meta.url },
- *   RivetAgentObject(Assistant),
- * );
- * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the resource this factory closes over; a pipeable form would invent a self.
 export const RivetAgentObject = <Methods extends Record<string, unknown> = {}>(

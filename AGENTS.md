@@ -46,8 +46,17 @@ pnpm format:check    # oxfmt
 pnpm typecheck       # tsrs (The Effect-patched TypeScript 7)
 pnpm lint:types      # effect-tsgo diagnostics, warnings are errors
 pnpm check:snippets  # tsrs over docs/snippets, so doc examples cannot drift
+pnpm check:docs      # every README/docs fence renders its checked module
 pnpm test            # vitest against a real Harness
 ```
+
+`pnpm check` is the only gate that sees the docs. A TypeScript fence in
+`README.md` or `docs/*.md` names a `docs/snippets/` module (whole file, or one
+`// #region`), or carries `no-check <reason>`; `pnpm docs:sync` rewrites the
+fences from their modules after an intentional edit. `src/` comments carry no
+code at all, only the module that shows it. `skills/pi-alchemy/SKILL.md` is the
+coding agent's convention rather than a consumer example, so its fragments stay
+prose and are not part of the fence corpus.
 
 `pnpm fix` applies the safe lint and format fixes; `pnpm build` then `pnpm pack`
 proves the published tarball. A change is done when `pnpm check` and `pnpm build`
@@ -76,9 +85,10 @@ has not run: `pnpm install`.
   `Protocol.ts` holds the wire schemas `AgentApi` publishes, and
   `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it applies.
   Platform surfaces stay out of the barrel and ship from subpaths:
-  `Cloudflare.ts`, `CloudflareAgent.ts`, `CloudflareAgentObject.ts`,
-  `CloudflareAgentLive.ts`, `Rivet.ts`, `RivetAgentObject.ts`,
-  `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
+  `Cloudflare.ts`, `CloudflareAgent.ts` (the inline declaration, the
+  `agentDurableObject` tag helper, and `CloudflareAgentBinding`),
+  `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`, `Rivet.ts`,
+  `RivetAgentObject.ts`, `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
   `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`, `AgentFoldkit.ts`. The shared object core is neutral and stays
   in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
   `AgentLive.ts`, `MemoryAgentObject.ts`. `AgentStory.ts` and `Transcript.ts`
@@ -113,7 +123,8 @@ has not run: `pnpm install`.
   and test suite; the root gate only formats them. See `examples/README.md` for
   what each proves.
 - `docs/` — the consumer testing guide and `docs/snippets/*.ts`, real modules
-  typechecked by `pnpm check:snippets`; `GLOSSARY.md` is the one vocabulary.
+  typechecked by `pnpm check:snippets` and rendered into the README/docs fences
+  by `pnpm check:docs`; `GLOSSARY.md` is the one vocabulary.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
   contract lives in `src/HostConformance.ts`; crash/restart cases in
   `test/AgentHostSeam.test.ts` drive the kernel's failpoints. Each host suite
@@ -196,8 +207,15 @@ has not run: `pnpm install`.
   `binding`, migration list, compatibility block, or `env` type restates what
   the declaration already says, and secrets come from `Config` in the same init
   (`Models.fromConfig`). An app that owns its class (`CloudflareAgentObject`)
-  binds it with `Cloudflare.DurableObject` and types the env with
-  `Cloudflare.InferEnv`, as alchemy's async Workers do.
+  may pass a `Config` effect instead of a function over `env`; the factory
+  supplies the provider.
+- **A cross-script agent is a tagged Durable Object.** When another Worker must
+  bind the agent, the class is a `Cloudflare.DurableObject` tag built with
+  `agentDurableObject`; the host publishes it in `Deps`
+  (`Cloudflare.Worker<Host, {}, ChatAgent>`) and a consumer uses
+  `ChatAgent.from(Host)`. This is alchemy's cross-worker Durable Object
+  binding: no `env` namespace, no `InferEnv`, and the host's implementation
+  Layer is tree-shaken out of the consumer.
 
 ## The lint fence
 

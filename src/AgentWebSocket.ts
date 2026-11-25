@@ -146,11 +146,6 @@ export const serveAgentWebSocket = (
  * Serve the live reads over one WebSocket per read, on a platform whose HTTP
  * server can upgrade the request. Calls stay on `agentApiHandler` over HTTP:
  * see `agentWebSocketClient` for the intended client split.
- *
- * ```typescript
- * const app = yield* HttpRouter.toHttpEffect(agentWebSocketRoute(agent));
- * yield* server.serve(app);
- * ```
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the handler binds one open agent, which is not a pipe input; `agentApiHandler` and alchemy's resource calls take (name, options) the same way.
 export const agentWebSocketRoute = (
@@ -222,17 +217,6 @@ export interface AgentWebSocketClientOptions {
  * pair: watch a conversation here, and send its writes through `AgentApi.clientHttp`'s
  * HTTP transport. It needs a `Scope`, because the client holds the socket for
  * its transport's lifetime:
- *
- * ```typescript
- * yield* Effect.scoped(
- *   Effect.gen(function* () {
- *     const live = yield* agentWebSocketClient("https://app.example/api/agent/live");
- *     const frames = resumableConversation(live, { conversationId });
- *
- *     yield* frames.pipe(Stream.take(1), Stream.runDrain);
- *   }),
- * );
- * ```
  *
  * A dropped socket fails the open read and the client dials again on the next
  * read. `resumableConversation` re-subscribes with `from` set to the newest

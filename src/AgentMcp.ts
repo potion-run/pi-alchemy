@@ -240,14 +240,6 @@ const agentMcpToolkit = <R = never, Rpcs extends Rpc.Any = AgentRpcs>(
  * MCP registrations for the agent's one-shot calls. Provide the transport
  * (`McpServer.layerHttp`) to serve them:
  *
- * ```typescript
- * const Mcp = agentMcp(AgentApi.clientInProcess(agent), {
- *   expose: ["Submit", "Submission.wait", "Entries.list"],
- * }).pipe(Layer.provide(McpServer.layerHttp({ name: "agent", version: "1.0.0", path: "/mcp", protocols: [McpProtocol.v2025_11_25] })));
- *
- * const { handler } = HttpRouter.toWebHandler(Mcp);
- * ```
- *
  * A stream tag in `expose` throws `AgentApiConfigError` at construction and
  * names the one-shot calls. An `AgentApiError` comes back as an MCP tool error
  * with its encoded `{ reason, message }`, never as a thrown defect.

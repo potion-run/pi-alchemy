@@ -666,14 +666,6 @@ const ensureSandbox = Effect.fn("Daytona.ensureSandbox")(function* (
  * and captures the alchemy runtime the sandbox calls need. A different
  * conversation gets its own sandbox. Closing the environment does not delete
  * the sandbox: it is the conversation's, and the conversation may wake again.
- *
- * ```typescript
- * Effect.gen(function* () {
- *   const env = yield* Daytona.envOf(Daytona.CreateSandbox(Base), { name: "my-agent-dev" });
- *   const agent = yield* PiDurable({ models, env });
- *   return agent;
- * })
- * ```
  */
 export const envOf = Effect.fn("Daytona.envOf")(function* (
   sandboxes: SandboxClient,

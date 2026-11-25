@@ -2,26 +2,31 @@
 
 One definition, two hosts. Pick the one that matches what you own.
 
-| You own                     | Host                                                           | Use when                                                                                            |
-| --------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| only the agent's definition | `CloudflareAgent` inside a `Cloudflare.Worker` init            | the default: alchemy derives the class, the binding, and the migration                              |
-| the Durable Object class    | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test |
+| You own                      | Host                                                           | Use when                                                                                                 |
+| ---------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init            | the default: alchemy derives the class, the binding, and the migration                                   |
+| a class another Worker binds | `Cloudflare.DurableObject` tag built with `agentDurableObject` | a second Worker needs `ChatAgent.from(Host)`, or the class identity must be importable by another script |
+| the Durable Object class     | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test      |
 
 ## The alchemy declaration
 
 The Worker's init is the deployment. `CloudflareAgent` declares the Durable
 Object class inline and returns the conversation namespace:
 
-```typescript
-import * as Cloudflare from "@alchemy.run/cloudflare";
-import { Agent, Models } from "@potion.run/pi-alchemy";
-import { CloudflareAgent } from "@potion.run/pi-alchemy/CloudflareAgent";
-
-export default class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
+```typescript docs/snippets/cloudflare-deploy.ts#worker
+export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
   "ChatWorker",
   { main: import.meta.url },
   Effect.gen(function* () {
-    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
+    const models = yield* Models.fromConfig({
+      providers: {
+        // The key alchemy binds as a secret while it plans.
+        openai: "OPENAI_API_KEY",
+        // A secret already in hand, or a shared Config, is also accepted.
+        anthropic: "ANTHROPIC_API_KEY",
+      },
+    });
+
     const conversations = yield* CloudflareAgent(
       { name: "Chat", models },
       { api: { path: "/api/agent" }, live: { path: "/api/agent/live" } },
@@ -29,8 +34,12 @@ export default class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
 
     return {
       fetch: Effect.gen(function* () {
-        const request = yield* HttpServerRequest;
-        return yield* conversations.getByName(conversationOf(request)).fetch(request);
+        const request = yield* HttpServerRequest.HttpServerRequest;
+
+        // The object id is the conversation id.
+        return yield* conversations
+          .getByName(new URL(request.url, "http://worker").searchParams.get("session") ?? "demo")
+          .fetch(request);
       }),
     };
   }),
@@ -39,16 +48,18 @@ export default class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
 
 `alchemy.run.ts` is the composition root:
 
-```typescript
+```typescript docs/snippets/alchemy-run.ts
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
-import ChatWorker from "./src/worker.ts";
+import * as Effect from "effect/Effect";
+import { ChatWorker } from "./cloudflare-deploy.ts";
 
 export default Alchemy.Stack(
   "Chat",
   { providers: Cloudflare.providers(), state: Cloudflare.state() },
   Effect.gen(function* () {
     const worker = yield* ChatWorker;
+
     return { url: worker.url.as<string>() };
   }),
 );
@@ -63,13 +74,81 @@ conversation, and the host opens `root`.
 options that name one (`{ name, models, registry, ... }`), so a test and the
 deployment can share the same definition when that matters.
 
+## Bind the class from another Worker
+
+When a second Worker needs the same conversation namespace, the inline form is
+not enough: an inline class has no identity another script can import. Declare
+a tagged class and build it with `agentDurableObject`, then publish it in the
+host Worker's `Deps`:
+
+```typescript docs/snippets/cloudflare-agent-tag.ts#deployment
+export class ChatAgent extends Cloudflare.DurableObject<ChatAgent, Cloudflare.DurableObjectShape>()(
+  "ChatAgent",
+) {}
+
+export const ChatAgentLive = ChatAgent.make(
+  Effect.gen(function* () {
+    // Construction phase: `Config` binds the key while the stack plans, so the
+    // object never reads `env.OPENAI_API_KEY`.
+    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+      Effect.orDie,
+    );
+
+    const definition = Agent.define("Chat", { models });
+
+    return yield* agentDurableObject(definition, {
+      api: { path: "/api/agent" },
+      live: { path: "/api/agent/live" },
+    });
+  }),
+);
+
+/**
+ * The host Worker publishes `ChatAgent` in its `Deps` type, which is what makes
+ * `ChatAgent.from(ChatWorker)` type-check in another script.
+ */
+export class ChatWorker extends Cloudflare.Worker<ChatWorker, {}, ChatAgent>()("ChatWorker") {}
+
+export default ChatWorker.make(
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    const chat = yield* ChatAgent.from(ChatWorker);
+
+    return {
+      fetch: Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+
+        return yield* chat.getByName("demo").fetch(request);
+      }),
+    };
+  }).pipe(Effect.provide(ChatAgentLive)),
+);
+```
+
+The consumer Worker imports only the tag and the host:
+
+```typescript docs/snippets/cloudflare-agent-tag.ts#consumer
+export const consumer = (host: typeof ChatWorker) =>
+  Effect.gen(function* () {
+    const chat = yield* ChatAgent.from(host);
+
+    return chat.getByName("demo");
+  });
+```
+
+This is alchemy's documented cross-worker Durable Object binding. The host's
+`Deps` entry is what makes `.from` type-check, the implementation Layer stays
+out of the consumer's bundle, and no `env` namespace or `Cloudflare.InferEnv`
+is written. The inline `CloudflareAgent` remains the one-file form when nothing
+else needs the class identity.
+
 ## When you own the class
 
 An app that must extend the platform's `DurableObject` base, run under
 `wrangler`, or hand the class to a Workerd test keeps it and binds it like any
 alchemy async Worker:
 
-```typescript
+```typescript docs/snippets/cloudflare-owned-class.ts#owned-class
 export const Chat = Cloudflare.Website.Vite("Chat", {
   main: "./src/worker.ts",
   env: {
@@ -83,6 +162,18 @@ export type AgentEnv = Cloudflare.InferEnv<typeof Chat>;
 
 `CloudflareAgentSession(ctx, config)` opens the host, the Harness, and the
 object's single alarm; `CloudflareAgentObject` wraps that ceremony in a class.
+`CloudflareAgentObject`'s `config` can be `Models.fromConfig(...)` directly: the
+factory builds a `ConfigProvider` over the object's `env`, so the app does not
+read `env.OPENAI_API_KEY`. The Worker still declares the key in its `env` (as
+the example above does); the object's resolver reads that binding. A function
+`config: (env) => ...` remains for bindings that are not `Config` keys.
+`CloudflareAgentObject` imports `alchemy/Runtime` for the provider reifier, so
+install the `alchemy` optional peer next to `@alchemy.run/cloudflare`.
+
+Resolving `Models.fromConfig` in a Worker's Construction phase is what makes
+alchemy bind the key while the stack plans. Resolving it inside an object
+constructor only reads the binding the Worker already declared, so the two
+forms are not interchangeable: the constructor form still needs the `env` entry.
 
 ## Secrets and the model lock
 
@@ -90,7 +181,9 @@ object's single alarm; `CloudflareAgentObject` wraps that ceremony in a class.
 secret:
 
 - an `env` key name (`"OPENAI_API_KEY"`): alchemy binds it while the stack
-  plans and re-reads it from the object's environment at runtime;
+  plans and re-reads it from the object's environment at runtime when the read
+  happens in a Worker's Construction phase; a resolver that runs inside an
+  app-owned object only reads the binding the Worker already declares;
 - a literal `Redacted.make("…")`;
 - a shared `Config.Redacted("…")`, so one key serves several hosts;
 - any `Effect` resolving to a secret, e.g. another resource's output.
@@ -103,9 +196,13 @@ fails the deploy rather than the first turn.
 
 - **A browser** uses `AgentApi.clientHttp(url)`; live reads use
   `agentWebSocketClient(url)` and `resumableConversation`.
-- **Another Worker** binds the agent's Worker (`env: { CHAT: worker }`), which
-  `Cloudflare.InferEnv` types as a `Fetcher`, and builds a typed client with no
-  URL and no CORS: `AgentApi.clientFetcher(env.CHAT, { path: "/api/agent" })`.
+- **Another Worker** either binds the tag (`yield* ChatAgent.from(ChatWorker)`)
+  when both are in one stack, or binds the agent's Worker as a service
+  (`env: { CHAT: worker }`, typed by `Cloudflare.InferEnv` as a `Fetcher`) and
+  builds a typed client with no URL and no CORS:
+  `AgentApi.clientFetcher(env.CHAT, { path: "/api/agent" })`. Both reach the
+  same published Api; the tag is for the Durable Object namespace, the service
+  binding is for the Worker's HTTP surface.
 - **An in-process host** (a Lambda, a Node server, a Durable Object's own
   `fetch`) mounts the published Api as an `HttpEffect`:
   `yield* AgentApi.fetch(agent, { path: "/api/agent" })`.

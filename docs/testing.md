@@ -132,12 +132,12 @@ as a missing case, not as a threshold to lower.
 the next activation over the same storage and alarm must recover from committed
 state:
 
-```ts
-const platform = {
+```ts docs/snippets/failpoint.ts#failpoint
+export const crashOnAcquire = (base: AgentHostPlatform): AgentHostPlatform => ({
   ...base,
   failpoint: (location) =>
     location === "acquire:before-open" ? Effect.die(new Error("crash")) : Effect.void,
-};
+});
 ```
 
 `test/AgentHostSeam.test.ts` is the reference: it crashes before open, after the
