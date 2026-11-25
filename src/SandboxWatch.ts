@@ -192,6 +192,10 @@ const targetSnapshot = async (
       if (bytes.error.code !== "is_directory" && bytes.error.code !== "not_supported") {
         return bytes;
       }
+
+      if (bytes.error.code === "is_directory") {
+        rootInfo = { ...rootInfo, kind: "directory" };
+      }
     } else {
       const snapshot = new Map<string, SnapshotEntry>();
 
