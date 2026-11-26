@@ -255,6 +255,7 @@ what each one proves and what it needs.
 | Look up a name or an export        | [`GLOSSARY.md`](./GLOSSARY.md) and [`docs/reference.md`](./docs/reference.md) |
 | Publish and read a conversation    | [`docs/agent-api.md`](./docs/agent-api.md)                                    |
 | Deploy an agent on Cloudflare      | [`docs/cloudflare.md`](./docs/cloudflare.md)                                  |
+| Run tools in a sandbox             | [`docs/sandboxes.md`](./docs/sandboxes.md)                                    |
 | Test an agent                      | [`docs/testing.md`](./docs/testing.md)                                        |
 | See which upstream files it adapts | [`docs/upstream.md`](./docs/upstream.md)                                      |
 

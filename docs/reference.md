@@ -122,6 +122,8 @@ typed `AgentToolkitError` at construction.
 | `envOf` `/Daytona` | The same on Daytona.                                                               |
 
 Both return a pi-durable `ExecutionEnv` and keep one sandbox per conversation.
+See [`sandboxes.md`](./sandboxes.md) for the definition `env`, the lifecycle, and
+the provider swap.
 
 ## The published language
 
