@@ -266,6 +266,18 @@ export const timeoutSecondsOf = (
   return ok(seconds);
 };
 
+/**
+ * The one exit status a program cannot choose: POSIX's "command not found".
+ *
+ * Both platforms report a program they could not start as an ordinary exit —
+ * envd through 127, Daytona's `sh -c exec` through 127 — so the status is the
+ * only evidence of a spawn failure either one gives. A command that exits 127
+ * on purpose is indistinguishable from one that was never found.
+ */
+export const SPAWN_EXIT_STATUS = 127;
+
+export const isSpawnFailure = (exitCode: number): boolean => exitCode === SPAWN_EXIT_STATUS;
+
 /** Whether output has crossed either spill threshold; both adapters measure the same two counts. */
 export const exceedsSpill = (bytes: number, lines: number, spill: ShellSpillOptions): boolean =>
   bytes > spill.afterBytes || lines > spill.afterLines;

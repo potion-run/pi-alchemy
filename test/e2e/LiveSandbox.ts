@@ -20,6 +20,12 @@ export interface LiveCase {
   run(): Promise<void>;
 }
 
+/** What a provider can honor; a platform that cannot express one says so here. */
+export interface LiveCaseOptions {
+  /** `false` when the platform resolves a link before it answers, so no kind can name one. */
+  readonly symlinks?: boolean;
+}
+
 const reader = {
   snapshot: () => Promise.resolve(undefined),
   snapshotAsOf: () => Promise.resolve(undefined),
@@ -42,10 +48,11 @@ const target = (conversationId: ConversationId): EnvTarget => ({
 export const liveCases = (
   open: OpenLiveEnvironment,
   conversationId: ConversationId,
+  options: LiveCaseOptions = {},
 ): ReadonlyArray<LiveCase> => {
   const conformance = createEnvConformance({
     assertions: createExpectAssertions(expect),
-    symlinks: true,
+    symlinks: options.symlinks ?? true,
     listFiles: true,
     withEnv: async (use) => {
       const base = await open();

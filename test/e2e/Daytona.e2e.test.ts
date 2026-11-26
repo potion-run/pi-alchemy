@@ -37,7 +37,10 @@ describe.skipIf(Option.isNone(apiKey))("Daytona sandbox (live)", () => {
 
   afterAll(() => runLive(real.client.delete(`${prefix}-${String(conversationId)}`)));
 
-  for (const testCase of liveCases(open, conversationId)) {
+  // Daytona's file API resolves a link before it answers, so no entry can be
+  // reported as a link and `noFollow` is refused as unsupported (see the
+  // adapter's `unsupportedNoFollow`); the symlink cases cannot run here.
+  for (const testCase of liveCases(open, conversationId, { symlinks: false })) {
     // oxlint-disable-next-line ai-guard/no-assertionless-test -- the shared conformance case owns its assertions.
     it(testCase.name, () => testCase.run());
   }

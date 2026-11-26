@@ -31,6 +31,7 @@ import {
   dirnameOf,
   failureOf,
   isAborted,
+  isSpawnFailure,
   joinPath,
   memoizeOpen,
   normalizePath,
@@ -284,13 +285,99 @@ const basename = (path: string): string => {
 const quote = (value: string): string =>
   /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 
-const fileKind = (info: SandboxEntry): FileKind => {
-  if (info.isDir) return "directory";
+/** The program a command names, for a failure message that points at it. */
+const programOf = (command: SandboxCommand): string =>
+  Predicate.isString(command) ? command : `\`${Arr.join(command, " ")}\``;
 
-  // Daytona reports Go's `os.FileMode.String()`, whose type character is `L`
-  // for a symbolic link. `l` covers a POSIX-style mode from another daemon.
-  return info.mode.startsWith("L") || info.mode.startsWith("l") ? "symlink" : "file";
+/**
+ * Daytona's session log frames output by line: a stream that ends without a
+ * newline is delivered with one, so `printf a` and `printf 'a\n'` arrive
+ * identically. Each stream therefore ends with a per-command marker, and the
+ * adapter strips the marker with the framing newline — the bytes before it are
+ * exactly what the command wrote.
+ */
+interface OutputMarks {
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+const marksOf = (): OutputMarks => {
+  // oxlint-disable-next-line effecttsgo/crypto-random-uuid -- the mark is minted at the promise boundary, before Effect's runtime is entered; it only has to be unlikely to appear in a command's own output.
+  const nonce = globalThis.crypto.randomUUID().replaceAll("-", "");
+
+  return { stdout: `__pi_out_${nonce}__`, stderr: `__pi_err_${nonce}__` };
 };
+
+/** The command, wrapped so each stream ends with its mark and the exit code survives. */
+const markedCommand = (command: SandboxCommand, marks: OutputMarks): string => {
+  const line = Predicate.isString(command) ? command : Arr.join(Arr.map(command, quote), " ");
+
+  return `sh -c ${quote(
+    `${line}; __pi_status=$?; printf %s ${quote(marks.stdout)}; printf %s ${quote(marks.stderr)} >&2; exit $__pi_status`,
+  )}`;
+};
+
+/**
+ * One stream's marker stripper: it holds back what could still be the mark (plus
+ * the framing newline) and forwards everything older as it arrives.
+ */
+const markedStream = (mark: string, emit: (chunk: SandboxEnvOutput) => void) => {
+  const held = mark.length + 1;
+  let pending: Uint8Array = new Uint8Array(0);
+
+  return {
+    push: (chunk: SandboxEnvOutput) => {
+      if (chunk.data.length === 0) return;
+
+      pending = concatBytes([pending, chunk.data]);
+
+      if (pending.length <= held) return;
+
+      const cut = pending.length - held;
+
+      emit({ fd: chunk.fd, data: pending.slice(0, cut) });
+
+      pending = pending.slice(cut);
+    },
+    finish: (fd: SandboxEnvOutput["fd"]) => {
+      const tail = decodeText(pending);
+
+      const at = tail.endsWith(mark)
+        ? tail.length - mark.length
+        : tail.endsWith(`${mark}\n`)
+          ? tail.length - mark.length - 1
+          : tail.length;
+
+      const rest = pending.slice(0, at);
+
+      pending = new Uint8Array(0);
+
+      if (rest.length > 0) emit({ fd, data: rest });
+    },
+  };
+};
+
+/** Both streams of one command, sharing the caller's `onChunk`. */
+const markedOutput = (marks: OutputMarks, onChunk: (chunk: SandboxEnvOutput) => void) => {
+  const stdout = markedStream(marks.stdout, onChunk);
+  const stderr = markedStream(marks.stderr, onChunk);
+
+  return {
+    push: (chunk: SandboxEnvOutput) => {
+      const stream = chunk.fd === "stdout" ? stdout : stderr;
+
+      stream.push(chunk);
+    },
+    finish: () => {
+      stdout.finish("stdout");
+      stderr.finish("stderr");
+    },
+  };
+};
+
+// Daytona's file API resolves a link before it answers, so an entry is never
+// reported as one; `unsupportedNoFollow` carries the consequence for readers.
+const fileKind = (info: SandboxEntry): FileKind => (info.isDir ? "directory" : "file");
 
 const toFileInfo = (info: SandboxEntry, path: string): FileInfo => {
   const mtime = Date.parse(info.modifiedAt);
@@ -825,6 +912,54 @@ const providerOf = (
     return fileOfShell(result, "mktemp -d");
   };
 
+  const moveCommand = async (
+    source: string,
+    destination: string,
+    context: Context,
+  ): Promise<
+    | { readonly kind: "conflict" }
+    | { readonly kind: "result"; readonly result: Result<void, FileError> }
+  > => {
+    try {
+      await run(sandbox.fs.moveFile({ source, destination }), context);
+
+      return { kind: "result", result: ok(undefined) };
+    } catch (cause) {
+      return Predicate.isTagged(cause, "Conflict")
+        ? { kind: "conflict" }
+        : { kind: "result", result: fileFailedWith<void>(cause, context, destination) };
+    }
+  };
+
+  /**
+   * POSIX rename replaces its destination; Daytona's move refuses one that
+   * already exists. A conflict is the only failure that proves the source is
+   * still there to move, so it is the only one that clears the destination.
+   */
+  const moveOver = async (
+    source: string,
+    destination: string,
+    context: Context,
+  ): Promise<Result<void, FileError>> => {
+    const first = await moveCommand(source, destination, context);
+
+    if (first.kind !== "conflict") return first.result;
+
+    const cleared = await file(
+      destination,
+      context,
+      sandbox.fs.deleteFile({ path: destination, recursive: true }),
+    );
+
+    if (!cleared.ok) return cleared;
+
+    const retried = await moveCommand(source, destination, context);
+
+    return retried.kind === "conflict"
+      ? err(new FileError("invalid", "conflict: destination already exists", destination))
+      : retried.result;
+  };
+
   const runCommand = async (
     command: SandboxCommand,
     settings: {
@@ -839,11 +974,14 @@ const providerOf = (
   ): Promise<Result<{ readonly exitCode: number }, ExecutionError>> => {
     if (isAborted(context)) return err(new ExecutionError("aborted", "aborted"));
 
+    const marks = marksOf();
+    const output = markedOutput(marks, settings.onChunk);
+
     try {
       const child = await run(
         Effect.scoped(
           sandbox.start(
-            command,
+            markedCommand(command, marks),
             settings.env === undefined
               ? { cwd: settings.cwd }
               : { cwd: settings.cwd, env: settings.env },
@@ -852,12 +990,29 @@ const providerOf = (
         context,
       );
 
-      return await driveChild(run, child, {
+      const settled = await driveChild(run, child, {
         callContext: context,
         timeout: settings.timeout,
-        onChunk: settings.onChunk,
+        onChunk: output.push,
       });
+
+      output.finish();
+
+      if (!settled.ok) return settled;
+
+      // Daytona runs the command under `sh -c exec`, which reports a program it
+      // could not find as exit 127 — the exit a command cannot choose.
+      return isSpawnFailure(settled.value.exitCode)
+        ? err(
+            new ExecutionError(
+              "spawn_error",
+              `The sandbox could not start ${programOf(command)}: exit status 127`,
+            ),
+          )
+        : settled;
     } catch (cause) {
+      output.finish();
+
       if (isAborted(context)) {
         return err(new ExecutionError("aborted", "aborted"));
       }
@@ -876,6 +1031,8 @@ const providerOf = (
     platform: "Daytona",
     unsupportedInheritEnv:
       "A Daytona sandbox always starts a command from its image's environment, so `inheritEnv: false` cannot be honored. Fix: pass `inheritEnv: true` (the default) and set the variables you need with `env`.",
+    unsupportedNoFollow:
+      'A Daytona sandbox cannot refuse a symbolic link. Its file API resolves a link before it reports the path, so a link and its target are the same entry, and asking the sandbox itself costs a session per stat. Fix: open the path without `noFollow`, or run `exec(["test", "-L", path])` first and skip the link yourself.',
     resolve: (path, cwd) => resolvePath(path, { home, cwd, mode: "relative", fileUrls: true }),
     readBytes,
     writeBytes,
@@ -887,11 +1044,7 @@ const providerOf = (
       return removed.ok ? ok(undefined) : removed;
     },
     makeDir,
-    move: async (source, destination, context) => {
-      const moved = await file(destination, context, sandbox.fs.moveFile({ source, destination }));
-
-      return moved.ok ? ok(undefined) : moved;
-    },
+    move: moveOver,
     tempDir: tempDirPath,
     tempFile: tempPath,
     watch: (targets, onChange, context) =>

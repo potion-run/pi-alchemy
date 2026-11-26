@@ -401,6 +401,40 @@ describe("E2B envOf", () => {
     }).pipe(Effect.provide(TestRuntime)),
   );
 
+  it.effect("reads envd's non-zero exit as a status, and only 127 as a failed spawn", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      fake.manual.value = true;
+      const env = yield* builtFor(fake.client, alice);
+
+      const started = fake.starts.length;
+      const exitThree = env.exec(["sh", "-c", "exit 3"], undefined, BACKGROUND_CONTEXT);
+      const three = fake.starts[started];
+
+      if (three === undefined) throw new Error("expected a started command");
+
+      three.end({ exitCode: 3, stdout: "", stderr: "", error: "exit status 3" });
+
+      const normal = yield* Effect.promise(() => exitThree);
+      const missing = env.exec(["pi-durable-missing"], undefined, BACKGROUND_CONTEXT);
+      const absent = fake.starts[started + 1];
+
+      if (absent === undefined) throw new Error("expected a started command");
+
+      absent.end({ exitCode: 127, stdout: "", stderr: "", error: "exit status 127" });
+
+      const never = yield* Effect.promise(() => missing);
+
+      expect(normal).toStrictEqual({ ok: true, value: { exitCode: 3 } });
+      expect(never.ok).toBe(false);
+
+      if (never.ok) throw new Error("expected a spawn failure");
+
+      expect(never.error.code).toBe("spawn_error");
+      expect(never.error.message).toBe("exit status 127");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
   it.effect("reads back what it writes, and reports a missing file as not_found", () =>
     Effect.gen(function* () {
       const fake = makeFakeE2B();
@@ -531,228 +565,7 @@ describe("E2B envOf", () => {
     }).pipe(Effect.provide(TestRuntime)),
   );
 
-  it.live("watches files with E2B's native watch and stops delivering after stop", () =>
-    Effect.gen(function* () {
-      const fake = makeFakeE2B();
-      const env = yield* builtFor(fake.client, alice);
-      const changes: FileChange[] = [];
-
-      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
-
-      const watched = yield* Effect.promise(() =>
-        env.watch(
-          [
-            {
-              path: "notes",
-              recursive: true,
-              exclude: { hidden: true, names: ["node_modules"] },
-            },
-          ],
-          (change) => changes.push(change),
-          BACKGROUND_CONTEXT,
-        ),
-      );
-
-      if (!watched.ok) throw new Error("expected the watch to start");
-
-      expect(watched.value.mode).toBe("native");
-
-      const watch = fake.watches[0];
-
-      if (watch === undefined) throw new Error("expected a files.watch call");
-
-      expect(watch.path).toBe("/home/user/notes");
-      expect(watch.recursive).toBe(true);
-
-      // oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literals; importing the peer's event classes would pull the platform package into the fake.
-      watch.emit({ _tag: "Start" });
-      watch.emit({ _tag: "Filesystem", name: "a.txt" });
-      watch.emit({ _tag: "Filesystem", name: ".draft" });
-      watch.emit({ _tag: "Filesystem", name: "node_modules/dep.js" });
-      watch.emit({ _tag: "KeepAlive" });
-      // oxlint-enable anti-slop-effect/no-manual-tagged-construction
-
-      yield* Effect.sleep("10 millis");
-
-      expect(changes).toStrictEqual([{ kind: "paths", paths: ["/home/user/notes/a.txt"] }]);
-
-      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
-      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
-
-      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal after the watcher stops.
-      watch.emit({ _tag: "Filesystem", name: "b.txt" });
-
-      yield* Effect.sleep("10 millis");
-
-      expect(changes).toStrictEqual([{ kind: "paths", paths: ["/home/user/notes/a.txt"] }]);
-    }).pipe(Effect.provide(TestRuntime)),
-  );
-
-  it.live("stops the whole watch group on the first stream failure", () =>
-    Effect.gen(function* () {
-      const fake = makeFakeE2B();
-      const env = yield* builtFor(fake.client, alice);
-      const changes: FileChange[] = [];
-
-      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
-      yield* Effect.promise(() => env.createDir("other", undefined, BACKGROUND_CONTEXT));
-
-      const watched = yield* Effect.promise(() =>
-        env.watch(
-          [
-            { path: "notes", recursive: true },
-            { path: "other", recursive: true },
-          ],
-          (change) => changes.push(change),
-          BACKGROUND_CONTEXT,
-        ),
-      );
-
-      if (!watched.ok) throw new Error("expected the watch to start");
-
-      const [first, second] = fake.watches;
-
-      if (first === undefined || second === undefined) {
-        throw new Error("expected two files.watch calls");
-      }
-
-      first.fail(sandboxFailure("/home/user/notes"));
-
-      yield* Effect.sleep("20 millis");
-
-      expect(changes).toHaveLength(1);
-
-      const failed = changes[0];
-
-      if (failed === undefined || failed.kind !== "failed") {
-        throw new Error("expected one failed change");
-      }
-
-      expect(failed.error.code).toBe("not_found");
-
-      // oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literals after the group has failed.
-      second.emit({ _tag: "Filesystem", name: "late.txt" });
-      // oxlint-enable anti-slop-effect/no-manual-tagged-construction
-      second.fail(sandboxFailure("/home/user/other"));
-
-      yield* Effect.sleep("20 millis");
-
-      expect(changes).toHaveLength(1);
-
-      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
-      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
-
-      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal after stop.
-      second.emit({ _tag: "Filesystem", name: "after-stop.txt" });
-
-      yield* Effect.sleep("10 millis");
-
-      expect(changes).toHaveLength(1);
-    }).pipe(Effect.provide(TestRuntime)),
-  );
-
-  it.live("does not report a watcher before its stream has started", () =>
-    Effect.gen(function* () {
-      const fake = makeFakeE2B();
-      fake.manualWatch.value = true;
-      const env = yield* builtFor(fake.client, alice);
-
-      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
-
-      let settled = false;
-
-      const watching = env
-        .watch([{ path: "notes", recursive: true }], () => undefined, BACKGROUND_CONTEXT)
-        .then((result) => {
-          settled = true;
-
-          return result;
-        });
-
-      yield* Effect.sleep("20 millis");
-
-      expect(settled).toBe(false);
-
-      const watch = fake.watches[0];
-
-      if (watch === undefined) throw new Error("expected a files.watch call");
-
-      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
-      watch.emit({ _tag: "Start" });
-
-      const watched = yield* Effect.promise(() => watching);
-
-      expect(watched.ok).toBe(true);
-
-      if (!watched.ok) return;
-
-      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
-    }).pipe(Effect.provide(TestRuntime)),
-  );
-
-  it.live("returns the failure instead of a watcher when the stream fails before it starts", () =>
-    Effect.gen(function* () {
-      const fake = makeFakeE2B();
-      fake.manualWatch.value = true;
-      const env = yield* builtFor(fake.client, alice);
-
-      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
-
-      const watching = env.watch(
-        [{ path: "notes", recursive: true }],
-        () => undefined,
-        BACKGROUND_CONTEXT,
-      );
-
-      yield* Effect.sleep("20 millis");
-
-      const watch = fake.watches[0];
-
-      if (watch === undefined) throw new Error("expected a files.watch call");
-
-      watch.fail(sandboxFailure("/home/user/notes"));
-
-      const watched = yield* Effect.promise(() => watching);
-
-      if (watched.ok) throw new Error("expected the watch to fail to start");
-
-      expect(watched.error.code).toBe("not_found");
-    }).pipe(Effect.provide(TestRuntime)),
-  );
-
-  it.live("returns the startup failure when the stream fails right after its first event", () =>
-    Effect.gen(function* () {
-      const fake = makeFakeE2B();
-      fake.manualWatch.value = true;
-      const env = yield* builtFor(fake.client, alice);
-
-      yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
-
-      const watching = env.watch(
-        [{ path: "notes", recursive: true }],
-        () => undefined,
-        BACKGROUND_CONTEXT,
-      );
-
-      yield* Effect.sleep("20 millis");
-
-      const watch = fake.watches[0];
-
-      if (watch === undefined) throw new Error("expected a files.watch call");
-
-      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
-      watch.emit({ _tag: "Start" });
-      watch.fail(sandboxFailure("/home/user/notes"));
-
-      const watched = yield* Effect.promise(() => watching);
-
-      if (watched.ok) throw new Error("expected the watch to fail to start");
-
-      expect(watched.error.code).toBe("not_found");
-    }).pipe(Effect.provide(TestRuntime)),
-  );
-
-  it.live("reports a failed change when the watch stream ends", () =>
+  it.live("delivers a creation through the shared poller and stops after stop", () =>
     Effect.gen(function* () {
       const fake = makeFakeE2B();
       const env = yield* builtFor(fake.client, alice);
@@ -770,24 +583,20 @@ describe("E2B envOf", () => {
 
       if (!watched.ok) throw new Error("expected the watch to start");
 
-      const watch = fake.watches[0];
+      expect(watched.value.mode).toBe("polling");
 
-      if (watch === undefined) throw new Error("expected a files.watch call");
+      yield* Effect.promise(() => env.writeFile("notes/a.txt", "one", BACKGROUND_CONTEXT));
+      yield* Effect.sleep("700 millis");
 
-      watch.end();
+      expect(changes).toStrictEqual([{ kind: "paths", paths: ["/home/user/notes/a.txt"] }]);
 
-      yield* Effect.sleep("20 millis");
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+      yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
+
+      yield* Effect.promise(() => env.writeFile("notes/b.txt", "two", BACKGROUND_CONTEXT));
+      yield* Effect.sleep("700 millis");
 
       expect(changes).toHaveLength(1);
-
-      const failed = changes[0];
-
-      if (failed === undefined || failed.kind !== "failed") {
-        throw new Error("expected a failed change");
-      }
-
-      expect(failed.error.code).toBe("unknown");
-      expect(failed.error.message).toContain("ended");
     }).pipe(Effect.provide(TestRuntime)),
   );
 
@@ -796,7 +605,6 @@ describe("E2B envOf", () => {
       const fake = makeFakeE2B();
       const env = yield* builtFor(fake.client, alice);
       const changes: FileChange[] = [];
-      let threw = false;
 
       yield* Effect.promise(() => env.createDir("notes", undefined, BACKGROUND_CONTEXT));
 
@@ -804,13 +612,9 @@ describe("E2B envOf", () => {
         env.watch(
           [{ path: "notes", recursive: true }],
           (change) => {
-            if (change.kind === "paths" && !threw) {
-              threw = true;
-
-              throw new Error("boom");
-            }
-
             changes.push(change);
+
+            if (change.kind === "paths") throw new Error("boom");
           },
           BACKGROUND_CONTEXT,
         ),
@@ -818,19 +622,12 @@ describe("E2B envOf", () => {
 
       if (!watched.ok) throw new Error("expected the watch to start");
 
-      const watch = fake.watches[0];
+      yield* Effect.promise(() => env.writeFile("notes/a.txt", "one", BACKGROUND_CONTEXT));
+      yield* Effect.sleep("700 millis");
 
-      if (watch === undefined) throw new Error("expected a files.watch call");
+      expect(changes).toHaveLength(2);
 
-      // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
-      watch.emit({ _tag: "Filesystem", name: "a.txt" });
-
-      yield* Effect.sleep("20 millis");
-
-      expect(threw).toBe(true);
-      expect(changes).toHaveLength(1);
-
-      const failed = changes[0];
+      const failed = changes[1];
 
       if (failed === undefined || failed.kind !== "failed") {
         throw new Error("expected a failed change");

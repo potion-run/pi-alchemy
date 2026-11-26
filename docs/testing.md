@@ -156,3 +156,15 @@ reference when you need to prove crash recovery.
 adapters against real E2B and Daytona sandboxes and is skipped without
 `E2B_API_KEY` / `DAYTONA_API_KEY`. There is no emulator; do not fake one into
 the default suite.
+
+`E2B_TEMPLATE` names the template alias (default `base`) and `E2B_TEMPLATE_ID`
+names one by id, which skips the alias lookup a key may not be allowed to make.
+
+The live suite runs the shared conformance contract, so a provider that cannot
+express a case says so instead of passing it quietly. Daytona resolves a
+symbolic link before its file API answers, so no entry can be reported as a link
+and `openBinaryReader(…, { noFollow: true })` answers `not_supported`; the Daytona
+suite drops the symlink cases (`liveCases(open, id, { symlinks: false })`) and the
+adapter's `unsupportedNoFollow` states why. E2B and Daytona also both report a
+program they could not start as exit 127, which is the one status the adapters
+read as `spawn_error`.

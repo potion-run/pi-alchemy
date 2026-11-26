@@ -3,7 +3,17 @@
 // oxlint-disable effecttsgo/prefer-effect-array -- the fake's request handling is plain array work, as in the adapter.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -61,8 +71,18 @@ class FakeBadRequest extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
+/** The daemon's answer to a move whose destination already exists. */
+class FakeConflict extends Schema.TaggedError<FakeConflict, { readonly brand: unique symbol }>()(
+  "Conflict",
+  {
+    message: Schema.String,
+  },
+) {}
+
 const faultOf = (cause: unknown): SandboxFault => {
   const message = Predicate.isError(cause) ? cause.message : "the fake sandbox failed";
+
+  if (Predicate.isTagged(cause, "Conflict")) return FakeConflict.make({ message });
 
   const code =
     Predicate.isError(cause) && Predicate.hasProperty(cause, "code") ? cause.code : undefined;
@@ -72,6 +92,12 @@ const faultOf = (cause: unknown): SandboxFault => {
 
 const quote = (value: string): string =>
   /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+
+const exists = (path: string): Promise<boolean> =>
+  lstat(path).then(
+    () => true,
+    () => false,
+  );
 
 const entryOf = (path: string): Promise<SandboxEntry> =>
   lstat(path).then((info) => ({
@@ -202,8 +228,18 @@ const makeHandle = (sandbox: FakeSandbox): SandboxHandle => {
             () => ({}),
           ),
         ),
+      // The daemon refuses to replace an existing destination; the adapter
+      // clears it and moves again, as POSIX rename does.
       moveFile: (input): Effect.Effect<SandboxAck, SandboxFault> =>
-        attempt(() => rename(resolve(input.source), resolve(input.destination)).then(() => ({}))),
+        attempt(() => {
+          const destination = resolve(input.destination);
+
+          return exists(destination).then((taken) => {
+            if (taken) throw FakeConflict.make({ message: "conflict: destination already exists" });
+
+            return rename(resolve(input.source), destination).then(() => ({}));
+          });
+        }),
     },
   };
 };
@@ -321,6 +357,138 @@ describe("Daytona envOf", () => {
 
         expect(executed).toStrictEqual({ ok: true, value: { exitCode: 0 } });
         expect(collected.join("")).toBe("hello");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("keeps a command's last byte, where the session log would add one", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        const collect = (script: string) =>
+          Effect.gen(function* () {
+            const collected: string[] = [];
+
+            const ran = yield* Effect.promise(() =>
+              environment.exec(
+                ["sh", "-c", script],
+                { onOutput: (text) => collected.push(text) },
+                BACKGROUND_CONTEXT,
+              ),
+            );
+
+            expect(ran).toStrictEqual({ ok: true, value: { exitCode: 0 } });
+
+            return collected.join("");
+          });
+
+        const bare = yield* collect("printf a");
+
+        expect(bare).toBe("a");
+
+        const own = yield* collect("printf 'a\\n'");
+
+        expect(own).toBe("a\n");
+
+        const echoed = yield* collect("echo b");
+
+        expect(echoed).toBe("b\n");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("refuses noFollow rather than following a link it cannot see", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        yield* Effect.promise(() =>
+          writeFile(join(environment.cwd, "target.txt"), "target").then(() =>
+            symlink(join(environment.cwd, "target.txt"), join(environment.cwd, "link.txt")),
+          ),
+        );
+
+        const refused = yield* Effect.promise(() =>
+          environment.openBinaryReader("link.txt", { noFollow: true }, BACKGROUND_CONTEXT),
+        );
+
+        expect(refused.ok).toBe(false);
+
+        if (refused.ok) throw new Error("expected noFollow to be refused");
+
+        expect(refused.error.code).toBe("not_supported");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("reports a program the sandbox could not find as a spawn error", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const missing = yield* Effect.promise(() =>
+          present(opened).exec(
+            ["pi-durable-conformance-missing-program"],
+            undefined,
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        expect(missing.ok).toBe(false);
+
+        if (missing.ok) throw new Error("expected a spawn failure");
+
+        expect(missing.error.code).toBe("spawn_error");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("replaces what a rename lands on, as POSIX does", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const environment = present(opened);
+
+        yield* Effect.promise(() => environment.writeFile("one.txt", "one", BACKGROUND_CONTEXT));
+        yield* Effect.promise(() => environment.writeFile("two.txt", "two", BACKGROUND_CONTEXT));
+
+        const moved = yield* Effect.promise(() =>
+          environment.renameFile("one.txt", "two.txt", BACKGROUND_CONTEXT),
+        );
+
+        expect(moved.ok).toBe(true);
+
+        const replaced = yield* Effect.promise(() =>
+          environment.readTextFile("two.txt", BACKGROUND_CONTEXT),
+        );
+
+        expect(replaced).toStrictEqual({ ok: true, value: "one" });
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );
@@ -968,7 +1136,10 @@ describe("Daytona envOf", () => {
   const conformanceCases = Arr.filter(
     createEnvConformance({
       assertions: createExpectAssertions(expect),
-      symlinks: true,
+      // The daemon resolves a link before it reports the path, so no entry can
+      // name one and `noFollow` is refused as unsupported; the symlink cases
+      // cannot run against this adapter.
+      symlinks: false,
       listFiles: true,
       withEnv: (use) =>
         Effect.runPromise(

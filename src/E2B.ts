@@ -8,7 +8,6 @@ import {
   ExecutionError,
   FileError,
   ok,
-  toError,
   type ExecutionEnv,
   type FileChange,
   type FileErrorCode,
@@ -22,26 +21,20 @@ import { RuntimeContext } from "alchemy/RuntimeContext";
 import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
-import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as S from "effect/String";
 import { SandboxEnvError } from "./Errors.ts";
 import {
   abortedResult,
-  dirnameOf,
   failureOf,
   isAborted,
-  isExcluded,
+  isSpawnFailure,
   joinPath,
-  pathUnder,
-  relativeTo,
   resolvePath,
   sandboxEnvError,
   memoizeOpen,
@@ -301,104 +294,14 @@ const startOptionsOf = (
   env: Readonly<Record<string, string>> | undefined,
 ): SandboxStartOptions => (env === undefined ? { cwd } : { cwd, env });
 
-type WatchMatch = "direct" | "exact" | "subtree";
-
-interface WatchPlan {
-  readonly base: string;
-  readonly root: string;
-  readonly recursive: boolean;
-  readonly match: WatchMatch;
-  readonly exclude?: WatchTarget["exclude"];
-}
-
-/** The absolute path a watch event reports, or `undefined` when its target does not cover it. */
-const watchPathOf = (plan: WatchPlan, event: SandboxWatchEvent): string | undefined => {
-  if (event.name === undefined) return undefined;
-
-  const changed = event.name === "" ? plan.root : pathUnder(plan.root, event.name);
-  const relative = relativeTo(plan.base, changed);
-
-  if (relative === undefined) return undefined;
-
-  if (plan.match === "exact" && relative !== "") return undefined;
-
-  if (plan.match === "direct" && S.includes("/")(relative)) return undefined;
-
-  return isExcluded(relative, plan.exclude) ? undefined : changed;
-};
-
-const watchPlanFor = async (
-  target: WatchTarget,
-  base: string,
-  statFile: (path: string, context: PiContext) => Promise<Result<FileInfo, FileError>>,
-  context: PiContext,
-): Promise<Result<WatchPlan, FileError>> => {
-  const stat = await statFile(base, context);
-
-  if (stat.ok) {
-    if (stat.value.kind === "directory") {
-      return ok({
-        base,
-        root: base,
-        recursive: target.recursive === true,
-        match: target.recursive === true ? "subtree" : "direct",
-        exclude: target.exclude,
-      });
-    }
-
-    return ok({
-      base,
-      root: dirnameOf(base),
-      recursive: false,
-      match: "exact",
-      exclude: target.exclude,
-    });
-  }
-
-  if (stat.error.code !== "not_found") return stat;
-
-  // A missing target may be created with its ancestors in one write, so watch
-  // the nearest existing ancestor and filter events back to the target.
-  let ancestor = dirnameOf(base);
-
-  for (;;) {
-    const parentStat = await statFile(ancestor, context);
-
-    if (parentStat.ok) {
-      if (parentStat.value.kind === "directory") break;
-    } else if (parentStat.error.code !== "not_found") {
-      return parentStat;
-    }
-
-    const parent = dirnameOf(ancestor);
-
-    if (parent === ancestor) break;
-
-    ancestor = parent;
-  }
-
-  return ok({
-    base,
-    root: ancestor,
-    recursive: true,
-    match: target.recursive === true ? "subtree" : "exact",
-    exclude: target.exclude,
-  });
-};
-
-/** The open E2B handles a sandbox environment's provider uses. */
-type SandboxFork = <A, E>(effect: Effect.Effect<A, E, RuntimeContext>) => Fiber.Fiber<A, E>;
-
 /**
  * The E2B provider for the shared `ExecutionEnv`: file primitives over
- * `sandbox.files`, the native watch stream with its polling fallback, and one
- * process start.
+ * `sandbox.files`, the shared polling watcher, and one process start.
  */
 const providerOf = (
   sandbox: SandboxHandle,
   home: string,
   run: SandboxRunExit<RuntimeContext>,
-  fork: SandboxFork,
 ): SandboxEnvironmentProvider => {
   const file = async <A>(
     effect: Effect.Effect<A, SandboxFailure, RuntimeContext>,
@@ -478,148 +381,16 @@ const providerOf = (
     return written.ok ? ok(path) : err(written.error);
   };
 
+  // envd's native watch is bound to the inode it opened, so it goes silent when
+  // a target's parent is renamed away and the path is recreated. The shared
+  // poller re-reads the path itself and survives that, which is what the
+  // conformance contract requires; E2B peers with Daytona on one implementation.
   const watch = async (
     targets: ReadonlyArray<WatchTarget>,
     onChange: (change: FileChange) => void,
     context: PiContext,
-  ): Promise<Result<FileWatcher, FileError>> => {
-    const stats = await Promise.all(Arr.map(targets, (target) => statFile(target.path, context)));
-
-    for (const stat of stats) {
-      if (!stat.ok && stat.error.code !== "not_found") return stat;
-    }
-
-    if (Arr.some(stats, (stat) => stat.ok && stat.value.kind === "symlink")) {
-      return pollWatcherOf({ stat: statFile, list, read: readBytes }, targets, onChange, context);
-    }
-
-    const plans: WatchPlan[] = [];
-
-    for (const target of targets) {
-      const plan = await watchPlanFor(target, target.path, statFile, context);
-
-      if (!plan.ok) return plan;
-
-      plans.push(plan.value);
-    }
-
-    const base = plans[0]?.base ?? "/";
-    const started = Arr.map(plans, () => Deferred.makeUnsafe<void, FileError>());
-    let active = true;
-    let ready = false;
-    let stopped: FileError | undefined;
-    let fibers: ReadonlyArray<Fiber.Fiber<void, never>> = [];
-
-    const halt = async () => {
-      active = false;
-
-      await run(Fiber.interruptAll(fibers));
-    };
-
-    const reach = (index: number, outcome: Effect.Effect<void, FileError>) => {
-      const deferred = started[index];
-
-      if (deferred !== undefined) Deferred.doneUnsafe(deferred, outcome);
-    };
-
-    const stop = (error: FileError) => {
-      if (!active) return;
-
-      active = false;
-      stopped = error;
-
-      if (ready) {
-        try {
-          onChange({ kind: "failed", error });
-        } catch {
-          // A callback that threw on a path cannot be handed the failure that stopped it.
-        }
-      }
-
-      void halt();
-    };
-
-    const notify = (change: FileChange, plan: WatchPlan) => {
-      if (!active) return;
-
-      try {
-        onChange(change);
-      } catch (error) {
-        stop(new FileError("unknown", toError(error).message, plan.base));
-      }
-    };
-
-    fibers = Arr.map(plans, (plan, index) =>
-      fork(
-        sandbox.files.watch(plan.root, { recursive: plan.recursive }).pipe(
-          Stream.runForEach((event) =>
-            Effect.sync(() => {
-              reach(index, Effect.void);
-
-              if (!active || !Predicate.isTagged(event, "Filesystem")) return;
-
-              const changed = watchPathOf(plan, event);
-
-              if (changed === undefined) return;
-
-              notify({ kind: "paths", paths: [changed] }, plan);
-            }),
-          ),
-          Effect.match({
-            onFailure: (failure) => {
-              const error = new FileError(fileCodeOf(failure), messageOf(failure), plan.base);
-
-              reach(index, Effect.fail(error));
-              stop(error);
-            },
-            onSuccess: () => {
-              const error = new FileError(
-                "unknown",
-                "The E2B watch stream ended; the sandbox no longer reports file changes",
-                plan.base,
-              );
-
-              reach(index, Effect.fail(error));
-              stop(error);
-            },
-          }),
-        ),
-      ),
-    );
-
-    if (!active) void halt();
-
-    const startup = await run(
-      Effect.forEach(started, (deferred) => Deferred.await(deferred), {
-        concurrency: Math.max(plans.length, 1),
-      }),
-      { signal: context.abortSignal },
-    );
-
-    if (Exit.isFailure(startup)) {
-      void halt();
-
-      const failure = Option.getOrUndefined(startup.cause.pipe(failureOf<FileError>));
-
-      if (failure !== undefined) return err(failure);
-
-      return err(
-        isAborted(context)
-          ? new FileError("aborted", "aborted", base)
-          : new FileError("unknown", "The watch stream failed before it started", base),
-      );
-    }
-
-    if (!active) {
-      return err(
-        stopped ?? new FileError("unknown", "The watch stream failed before it started", base),
-      );
-    }
-
-    ready = true;
-
-    return ok({ mode: "native", stop: halt });
-  };
+  ): Promise<Result<FileWatcher, FileError>> =>
+    await pollWatcherOf({ stat: statFile, list, read: readBytes }, targets, onChange, context);
 
   const runCommand = async (
     command: SandboxCommand,
@@ -671,8 +442,15 @@ const providerOf = (
 
     const result = exit.value.value;
 
-    if (result.error !== undefined && result.error !== "") {
-      return err(new ExecutionError("spawn_error", result.error));
+    // envd fills `error` with Go's `ExitError` text for every non-zero exit, so
+    // the text cannot stand in for a failure to start — the status can.
+    if (isSpawnFailure(result.exitCode)) {
+      return err(
+        new ExecutionError(
+          "spawn_error",
+          result.error === undefined || result.error === "" ? "exit status 127" : result.error,
+        ),
+      );
     }
 
     return ok({ exitCode: result.exitCode });
@@ -734,7 +512,6 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
 ): Effect.fn.Return<SandboxEnv, SandboxEnvError, RuntimeContext> {
   const services = yield* Effect.context<RuntimeContext>();
   const run: SandboxRunExit<RuntimeContext> = Effect.runPromiseExitWith(services);
-  const fork: SandboxFork = Effect.runForkWith(services);
   const home = options.home ?? DEFAULT_HOME;
   const create = options.create ?? {};
 
@@ -801,6 +578,6 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
       mode: "rooted",
     });
 
-    return sandboxEnvironmentOf(providerOf(sandbox, home, run, fork), { cwd });
+    return sandboxEnvironmentOf(providerOf(sandbox, home, run), { cwd });
   };
 });

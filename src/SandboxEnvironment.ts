@@ -58,6 +58,11 @@ export interface SandboxEnvironmentProvider {
   readonly platform: string;
   /** Why `inheritEnv: false` cannot be honored, as the `ExecutionError`'s message. */
   readonly unsupportedInheritEnv: string;
+  /**
+   * Why `noFollow` cannot be honored, when the platform resolves a symbolic link
+   * before it answers, so a link is indistinguishable from its target.
+   */
+  readonly unsupportedNoFollow?: string;
   /** Resolve a caller's path against the environment's current `cwd`. */
   readonly resolve: (path: string, cwd: string) => string;
 
@@ -263,6 +268,10 @@ export const sandboxEnvironmentOf = (
       const aborted = abortedResult<BinaryReader>(context, absolute);
 
       if (aborted !== undefined) return aborted;
+
+      if (options?.noFollow === true && provider.unsupportedNoFollow !== undefined) {
+        return err(new FileError("not_supported", provider.unsupportedNoFollow, absolute));
+      }
 
       const info = await provider.statFile(absolute, context);
 
