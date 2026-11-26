@@ -1,5 +1,3 @@
-import { createModels } from "@earendil-works/pi-ai/models";
-import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { createRegistry, defineExtension, defineTool, section } from "@earendil-works/pi-durable";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { obj, opt, str } from "@earendil-works/pi-schema";
@@ -11,19 +9,6 @@ import { WORKSPACE_ROOT } from "./workspace-wire.ts";
  * of truth; this reference only names one entry in it.
  */
 export const DEFAULT_MODEL = { provider: "openai", modelId: "gpt-6-luna" } as const;
-
-/**
- * The deploy-time catalog: pi-ai's OpenAI provider with no key yet. The stack
- * validates its settings while planning, and the Worker replaces it with
- * `Models.fromConfig` at runtime.
- */
-export function codingCatalog() {
-  const models = createModels();
-
-  models.setProvider(openaiProvider());
-
-  return models;
-}
 
 const listFilesTool = defineTool({
   name: "list_files",

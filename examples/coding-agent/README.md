@@ -11,16 +11,19 @@ next message resumes the same files.
 
 The seam is small:
 
-- **pi-alchemy** hosts the agent. `CloudflareAgent` declares the Durable Object
-  class, its namespace binding, and its SQLite migration inside the Worker.
-  `envOf(E2B)` turns one conversation into one sandbox, and the object serves
-  the published `AgentApi` plus a typed workspace read.
+- **pi-alchemy** hosts the agent. `CloudflareAgentPlatform` declares the Durable
+  Object class, its namespace binding, and its SQLite migration inside the
+  Worker. `AgentApi.serve` runs the published Api and its middleware in the
+  Worker, forwards the live route, and forwards the object's workspace route.
+  `envOf(E2B)` turns one conversation into one sandbox.
 - **alchemy** declares and deploys the Worker, the Foldkit site, the E2B
   template, and the model secret. There is no `wrangler.jsonc` in the deploy
   path, and no `env` type.
 - **Foldkit** is the client. `agentFoldkit(AgentApi)` turns the published calls
-  into Commands and the live read into a Subscription. Every command id comes
-  from the page's session, and every render is a pure function of one Model.
+  into Commands and the live read into a Subscription; `agentHybridClient`
+  keeps one-shot calls on HTTP and live reads on the socket. Every command id
+  comes from the page's session, and every render is a pure function of one
+  Model.
 
 > [!WARNING]
 > This demo has no authentication. A session id is the only capability: anyone
@@ -30,7 +33,7 @@ The seam is small:
 
 ```text
 src/
-  worker.ts             CloudflareAgent + E2B.CreateSandbox + envOf, and the session router
+  worker.ts             CloudflareAgentPlatform + AgentApi.serve + E2B sandbox, and the session router
   agent.ts              the platform-free definition: CodingTools + list_files + prompt section
   workspace.ts          the E2B template, autoPause environment, and typed workspace route
   workspace-listing.ts  listFiles / read over an ExecutionEnv, with the bounded walk fallback
@@ -49,11 +52,11 @@ src/
       session/          model, message, command, update, subscription, view
 ```
 
-The object is one conversation and one sandbox. The Worker names it, rewrites
-the public path to the object's route, and forwards; the object never parses a
-session id. Workspace files are an HTTP read, because they are host state, not
-conversation state. The transcript and the live run ride the session's
-hibernating WebSocket.
+The object is one conversation and one sandbox. The Worker names it, serves the
+Api and its middleware, and forwards the live and workspace routes; the object
+never parses a session id. Workspace files are an HTTP read, because they are
+host state, not conversation state. The transcript and the live run ride the
+session's hibernating WebSocket, while commands stay on HTTP.
 
 ## Run it locally
 
@@ -108,8 +111,9 @@ call with a template and a model.
 
 - [`src/worker.ts`](./src/worker.ts) — the Worker layer form. `CodingWorker.make`
   builds the model catalog, the E2B sandbox client, and the conversation's
-  environment in one init; `CloudflareAgent` declares the object; the returned
-  `fetch` admits sessions and forwards `/api/sessions/<id>/*`.
+  environment in one init; `CloudflareAgentPlatform` declares the object;
+  `AgentApi.serve` serves the Api, the live route, and app-owned workspace
+  routes under `/api/sessions/<id>/*`.
 - [`src/workspace.ts`](./src/workspace.ts) — `E2B.Template` for the image,
   `envOf` with `autoPause` so a sandbox outlives the object, and
   `workspaceResponse`, the typed read the sidebar calls.
