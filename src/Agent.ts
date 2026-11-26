@@ -138,6 +138,7 @@ export const verify = (definition: AgentDefinition): Effect.Effect<ReadonlyArray
   Models.validate({
     models: definition.config.models,
     settings: definition.config.settings,
+    agent: definition.config.agent,
   }).pipe(
     Effect.match({
       onFailure: (error): ReadonlyArray<AgentError> => [error],

@@ -40,6 +40,21 @@ describe("Models.validate", () => {
     }),
   );
 
+  it.effect("fails on an unknown conversation default model", () =>
+    Effect.gen(function* () {
+      const models = builtinModels();
+
+      const failure = yield* Models.validate({
+        models,
+        agent: { model: { provider: "anthropic", modelId: "not-a-real-model" } },
+      }).pipe(Effect.flip);
+
+      expect(failure._tag).toBe("AgentModelError");
+      expect(failure.message).toContain("anthropic/not-a-real-model");
+      expect(failure.message).toContain("Fix:");
+    }),
+  );
+
   it.effect("accepts a settings tree whose model references all resolve", () =>
     Effect.gen(function* () {
       const models = builtinModels();

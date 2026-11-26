@@ -7,6 +7,7 @@ export {
   agentApiForward,
   agentApiHandler,
   agentApiServe,
+  agentHybridClient,
   agentRemoteOf,
   agentRemoteOfClient,
   agentRemoteOfRpc,

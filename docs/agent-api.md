@@ -59,6 +59,14 @@ A defect thrown by a handler or by middleware is returned as `AgentApiError`
 with `reason: "AgentApiDefect"`, so a client only ever matches the declared
 error type.
 
+## Split calls from live reads
+
+A browser usually wants calls (`Submit`, `Entries.list`) over HTTP, where the
+Worker's middleware runs, and live reads over the session's hibernating socket.
+`agentHybridClient(http, live)` builds one typed client from `AgentApi.clientHttp`
+and `agentWebSocketClient`; a custom Api whose group adds streams passes their
+tags as the third argument.
+
 ## Call it from Effect
 
 The same surface in Effect code, with per-call headers:

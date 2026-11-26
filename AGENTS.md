@@ -229,7 +229,9 @@ has not run: `pnpm install`.
   `commandId`, which becomes the submission's durable `requestId`. A host
   mounts it as an `HttpEffect` (`AgentApi.fetch`); a Worker serves it over a
   platform namespace (`AgentApi.serve`) and a fetched client
-  (`AgentApi.clientFetcher`) reaches another rather than a raw `fetch`.
+  (`AgentApi.clientFetcher`) reaches another rather than a raw `fetch`. A browser
+  splits transports with `agentHybridClient`: calls over HTTP, live reads over
+  the socket.
 - **The agent is a domain client.** Its tools come from the domain's published
   Api (`DomainAi.toToolkit` + `Registry.fromToolkit` in process, or
   `Registry.fromRpcGroup` over a network client), expose only the calls the

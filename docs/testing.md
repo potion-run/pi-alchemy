@@ -197,7 +197,11 @@ The Rivet platform form is covered by `test/RivetPlatform.test.ts` for the
 route options and the remote stream-error envelope, by
 `test/RivetPlatform.form.test.ts` for the class Layer and pool registration, by
 `test/RivetPlatform.gateway.test.ts` for a real actor record behind a local
-fetch-RPC gateway, and by `examples/rivet-object` for the actor record itself. A
-real pool and control-plane deploy stays outside the credential-free gate; a
-fake pool can prove registration but not bundling, node connectivity, or a real
-WebSocket upgrade.
+fetch-RPC gateway, and by `examples/rivet-object` for the actor record itself.
+
+`pnpm test:deploy:rivet` is the opt-in real deployment. Set `RIVET_DEPLOY=1`
+to run it; it needs a Docker daemon, initializes a local Swarm on first use, and
+deploys a real Rivet control plane, pool, and Docker front through
+`alchemy-test`. Set `NO_DESTROY=1` to keep the scratch stack between runs. It
+covers bundling, node connectivity, and a real WebSocket handshake that the
+credential-free fakes cannot.

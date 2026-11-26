@@ -269,6 +269,43 @@ describe("Agent platform", () => {
     ),
   );
 
+  it.effect("forwards an app-owned object route", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* MemoryAgentPlatform(Assistant, {
+          ...options,
+          fetch: () => Effect.succeed(HttpServerResponse.text("workspace")),
+        });
+
+        const serve = AgentApi.serve(conversations, {
+          conversationOf: () => "demo",
+          path: "/api/agent",
+          forward: (request) =>
+            /\/api\/workspace\/files$/.test(new URL(request.url, "http://worker").pathname)
+              ? Option.some("/api/workspace/files")
+              : Option.none(),
+        });
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(
+              new Request("https://agent.test/api/sessions/demo/api/workspace/files"),
+            ),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        const body = yield* Effect.promise(() => HttpServerResponse.toWeb(response).text());
+
+        expect(response.status).toBe(200);
+        expect(body).toBe("workspace");
+      }),
+    ),
+  );
+
   it.effect("refuses a live upgrade before forwarding", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -299,6 +299,7 @@ export const agentDurableObject = <Name extends string>(
       yield* Models.validate({
         models: definition.config.models,
         settings: definition.config.settings,
+        agent: definition.config.agent,
       }).pipe(Effect.orDie);
     }
 

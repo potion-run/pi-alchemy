@@ -1,6 +1,7 @@
 import { createModels, type Models as PiModels, type Provider } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type {
+  AgentChange,
   CompactionSettings,
   HarnessOptions,
   HarnessSettings,
@@ -295,6 +296,20 @@ const referencesFromOverrides = (
       ),
   });
 
+const referencesFromAgent = (agent: Option.Option<AgentChange>): ReadonlyArray<ModelReference> =>
+  Option.match(agent, {
+    onNone: () => [],
+    onSome: (value) =>
+      Option.match(Option.fromNullishOr(value.model), {
+        onNone: () => [],
+        onSome: (model) =>
+          Option.match(Schema.decodeOption(ModelReferenceSchema)(model), {
+            onNone: () => [],
+            onSome: (reference) => [reference],
+          }),
+      }),
+  });
+
 const referencesFromSettings = (
   settings: Option.Option<HarnessSettings>,
 ): ReadonlyArray<ModelReference> =>
@@ -421,6 +436,9 @@ const lockMessage = (
 export interface ModelLockOptions {
   readonly models: HarnessOptions["models"];
   readonly settings?: HarnessOptions["settings"];
+  /** The conversation's starting agent change; its `model` is validated too. */
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- an absent `agent` is the caller's optional definition field; the lock converts it once.
+  readonly agent?: AgentChange | undefined;
 }
 
 /**
@@ -436,9 +454,11 @@ export const validate = (options: ModelLockOptions): Effect.Effect<void, AgentMo
   Effect.gen(function* () {
     const models = resolveModels(options.models);
     const settings = resolveSettings(options.settings);
+    const agent = Option.fromNullishOr(options.agent);
 
     const references = uniqueReferences(
       Arr.flatten([
+        referencesFromAgent(agent),
         referencesFromOverrides(
           Option.flatMap(settings, (value) =>
             Option.fromNullishOr(value.compaction?.modelOverrides),

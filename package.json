@@ -72,7 +72,8 @@
     "check:snippets": "tsrs -p docs/tsconfig.json",
     "test:coverage": "vitest run --coverage --config vitest.coverage.config.ts",
     "test:deploy": "vitest run --config vitest.deploy.config.ts test/deploy/Cloudflare.dev.test.ts",
-    "test:deploy:live": "vitest run --config vitest.deploy.config.ts test/deploy/Cloudflare.deploy.test.ts"
+    "test:deploy:live": "vitest run --config vitest.deploy.config.ts test/deploy/Cloudflare.deploy.test.ts",
+    "test:deploy:rivet": "alchemy-test test/deploy/Rivet.dev.test.ts --timeout 600000"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.0",
@@ -82,6 +83,7 @@
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/daytona": "2.0.0-beta.87",
+    "@alchemy.run/docker": "2.0.0-beta.87",
     "@alchemy.run/e2b": "2.0.0-beta.87",
     "@alchemy.run/rivet": "2.0.0-beta.87",
     "@alchemy.run/test": "2.0.0-beta.87",

@@ -1180,6 +1180,39 @@ export type AgentApiStreamTag = (typeof AgentApiStreamTags)[number];
 /** The calls that answer once. */
 export type AgentOneShotTag = Exclude<AgentApiTag, AgentApiStreamTag>;
 
+/**
+ * One client for an Api whose calls go over HTTP and whose live reads go over
+ * the hibernating socket, as alchemy's `protocolWebSocket` does.
+ *
+ * `http` should be built with `AgentApi.clientHttp` and `live` with
+ * `agentWebSocketClient`. A custom Api with extra stream tags passes them as
+ * `streamTags`; the default is {@link AgentApiStreamTags}.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the HTTP and live clients are the whole input; a pipeable form would pick one arbitrarily.
+export const agentHybridClient = <Rpcs extends Rpc.Any = AgentRpcs>(
+  http: AgentClient<Rpcs>,
+  live: AgentClient<Rpcs>,
+  streamTags: ReadonlyArray<string> = AgentApiStreamTags,
+): AgentClient<Rpcs> => {
+  const liveTags = new Set(streamTags);
+
+  const call = (tag: string, payload?: unknown, options?: AgentCallOptions) =>
+    (liveTags.has(tag) ? live : http)(tag as never, payload as never, options as never);
+
+  const conversation = (conversationId: number) => ({
+    ...http.conversation(conversationId),
+    watch: live.conversation(conversationId).watch,
+  });
+
+  // SAFETY: the call is the erased tag dispatcher, and every property is copied from one of the two same-shaped clients.
+  return Object.assign(call, {
+    ...http,
+    Activity: live.Activity,
+    Conversations: { list: http.Conversations.list, watch: live.Conversations.watch },
+    conversation,
+  }) as unknown as AgentClient<Rpcs>;
+};
+
 /** Every RPC the published group holds, as the constructed RPCs their schemas live on. */
 const agentRpcs = (): ReadonlyArray<Rpc.AnyWithProps> =>
   // SAFETY: the group stores constructed RPCs with their payload and success schemas; its map type only exposes `Rpc.Any`.
@@ -1853,6 +1886,15 @@ export interface AgentServeOptions extends AgentApiOptions {
   readonly authorizeUpgrade?: (
     request: HttpServerRequest.HttpServerRequest,
   ) => Effect.Effect<void, AgentApiError>;
+  /**
+   * Forward an app-owned object route (a workspace read, a presence route)
+   * instead of serving the Api. Return the object-local path, or `undefined`
+   * when the request belongs to the Api.
+   */
+  readonly forward?: (
+    request: HttpServerRequest.HttpServerRequest,
+    stub: AgentConversationStub,
+  ) => Option.Option<string>;
 }
 
 /**
@@ -2341,6 +2383,17 @@ export const agentApiServe = (
         conversationOf: options.conversationOf,
         pathOf: () => livePath,
       });
+    }
+
+    if (options.forward !== undefined) {
+      const forwardedPath = options.forward(request, stub);
+
+      if (Option.isSome(forwardedPath)) {
+        return yield* agentApiForward(conversations, {
+          conversationOf: options.conversationOf,
+          pathOf: () => forwardedPath.value,
+        });
+      }
     }
 
     const path = options.path ?? (stub.path as HttpRouter.PathInput);
