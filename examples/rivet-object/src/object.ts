@@ -1,4 +1,6 @@
 import { RivetAgentObject } from "@potion.run/pi-alchemy/RivetAgentObject";
+import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { Assistant } from "./agent.ts";
 
 /**
@@ -23,8 +25,6 @@ export const AssistantActor = RivetAgentObject(Assistant, {
       }),
     entries: () => session.agent.entries(),
   }),
-  fetch: () =>
-    Response.json({
-      ok: true,
-    }),
+  // The app's own route is alchemy's object handler: an `HttpEffect`.
+  fetch: () => Effect.succeed(HttpServerResponse.jsonUnsafe({ ok: true })),
 });

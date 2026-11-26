@@ -55,7 +55,10 @@ describe("MemoryAgentObject", () => {
         Effect.gen(function* () {
           const core = yield* MemoryAgentObject(Assistant, {
             api: { path: API_PATH },
-            fetch: (request) => Response.json({ path: new URL(request.url).pathname }),
+            fetch: (request) =>
+              Effect.succeed(
+                HttpServerResponse.jsonUnsafe({ path: new URL(request.url).pathname }),
+              ),
           });
 
           const client = yield* AgentApi.clientHttp("http://test/api/agent").pipe(

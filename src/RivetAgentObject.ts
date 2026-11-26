@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import type * as Layer from "effect/Layer";
 import { configForDefinition, type AgentDefinition } from "./Agent.ts";
+import type { HttpEffect } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import type { AgentLiveSockets, HibernatingAgentLiveOptions } from "./AgentLive.ts";
 import {
@@ -31,11 +32,11 @@ export interface RivetAgentObjectRoute {
   readonly session: AgentSession;
 }
 
-/** An app's request handler over the actor's `fetch`. */
-export type RivetAgentObjectFetch = (
-  request: Request,
-  route: RivetAgentObjectRoute,
-) => Response | Promise<Response>;
+/**
+ * An app's request handler over the actor's `fetch`, in alchemy's object-handler
+ * shape: an `HttpEffect` returning an `HttpServerResponse`.
+ */
+export type RivetAgentObjectFetch = (request: Request, route: RivetAgentObjectRoute) => HttpEffect;
 
 /** What a replaced Harness-failure handler receives. */
 export interface RivetAgentObjectHarnessClosed {

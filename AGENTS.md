@@ -229,6 +229,11 @@ has not run: `pnpm install`.
   module-scope; a hub that restores its sockets from the instance's `ctx` (after
   a hibernation wake) is built per instance and overrides `webSocket*`, calling
   `super` so the agent's live transport still sees every event.
+  An app's own routes (`AgentObjectOptions.fetch`) are an `HttpEffect` returning
+  an `HttpServerResponse`, as alchemy's object handler is: the core provides
+  `HttpServerRequest` and the request scope, answers a failure through Effect's
+  `causeResponse` boundary, and transfers a streamed body's scope to the body.
+  The platform edge converts the response to a web `Response` once.
 - **One route translation, in the Worker.** `AgentObjectApiOptions.path` and
   `HibernatingAgentLiveOptions.path` match exactly and take no parameters, so a
   Worker that names the conversation rewrites its public path

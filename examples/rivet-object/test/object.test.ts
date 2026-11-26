@@ -94,12 +94,14 @@ describe("RivetAgentObject", () => {
 
           if (actor.fetch === undefined) throw new Error("the actor served no fetch");
 
-          const response = yield* actor.fetch.pipe(
-            Effect.provideService(
-              HttpServerRequest.HttpServerRequest,
-              HttpServerRequest.fromWeb(new Request("https://agent.test/health")),
+          const response = yield* Effect.scoped(
+            actor.fetch.pipe(
+              Effect.provideService(
+                HttpServerRequest.HttpServerRequest,
+                HttpServerRequest.fromWeb(new Request("https://agent.test/health")),
+              ),
+              Effect.provideService(DurableObjectState, state),
             ),
-            Effect.provideService(DurableObjectState, state),
           );
 
           expect(response.status).toBe(200);

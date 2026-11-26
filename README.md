@@ -719,6 +719,14 @@ export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, 
     Effect.map((models) => ({ ...Assistant.config, models })),
   ),
   api: { path: "/api/agent" },
+  // The app's own routes are alchemy's object handler: an `HttpEffect` that
+  // returns an `HttpServerResponse`, with `HttpServerRequest` in context.
+  fetch: () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+
+      return HttpServerResponse.text(`The app served ${request.url}`);
+    }),
   // Optional: hibernating live reads, authorized before the socket is accepted.
   live: {
     path: "/api/agent/live",
@@ -731,6 +739,12 @@ The constructor opens the host and arms the object's single alarm; `alarm()`
 delegates to the session, and a failed Harness calls `ctx.abort` unless
 `onHarnessClosed` replaces it. A function `config: (env) => ...` is still
 accepted when the app needs a binding that is not a `Config` key.
+
+`fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
+`HttpEffect` returning an `HttpServerResponse`, with `HttpServerRequest` and the
+request scope in context, so a route yields the session's Harness calls
+directly. Its failures are answered like the Worker bridge answers them, and a
+streamed body keeps the request scope until it ends.
 
 For a class another Worker binds by identity, the agent is an ordinary alchemy
 Durable Object tag. `agentDurableObject` returns the lifecycle handlers `.make`

@@ -188,6 +188,15 @@ the example above does); the object's resolver reads that binding. A function
 `CloudflareAgentObject` imports `alchemy/Runtime` for the provider reifier, so
 install the `alchemy` optional peer next to `@alchemy.run/cloudflare`.
 
+`fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
+`HttpEffect` that returns an `HttpServerResponse`, with `HttpServerRequest` and
+the request scope in context, so a route can `yield*` the session's Harness
+calls directly (the fence above shows one). The core answers a failed handler
+the way alchemy's bridge does — an `HttpServerError`/`HttpBodyError` becomes its
+response, a defect an empty 500 — and a streamed body keeps the request scope
+until the body ends. The handler also receives the platform's web `request` and
+the open `session` as arguments.
+
 Resolving `Models.fromConfig` in a Worker's Construction phase is what makes
 alchemy bind the key while the stack plans. Resolving it inside an object
 constructor only reads the binding the Worker already declared, so the two
