@@ -164,6 +164,9 @@ const makeState = () => {
       notifyAborted();
     },
     blockConcurrencyWhile: (callback) => callback(),
+    acceptWebSocket: () => {},
+    getWebSockets: () => [],
+    waitUntil: () => {},
   };
 
   return {
@@ -480,6 +483,65 @@ describe("CloudflareAgentObject", () => {
 
       expect(ends).toStrictEqual(["failed"]);
       expect(fake.aborted).toStrictEqual([]);
+    }),
+  );
+
+  it.effect("lets an app-owned class override routes and socket hooks over the shared core", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+      const seen: string[] = [];
+
+      const socket = {
+        send: () => {},
+        close: () => {},
+        serializeAttachment: () => {},
+        deserializeAttachment: () => null,
+      };
+
+      const Base = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => ({ ...Assistant.config, registry: registry() }),
+        api: { path: "/api/agent" },
+        socketHandlers: {
+          message: () => {
+            seen.push("app:message");
+          },
+        },
+      });
+
+      class Extended extends Base {
+        readonly sawCtx: boolean;
+
+        constructor(ctx: CloudflareAgentObjectContext, bound: ObjectEnv) {
+          super(ctx, bound);
+          this.sawCtx = this.ctx === ctx;
+        }
+
+        // oxlint-disable-next-line effecttsgo/async-function -- the platform's fetch handler is promise-based; this override must return what the base class returns.
+        override async fetch(request: Request): Promise<Response> {
+          if (new URL(request.url).pathname === "/app") {
+            return Response.json({ sawCtx: this.sawCtx });
+          }
+
+          return super.fetch(request);
+        }
+      }
+
+      const object = new Extended(fake.state, env());
+
+      const app = yield* Effect.promise(() => object.fetch(new Request("https://agent.test/app")));
+      const appBody = yield* Effect.promise(() => app.json());
+
+      expect(appBody).toStrictEqual({ sawCtx: true });
+
+      const missing = yield* Effect.promise(() =>
+        object.fetch(new Request("https://agent.test/nowhere")),
+      );
+
+      expect(missing.status).toBe(404);
+
+      yield* Effect.promise(() => object.webSocketMessage(socket, "ping"));
+
+      expect(seen).toStrictEqual(["app:message"]);
     }),
   );
 });

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import { describe, expect, it } from "vitest";
 import { MemoryAgentObject } from "../../../src/MemoryAgentObject.ts";
@@ -15,14 +16,14 @@ const Assistant = Agent.define("Assistant", assistantOptions(createModels()));
 
 /** Routes the typed client's calls into the object's own fetch, as the Worker does. */
 const objectClient = (
-  fetch: (request: Request) => Effect.Effect<Response>,
+  fetch: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>,
 ): HttpClient.HttpClient =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
       const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
       const response = yield* fetch(web);
 
-      return HttpClientResponse.fromWeb(request, response);
+      return HttpClientResponse.fromWeb(request, HttpServerResponse.toWeb(response));
     }),
   );
 

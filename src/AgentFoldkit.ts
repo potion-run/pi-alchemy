@@ -238,7 +238,27 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
 };
 
-type MessageType<Rpcs extends Rpc.Any> = MessageUnion<MessageCases<Rpcs>>["Type"];
+/**
+ * The result Messages one adapted call can produce. A call's Command carries
+ * only its own pair, so an app handles what it can receive instead of the
+ * whole published surface.
+ */
+type CallResult<Rpcs extends Rpc.Any, Tags extends keyof MessageCases<Rpcs>> = MessageUnion<
+  Pick<MessageCases<Rpcs>, Tags>
+>["Type"];
+
+/** One adapted call: its args schema, and its own result pair. */
+type AdaptedCall<
+  Name extends string,
+  Rpcs extends Rpc.Any,
+  Call extends string,
+  Fields extends Schema.Struct.Fields,
+  Tags extends keyof MessageCases<Rpcs>,
+> = Command.CommandDefinitionWithArgs<
+  Call,
+  Fields,
+  Effect.Effect<CallResult<Rpcs, Tags>, never, ClientKey<Name>>
+>;
 
 // ------------------------------------------------------------ subscriptions
 
@@ -316,33 +336,43 @@ const catchReadCause =
 export interface AgentFoldkit<Name extends string, Rpcs extends Rpc.Any = AgentRpcs> {
   /** Every result Message, nested in the app's own union as `{ message: Agent.Message }`. */
   readonly Message: MessageUnion<MessageCases<Rpcs>>;
-  readonly Submit: Command.CommandDefinitionWithArgs<
+  readonly Submit: AdaptedCall<
+    Name,
+    Rpcs,
     "Submit",
     typeof SubmitArgs,
-    Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+    "SucceededSubmit" | "FailedSubmit"
   >;
-  readonly CreateConversation: Command.CommandDefinitionWithArgs<
+  readonly CreateConversation: AdaptedCall<
+    Name,
+    Rpcs,
     "CreateConversation",
     typeof CreateConversationArgs,
-    Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+    "SucceededCreateConversation" | "FailedCreateConversation"
   >;
-  readonly ForkConversation: Command.CommandDefinitionWithArgs<
+  readonly ForkConversation: AdaptedCall<
+    Name,
+    Rpcs,
     "ForkConversation",
     typeof ForkConversationArgs,
-    Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+    "SucceededForkConversation" | "FailedForkConversation"
   >;
   readonly Agent: {
-    readonly get: Command.CommandDefinitionWithArgs<
+    readonly get: AdaptedCall<
+      Name,
+      Rpcs,
       "Agent.get",
       typeof GetAgentArgs,
-      Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+      "SucceededGetAgent" | "FailedGetAgent"
     >;
   };
   readonly Conversation: {
-    readonly configure: Command.CommandDefinitionWithArgs<
+    readonly configure: AdaptedCall<
+      Name,
+      Rpcs,
       "Conversation.configure",
       typeof ConfigureConversationArgs,
-      Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+      "SucceededConfigureConversation" | "FailedConfigureConversation"
     >;
     readonly watch: <Model, Message>(
       options: ConversationWatchOptions<Model, Message, Rpcs>,
@@ -354,29 +384,37 @@ export interface AgentFoldkit<Name extends string, Rpcs extends Rpc.Any = AgentR
     >;
   };
   readonly Entries: {
-    readonly list: Command.CommandDefinitionWithArgs<
+    readonly list: AdaptedCall<
+      Name,
+      Rpcs,
       "Entries.list",
       typeof ListEntriesArgs,
-      Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+      "SucceededListEntries" | "FailedListEntries"
     >;
   };
   readonly Submission: {
-    readonly status: Command.CommandDefinitionWithArgs<
+    readonly status: AdaptedCall<
+      Name,
+      Rpcs,
       "Submission.status",
       typeof SubmissionArgs,
-      Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+      "SucceededSubmissionStatus" | "FailedSubmissionStatus"
     >;
-    readonly wait: Command.CommandDefinitionWithArgs<
+    readonly wait: AdaptedCall<
+      Name,
+      Rpcs,
       "Submission.wait",
       typeof SubmissionArgs,
-      Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+      "SucceededSubmissionWait" | "FailedSubmissionWait"
     >;
   };
   readonly Conversations: {
-    readonly list: Command.CommandDefinitionWithArgs<
+    readonly list: AdaptedCall<
+      Name,
+      Rpcs,
       "Conversations.list",
       typeof ListConversationsArgs,
-      Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+      "SucceededListConversations" | "FailedListConversations"
     >;
     readonly watch: <Model, Message>(
       options: ConversationsWatchOptions<Model, Message, Rpcs>,
@@ -446,26 +484,29 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
   const commandOf = <
     const Call extends string,
     const Fields extends Schema.Struct.Fields,
-    Succeeded extends MessageType<Rpcs>,
+    const Messages extends ReadonlyArray<Schema.Top>,
   >(
     tag: Call,
-    args: Fields,
+    call: { readonly args: Fields; readonly messages: Messages },
     run: (
       input: CommandInput<Fields>,
     ) => Generator<
       Effect.Effect<unknown, AgentClientFailure<Rpcs>, ClientKey<Name>>,
-      Succeeded,
+      Schema.Schema.Type<Messages[number]>,
       never
     >,
-    failed: (input: CommandInput<Fields>, failure: AgentFailure<Rpcs>) => MessageType<Rpcs>,
+    failed: (
+      input: CommandInput<Fields>,
+      failure: AgentFailure<Rpcs>,
+    ) => Schema.Schema.Type<Messages[number]>,
   ): Command.CommandDefinitionWithArgs<
     Call,
     Fields,
-    Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+    Effect.Effect<Schema.Schema.Type<Messages[number]>, never, ClientKey<Name>>
   > =>
     Command.define(tag, {
-      args,
-      messages: [Message],
+      args: call.args,
+      messages: call.messages,
       execute: Effect.fn(run, (effect, input) =>
         effect.pipe(
           Effect.catchCauseIf(
@@ -479,7 +520,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const Submit = commandOf(
     "Submit",
-    SubmitArgs,
+    { args: SubmitArgs, messages: [Message.SucceededSubmit, Message.FailedSubmit] },
     function* ({ conversationId, draft, commandId }) {
       const running = yield* client;
       const headers = yield* headersOf("Submit");
@@ -496,7 +537,10 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const CreateConversation = commandOf(
     "CreateConversation",
-    CreateConversationArgs,
+    {
+      args: CreateConversationArgs,
+      messages: [Message.SucceededCreateConversation, Message.FailedCreateConversation],
+    },
     function* ({ commandId }) {
       const running = yield* client;
       const headers = yield* headersOf("CreateConversation");
@@ -513,7 +557,10 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const ForkConversation = commandOf(
     "ForkConversation",
-    ForkConversationArgs,
+    {
+      args: ForkConversationArgs,
+      messages: [Message.SucceededForkConversation, Message.FailedForkConversation],
+    },
     function* ({ conversationId, entryId, commandId }) {
       const running = yield* client;
       const headers = yield* headersOf("ForkConversation");
@@ -532,7 +579,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const GetAgent = commandOf(
     "Agent.get",
-    GetAgentArgs,
+    { args: GetAgentArgs, messages: [Message.SucceededGetAgent, Message.FailedGetAgent] },
     function* ({ conversationId, requestId }) {
       const running = yield* client;
       const headers = yield* headersOf("Agent.get");
@@ -546,7 +593,10 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const ConfigureConversation = commandOf(
     "Conversation.configure",
-    ConfigureConversationArgs,
+    {
+      args: ConfigureConversationArgs,
+      messages: [Message.SucceededConfigureConversation, Message.FailedConfigureConversation],
+    },
     function* ({ conversationId, requestId, ...change }) {
       const running = yield* client;
       const headers = yield* headersOf("Conversation.configure");
@@ -562,7 +612,7 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const ListEntries = commandOf(
     "Entries.list",
-    ListEntriesArgs,
+    { args: ListEntriesArgs, messages: [Message.SucceededListEntries, Message.FailedListEntries] },
     function* ({ conversationId, requestId, ...query }) {
       const running = yield* client;
       const headers = yield* headersOf("Entries.list");
@@ -576,7 +626,10 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const SubmissionStatus = commandOf(
     "Submission.status",
-    SubmissionArgs,
+    {
+      args: SubmissionArgs,
+      messages: [Message.SucceededSubmissionStatus, Message.FailedSubmissionStatus],
+    },
     function* ({ conversationId, submissionId, requestId }) {
       const running = yield* client;
       const headers = yield* headersOf("Submission.status");
@@ -592,7 +645,10 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const SubmissionWait = commandOf(
     "Submission.wait",
-    SubmissionArgs,
+    {
+      args: SubmissionArgs,
+      messages: [Message.SucceededSubmissionWait, Message.FailedSubmissionWait],
+    },
     function* ({ conversationId, submissionId, requestId }) {
       const running = yield* client;
       const headers = yield* headersOf("Submission.wait");
@@ -608,7 +664,10 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
   const ListConversations = commandOf(
     "Conversations.list",
-    ListConversationsArgs,
+    {
+      args: ListConversationsArgs,
+      messages: [Message.SucceededListConversations, Message.FailedListConversations],
+    },
     function* ({ requestId }) {
       const running = yield* client;
       const headers = yield* headersOf("Conversations.list");

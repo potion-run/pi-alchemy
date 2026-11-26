@@ -1,7 +1,6 @@
 import { ConversationViewSchema } from "@potion.run/pi-alchemy";
 import * as Schema from "effect/Schema";
 import { defineMessageUnion } from "foldkit/message";
-import { Chat } from "../../api.ts";
 import { ConversationSummary } from "./model.ts";
 
 export const Message = defineMessageUnion({
@@ -29,7 +28,12 @@ export const Message = defineMessageUnion({
   RequestedForkConversation: { entryId: Schema.Int },
   ToggledActivity: {},
   ReceivedPresence: { conversationId: Schema.Int, usernames: Schema.Array(Schema.String) },
-  ReceivedChat: { result: Chat.Message },
+  SucceededSubmit: {},
+  FailedSubmit: { reason: Schema.String },
+  SucceededCreateConversation: { conversationId: Schema.Int },
+  FailedCreateConversation: { reason: Schema.String },
+  SucceededForkConversation: { conversationId: Schema.Int },
+  FailedForkConversation: { reason: Schema.String },
   SyncedUrl: {},
   PresenceNoted: {},
 });

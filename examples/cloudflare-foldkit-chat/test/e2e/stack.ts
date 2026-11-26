@@ -63,7 +63,7 @@ export async function setup(): Promise<void> {
         env: {
           ...process.env,
           OPENAI_API_KEY: "foldkit-e2e-key",
-          OPENAI_BASE_URL: `${emulator.url}/v1`,
+          PI_TEST_PROVIDER_BASE_URL: `${emulator.url}/v1`,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },

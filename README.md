@@ -605,6 +605,21 @@ escape hatch when the app needs the frames themselves. The stream is typechecked
 against `@earendil-works/chord` and this package; the React component needs
 `react` and `@effect/atom-react`, which this package does not install.
 
+A view only holds its window. `makeTranscriptStore` keeps every entry the client
+has seen, loads earlier history on demand, and reports the ranges a reconnect
+left missing, so a renderer never has to reason about windows:
+
+```typescript docs/snippets/agent-frames.ts#transcript
+/**
+ * A live view only holds its window. The store keeps the whole transcript the
+ * client has seen, pages earlier history on demand, and reports the ranges a
+ * reconnect left missing.
+ */
+export const transcript = makeTranscriptStore(fetchHistory);
+
+export const items = transcript.merge(1, liveView).items;
+```
+
 ### Foldkit
 
 `@potion.run/pi-alchemy/AgentFoldkit` is the agent's `@alchemy.run/domain/Foldkit`:

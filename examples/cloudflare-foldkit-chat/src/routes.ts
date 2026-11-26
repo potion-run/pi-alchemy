@@ -14,13 +14,45 @@ export const sessionAgentLivePath = (sessionId: string): string =>
 export const sessionPresencePath = (sessionId: string, username: string): string =>
   `/api/sessions/${encodeURIComponent(sessionId)}/presence?username=${encodeURIComponent(username)}`;
 
+/**
+ * The routes the `Session` object serves. They carry no session prefix: the
+ * object *is* the session, so the Worker names it and rewrites the public path
+ * before forwarding. The object never parses a session id.
+ */
+export const AGENT_PATH = "/api/agent";
+export const AGENT_LIVE_PATH = "/api/agent/live";
+export const PRESENCE_PATH = "/presence";
+
 export const SESSION_ROUTE = /^\/sessions\/([^/]+)\/?$/;
-export const AGENT_ROUTE = /^\/api\/sessions\/[^/]+\/api\/agent\/?$/;
-export const AGENT_LIVE_ROUTE = /^\/api\/sessions\/[^/]+\/api\/agent\/live\/?$/;
-export const PRESENCE_ROUTE = /^\/api\/sessions\/[^/]+\/presence\/?$/;
 
-const sessionApiRoute = /^\/api\/sessions\/([^/]+)\/(?:presence|api\/agent(?:\/live)?)\/?$/;
+const SESSION_API_ROUTE = /^\/api\/sessions\/([^/]+)((?:\/[^/]*)+)$/;
 
-/** The session an AgentApi, live-read, or presence path belongs to, or `undefined` for another path. */
-export const sessionIdFromApiPath = (pathname: string): string | undefined =>
-  sessionApiRoute.exec(pathname)?.[1];
+const OBJECT_PATHS: Readonly<Record<string, string>> = {
+  [AGENT_PATH]: AGENT_PATH,
+  [AGENT_LIVE_PATH]: AGENT_LIVE_PATH,
+  [PRESENCE_PATH]: PRESENCE_PATH,
+};
+
+/** One public session request: the session it names and the route its object serves. */
+export interface SessionRoute {
+  readonly sessionId: string;
+  readonly path: string;
+}
+
+/**
+ * The session and object-local path a public AgentApi, live-read, or presence
+ * request belongs to, or `undefined` for another path. This is the one place
+ * the public URL shape is translated, so the object stays prefix-free.
+ */
+export const sessionRouteOf = (pathname: string): SessionRoute | undefined => {
+  const match = SESSION_API_ROUTE.exec(pathname);
+  const sessionId = match?.[1];
+  // The Api client appends a trailing slash; the object's routes do not.
+  const rest = match?.[2]?.replace(/\/$/, "");
+
+  if (sessionId === undefined || rest === undefined) return undefined;
+
+  const path = OBJECT_PATHS[rest];
+
+  return path === undefined ? undefined : { sessionId, path };
+};

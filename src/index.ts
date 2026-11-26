@@ -78,6 +78,13 @@ export * as Middleware from "./Middleware.ts";
 
 export * as Transcript from "./Transcript.ts";
 
+export {
+  makeTranscriptStore,
+  type PageLoader,
+  type TranscriptGap,
+  type TranscriptStore,
+} from "./TranscriptStore.ts";
+
 export { AgentRuntime, type AgentDefinition } from "./Agent.ts";
 
 export { agentTelemetry, type AgentTelemetryOptions } from "./AgentTelemetry.ts";

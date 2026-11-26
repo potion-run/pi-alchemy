@@ -12,17 +12,14 @@ import { conversationSearchExtension, searchHistoryTool } from "./search.ts";
 import { getWeatherTool, scheduleTool } from "./tools.ts";
 
 /**
- * pi-ai's OpenAI provider; its key is resolved when a request is made. Tests
- * point `OPENAI_BASE_URL` at the emulate.dev AI server, so the same
- * production provider talks to a deterministic local responder.
+ * pi-ai's OpenAI provider, with no key yet: the Session's config reads the
+ * secret alchemy bound and points the provider at the emulator when the
+ * Workerd suite asks for it.
  */
-export function chatModels(baseUrl?: string) {
+export function chatModels() {
   const models = createModels();
-  const provider = openaiProvider();
 
-  models.setProvider(
-    baseUrl === undefined || baseUrl.length === 0 ? provider : { ...provider, baseUrl },
-  );
+  models.setProvider(openaiProvider());
 
   return models;
 }

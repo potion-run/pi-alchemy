@@ -1,6 +1,12 @@
 import type { ConversationRecord, ConversationView, TaskGraph } from "@earendil-works/pi-durable";
 import { RegistryContext, useAtomSet, useAtomValue } from "@effect/atom-react";
-import { type Accepted, type AgentFailure } from "@potion.run/pi-alchemy";
+import {
+  type Accepted,
+  type AgentFailure,
+  makeTranscriptStore,
+  type TranscriptGap,
+  type TranscriptStore,
+} from "@potion.run/pi-alchemy";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -17,11 +23,6 @@ import {
   type ConversationSnapshot,
 } from "./session-state.ts";
 import { settledAtom } from "./settled-atom.ts";
-import {
-  makeTranscriptStore,
-  type TranscriptGap,
-  type TranscriptStore,
-} from "./transcript-store.ts";
 
 const EMPTY_VIEW = Atom.make<AsyncResult.AsyncResult<ConversationView, AgentFailure>>(
   AsyncResult.initial(),

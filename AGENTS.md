@@ -63,14 +63,18 @@ prose and are not part of the fence corpus.
 proves the published tarball. A change is done when `pnpm check` and `pnpm build`
 are green. `.github/workflows/ci.yml` runs the same gate on every push and pull
 request, plus the Workerd suite, the local deploy-path suite, the seam model, the
-coverage floor, and every example. The local deploy-path suite is the only
-credential-free proof that the inline `CloudflareAgent` declaration serves real
-workerd; the examples keep `@cloudflare/vitest-plugin` where their suites inspect
-Durable Objects directly (`runInDurableObject`, eviction, alarm storage).
+coverage floor, and every example. The local deploy-path suite boots the inline
+`CloudflareAgent` declaration in local workerd through `@alchemy.run/test` with
+no credentials; `pnpm test:cloudflare` drives the app-owned classes
+(`CloudflareAgentObject`, `MemoryAgentObject`, the live socket) in Workerd, and
+the examples keep `@cloudflare/vitest-plugin` where their suites inspect Durable
+Objects directly (`runInDurableObject`, eviction, alarm storage).
 
 ## Pins
 
-Every version is exact. The checker trio moves together: `@effect/tsgo` ↔
+Every version is exact, including the declared `dependencies` and
+`devDependencies`; `peerDependencies` carry a compatible range and are the one
+deliberate exception. The checker trio moves together: `@effect/tsgo` ↔
 `tsrs` ↔ `typescript`. `@effect/tsgo` refuses a `tsrs` build it does not ship
 replacements for, so bump all three in one commit and re-run `pnpm install`.
 
@@ -91,10 +95,19 @@ has not run: `pnpm install`.
   `CloudflareAgentStub` with `cloudflareAgentFetcher`/`cloudflareAgentStub`),
   `CloudflareAgentObject.ts`, `CloudflareAgentLive.ts`, `Rivet.ts`,
   `RivetAgentObject.ts`, `RivetAgentWorker.ts`, `AgentWebSocket.ts`,
-  `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`, `AgentFoldkit.ts`. The shared object core is neutral and stays
-  in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
-  `AgentLive.ts`, `MemoryAgentObject.ts`. `AgentStory.ts` and `Transcript.ts`
-  are the test vocabulary every example uses, so they ride in the barrel too.
+  `AgentCli.ts`, `AgentMcp.ts`, `AgentHttpApi.ts`, `AgentFoldkit.ts`, and the
+  sandbox adapters `Daytona.ts`, `E2B.ts`, `SandboxEnv.ts`,
+  `SandboxListing.ts`, `SandboxWatch.ts`. The shared object core is neutral and
+  stays in the barrel: `AgentHost.ts`, `AgentSession.ts`, `AgentObject.ts`,
+  `AgentLive.ts`, `MemoryAgentObject.ts`. So do `AgentChat.ts` (the atoms
+  client), `AgentFailure.ts` (the typed failure model every client shares), and
+  `AgentTelemetry.ts`. `Protocol.ts` holds the wire schemas `AgentApi`
+  publishes, `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it
+  applies, `Models.ts` holds the catalog plus the deploy-time lock
+  (`ModelLock.ts` re-exports it for the root), and `TranscriptStore.ts`
+  (`makeTranscriptStore`) is the browser-side transcript pager both examples
+  use. `AgentStory.ts` and `Transcript.ts` are the test vocabulary every example
+  uses, so they ride in the barrel too.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
   and Daytona sandbox envs, foldkit) stay out of the barrel and ship from
@@ -124,7 +137,8 @@ has not run: `pnpm install`.
   `cloudflare-chat`, and `rivet-object`. Each has its own install, typecheck,
   and test suite; the root gate only formats them. See `examples/README.md` for
   what each proves.
-- `docs/` — the consumer testing guide and `docs/snippets/*.ts`, real modules
+- `docs/` — the consumer guides (`testing.md`, `cloudflare.md`), the layout
+  notes in `docs/upstream.md`, and `docs/snippets/*.ts`: real modules
   typechecked by `pnpm check:snippets` and rendered into the README/docs fences
   by `pnpm check:docs`; `GLOSSARY.md` is the one vocabulary.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
@@ -205,7 +219,18 @@ has not run: `pnpm install`.
 - **The host helper owns the ceremony.** `CloudflareAgentSession(state, config)`
   builds `CloudflareHost`, acquires the agent, and arms the alarm in one scoped
   effect. An app must not build the host once per request or arm a second
-  alarm.
+  alarm. `CloudflareAgentObject(definition, options)` is that ceremony plus the
+  Durable Object constructor and handlers; an app that owns its class extends
+  the returned class rather than re-assembling `agentObject`, its runtime, and
+  its scope. `socketHandlers` covers an app socket whose handlers are
+  module-scope; a hub that restores its sockets from the instance's `ctx` (after
+  a hibernation wake) is built per instance and overrides `webSocket*`, calling
+  `super` so the agent's live transport still sees every event.
+- **One route translation, in the Worker.** `AgentObjectApiOptions.path` and
+  `HibernatingAgentLiveOptions.path` match exactly and take no parameters, so a
+  Worker that names the conversation rewrites its public path
+  (`/api/sessions/<id>/api/agent` → `/api/agent`) before forwarding. The object
+  never parses a session id, and the public URL shape lives in one module.
 - **A deployed agent is declared in the Worker, not configured beside it.**
   `CloudflareAgent(definition, options)` yields the agent's Durable Object class
   from a `Cloudflare.Worker` init, so alchemy derives the class export, the

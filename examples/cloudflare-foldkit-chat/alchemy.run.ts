@@ -7,33 +7,29 @@ import { chatModels } from "./src/chat.ts";
 import type { Session } from "./src/session.ts";
 
 /**
- * One alchemy Vite site hosting the Foldkit client and the app-owned `Session`
- * Durable Object class. The site forwards `/api/*` to the Worker; every other
+ * One alchemy Foldkit site hosting the client and the app-owned `Session`
+ * Durable Object class. Alchemy derives the SPA fallback from Foldkit's build
+ * metadata, so only the API prefix is routed to the Worker first; every other
  * path is a static asset.
  *
- * The class is the app's own because this example also runs it in real Workerd
- * from `src/worker.ts`; `CloudflareAgent` is the declaration an app uses when it
- * does not need to own the class.
+ * The class is the app's own because presence needs this instance's `ctx`;
+ * `CloudflareAgent` is the declaration an app uses when it does not own the
+ * class.
  */
-export const FoldkitChat = Cloudflare.Website.Vite("FoldkitChat", {
+export const FoldkitChat = Cloudflare.Website.Foldkit("FoldkitChat", {
   main: "./src/worker.ts",
-  compatibility: { date: "2026-09-23", flags: ["nodejs_compat"] },
   env: {
     // SQLite is what `CloudflareAgentSession` needs, and alchemy's default.
     SESSIONS: Cloudflare.DurableObject<Session>("Session", { className: "Session" }),
     OPENAI_API_KEY: Config.Redacted("OPENAI_API_KEY"),
-    // The browser e2e suite points this at emulate.dev. A deploy never sets it.
-    ...(process.env.OPENAI_BASE_URL === undefined
+    // The browser e2e suite points its local `alchemy dev` at emulate.dev. A
+    // deploy never sets it, and the name says so.
+    ...(process.env.PI_TEST_PROVIDER_BASE_URL === undefined
       ? {}
-      : { OPENAI_BASE_URL: process.env.OPENAI_BASE_URL }),
+      : { PI_TEST_PROVIDER_BASE_URL: process.env.PI_TEST_PROVIDER_BASE_URL }),
   },
   assets: {
-    notFoundHandling: "single-page-application",
-    runWorkerFirst: ["/api/*"],
-  },
-  memo: {
-    include: ["src/**", "index.html", "package.json", "vite.config.ts", "../../src/**"],
-    lockfile: true,
+    runWorkerFirst: ["/api", "/api/*"],
   },
 });
 

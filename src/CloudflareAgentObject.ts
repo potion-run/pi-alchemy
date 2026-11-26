@@ -16,6 +16,7 @@ import {
   type AgentObjectCore,
   type AgentObjectOptions,
   type AgentObjectRuntime,
+  type AgentObjectSocketHandlers,
 } from "./AgentObject.ts";
 import type { AgentSession } from "./AgentSession.ts";
 import { CloudflareAgentSession, type AgentObjectState } from "./Cloudflare.ts";
@@ -31,9 +32,14 @@ import type { AgentModelError } from "./Errors.ts";
  * The parts of a Durable Object's constructor context this helper calls. It is
  * structural so the same class runs under Workerd and under the fake object
  * state in this package's Node gate; the platform's `DurableObjectState`
- * satisfies it.
+ * satisfies it. The hibernating socket members are part of the contract because
+ * an app's own socket surface (a presence channel, say) is built per instance
+ * from this same context.
  */
-export interface CloudflareAgentObjectContext extends AgentObjectState {
+export interface CloudflareAgentObjectContext
+  extends
+    AgentObjectState,
+    Pick<CloudflareAgentLiveState, "acceptWebSocket" | "getWebSockets" | "waitUntil"> {
   /** The platform's constructor barrier: no other event runs until this settles. */
   blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
 }
@@ -105,6 +111,14 @@ export interface CloudflareAgentObjectOptions<Env> {
    * `/api/agent`), so the app's `fetch` owns only its own routes.
    */
   readonly api?: AgentObjectApiOptions;
+  /**
+   * Sockets the app accepted for its own protocol, e.g. presence. The agent's
+   * live transport ignores them, so both share the object's socket API. A hub
+   * that needs the object's native state (to accept or restore sockets) is
+   * built per instance instead: extend the class this factory returns and
+   * override its socket handlers.
+   */
+  readonly socketHandlers?: AgentObjectSocketHandlers;
 }
 
 /** The session-owning object an app extends. */
@@ -117,6 +131,10 @@ export interface CloudflareAgentObjectInstance<Env> {
   alarm(): Promise<void>;
   /** The app's `fetch` handler, or 404. */
   fetch(request: Request): Promise<Response>;
+  /** Delegates to the shared object's socket dispatch, app hooks included. */
+  webSocketMessage(socket: RawWebSocket, message: string | ArrayBuffer): Promise<void>;
+  webSocketClose(socket: RawWebSocket, code: number, reason: string): Promise<void>;
+  webSocketError(socket: RawWebSocket, error: Error): Promise<void>;
 }
 
 /** A class the Workers runtime can host as a Durable Object and an app can extend. */
@@ -140,7 +158,7 @@ const coreOptions = <Env>(
 
 const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => ({
   // SAFETY: a live route asks for the hibernating WebSocket API, which a workerd Durable Object state provides. A class that never sets `live` never reads it.
-  sockets: cloudflareAgentSockets(ctx as CloudflareAgentObjectContext & CloudflareAgentLiveState),
+  sockets: cloudflareAgentSockets(ctx),
   open: (config) => CloudflareAgentSession(ctx, config),
   abort: (reason) => ctx.abort?.(reason),
 });

@@ -18,9 +18,9 @@ import {
   ROOT_CONVERSATION_ID,
   ToolResultEntry,
 } from "@earendil-works/pi-durable";
+import type { TranscriptGap } from "@potion.run/pi-alchemy";
 import { parseScheduledInstruction } from "../scheduled-instruction.ts";
 import { queuedInputs, type QueuedInput } from "./inbox.ts";
-import type { TranscriptGap } from "./transcript-store.ts";
 
 export type ConnectionStatus = "connecting" | "connected" | "failed";
 

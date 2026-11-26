@@ -13,6 +13,8 @@ import * as Queue from "effect/Queue";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { Command } from "foldkit";
+import { expectTypeOf } from "vitest";
 import { AgentApi } from "../src/AgentApi.ts";
 import { AgentHeaders, CommandIds, agentFoldkit, next } from "../src/AgentFoldkit.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
@@ -53,6 +55,23 @@ const clientOf = (agent: AgentHandle) => AgentApi.layerClientInProcess(agent);
 const note = { type: "write", entry: { kind: "app.note", data: { text: "live" } } } as const;
 
 describe("AgentFoldkit", () => {
+  it("gives each adapted call its own result pair", () => {
+    const submit = Agent.Submit({ conversationId: 1, draft: note, commandId: "types:0" });
+
+    // The mapper sees exactly what `Submit` can produce. This stops compiling
+    // if the Command carries the whole published surface again, which is what
+    // forced every consumer to answer for calls it never makes.
+    const mapped = Command.mapMessage(submit, (message) => {
+      expectTypeOf(message).toEqualTypeOf<
+        (typeof Agent.Message.SucceededSubmit)["Type"] | (typeof Agent.Message.FailedSubmit)["Type"]
+      >();
+
+      return message;
+    });
+
+    expect(mapped.name).toBe("Submit");
+  });
+
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {
     it("allocates command ids without changing the prior state", () => {
       const ids = CommandIds.make({ session: "page", sent: 0 });

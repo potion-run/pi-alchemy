@@ -34,7 +34,8 @@ comment carries no code at all, only the module that shows it.
   live/write atoms an app mounts, including a separate `liveClient` for a
   hibernating live-read socket.
 - [`snippets/agent-frames.ts`](./snippets/agent-frames.ts) — folding a
-  conversation's snapshot and Chord `ops` into a view, on the client stream.
+  conversation's snapshot and Chord `ops` into a view on the client stream, and
+  `makeTranscriptStore` for the whole transcript behind that view.
 - [`snippets/agent-cli-mcp.ts`](./snippets/agent-cli-mcp.ts) — the same one-shot
   calls as a generated CLI and as MCP tools.
 - [`snippets/cloudflare-deploy.ts`](./snippets/cloudflare-deploy.ts) — the Worker

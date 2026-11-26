@@ -1,6 +1,6 @@
 import type { ToolDiagnostic } from "@earendil-works/pi-durable";
+import type { TranscriptGap } from "@potion.run/pi-alchemy";
 import type { TranscriptEntry, TranscriptToolCall, ToolProgress } from "./session-state.ts";
-import type { TranscriptGap } from "./transcript-store.ts";
 
 interface TranscriptListProps {
   readonly entries: readonly TranscriptEntry[];

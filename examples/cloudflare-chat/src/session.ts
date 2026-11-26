@@ -14,6 +14,7 @@ import {
 import { DurableObject } from "cloudflare:workers";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
@@ -173,7 +174,9 @@ export class Session extends DurableObject<AgentEnv> {
       return json({ error: "Not found" }, 404);
     }
 
-    return Effect.runPromise(core.fetch(new Request(url.href, request)));
+    return Effect.runPromise(
+      Effect.map(core.fetch(new Request(url.href, request)), HttpServerResponse.toWeb),
+    );
   }
 
   override async alarm(): Promise<void> {

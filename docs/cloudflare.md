@@ -193,6 +193,51 @@ alchemy bind the key while the stack plans. Resolving it inside an object
 constructor only reads the binding the Worker already declared, so the two
 forms are not interchangeable: the constructor form still needs the `env` entry.
 
+### An app-owned socket
+
+`socketHandlers` covers a channel whose handlers are module-scope. A hub that
+restores its sockets from the object's `ctx` after a wake is built per
+instance, so it extends the class the factory returns:
+
+```typescript docs/snippets/cloudflare-object.ts#owned-sockets
+/**
+ * An app-owned socket surface is built per instance, because a woken object
+ * restores the sockets it already accepted from `ctx`. Extend the class the
+ * factory returns: the agent's live transport ignores the sockets it did not
+ * accept, so the two protocols share one dispatch.
+ */
+export class AssistantWithPresence extends AssistantObject {
+  readonly #presence: Presence;
+
+  constructor(ctx: CloudflareAgentObjectContext, env: AgentEnv) {
+    super(ctx, env);
+    this.#presence = presenceOf(ctx);
+  }
+
+  // oxlint-disable-next-line effecttsgo/async-function -- the platform's socket handler is promise-based; this override must return what the base class returns.
+  override async webSocketMessage(
+    socket: RawWebSocket,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    await super.webSocketMessage(socket, message);
+
+    if (this.#presence.owns(socket)) this.#presence.message(socket, message);
+  }
+}
+```
+
+The agent's live transport ignores sockets it did not accept, so the two
+protocols share the object's `webSocketMessage`/`Close`/`Error` and the app
+dispatches only its own. The Api's middleware still guards every call after the
+handshake, and `authorizeUpgrade` refuses the live handshake before a socket is
+accepted.
+
+Keep one path rewrite in the Worker. `AgentObjectApiOptions.path` and
+`HibernatingAgentLiveOptions.path` match exactly (no path parameters), so the
+Worker that names the conversation rewrites its public path —
+`/api/sessions/<id>/api/agent` to `/api/agent` — and the object never parses a
+session id.
+
 ## Secrets and the model lock
 
 `Models.fromConfig` accepts the same shapes alchemy's own packages accept for a
@@ -219,7 +264,22 @@ fails the deploy rather than the first turn.
   `conversation(id).view` ride the hibernating socket
   (`agentWebSocketClient` ships from `@potion.run/pi-alchemy/AgentWebSocket`);
   pass `retryTransientErrors: true` so a dropped live read redials instead of
-  staying failed.
+  staying failed. A view only holds its window; `makeTranscriptStore(loadPage)`
+  keeps the whole transcript the client has seen, pages earlier history, and
+  reports the ranges a reconnect left missing — give it a loader over
+  `client.conversation(id).entries`:
+
+```typescript docs/snippets/agent-frames.ts#transcript
+/**
+ * A live view only holds its window. The store keeps the whole transcript the
+ * client has seen, pages earlier history on demand, and reports the ranges a
+ * reconnect left missing.
+ */
+export const transcript = makeTranscriptStore(fetchHistory);
+
+export const items = transcript.merge(1, liveView).items;
+```
+
 - **Another Worker** either binds the tag (`yield* ChatAgent.from(ChatWorker)`)
   when both are in one stack, or binds the agent's Worker as a service
   (`env: { CHAT: worker }`, typed by `Cloudflare.InferEnv` as a `Fetcher`) and

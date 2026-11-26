@@ -1,17 +1,19 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   ConversationTranscript,
+  type ConversationView,
   type Cursor,
   type EntryQuery,
   type EntryRecord,
   type Page,
   type TranscriptItem,
   type TranscriptView,
-  type ConversationView,
 } from "@earendil-works/pi-durable";
 
+/** A stretch of a transcript the client has to fill before it reads continuously. */
 export type TranscriptGap = Extract<TranscriptItem, { readonly kind: "gap" }>;
 
+/** Loads one page for a conversation; the app supplies the transport. */
 export type PageLoader = (
   conversationId: number,
   query: Omit<EntryQuery, "conversationId">,
@@ -19,9 +21,16 @@ export type PageLoader = (
 ) => Promise<Page<EntryRecord, Cursor>>;
 
 /**
- * One stateful transcript per conversation, plus the pages its loader fetches.
- * Pages for a conversation are serialized because the atom that runs them
- * exposes one result at a time.
+ * One stateful `ConversationTranscript` per conversation, plus the pages its
+ * loader fetches. A live view is folded in with `merge`, and history pages are
+ * requested with `loadEarlier`/`fillGap`.
+ *
+ * Pages for one conversation are serialized because the clients this serves (an
+ * Atom, a Foldkit Command) expose one result at a time, and two in-flight pages
+ * would race the transcript's cursor. The store is framework-free and
+ * browser-safe: give it a loader over `AgentApi`
+ * (`client.conversation(id).entries`) and keep the store beside the page that
+ * owns the conversation.
  */
 export const makeTranscriptStore = (loadPage: PageLoader) => {
   const transcripts = new Map<number, ConversationTranscript>();
@@ -33,6 +42,9 @@ export const makeTranscriptStore = (loadPage: PageLoader) => {
     limit: number,
   ): Promise<Page<EntryRecord, Cursor>> => {
     const previous = tails.get(conversationId) ?? Promise.resolve();
+
+    // A failed page must not poison the next one: the transcript keeps its
+    // cursor, and the app's retry is the next request.
     const next = previous.then(
       () => loadPage(conversationId, query, limit),
       () => loadPage(conversationId, query, limit),
@@ -74,4 +86,5 @@ export const makeTranscriptStore = (loadPage: PageLoader) => {
   };
 };
 
+/** A page's transcript store: one live view per conversation, and its history. */
 export type TranscriptStore = ReturnType<typeof makeTranscriptStore>;

@@ -20,13 +20,6 @@ const mergeSnapshot = (
   transcript: TranscriptView,
 ): ConversationSnapshot => conversationSnapshot(conversationId, transcript, model.typing);
 
-const chatResult = (
-  command:
-    | ReturnType<typeof Chat.Submit>
-    | ReturnType<typeof Chat.CreateConversation>
-    | ReturnType<typeof Chat.ForkConversation>,
-) => Command.mapMessage(command, (result) => Message.ReceivedChat({ result }));
-
 const reasonOf = (failure: AgentFailure): string => failureMessage(failure);
 
 const select = (model: Model, conversationId: number): Return => {
@@ -76,7 +69,7 @@ export const update = (model: Model, message: Message): Return =>
         },
         commands: [
           StopTyping(),
-          chatResult(
+          Command.mapMessage(
             Chat.Submit({
               conversationId,
               draft: {
@@ -86,6 +79,10 @@ export const update = (model: Model, message: Message): Return =>
               },
               commandId: allocation.commandId,
             }),
+            (result) =>
+              result._tag === "SucceededSubmit"
+                ? Message.SucceededSubmit()
+                : Message.FailedSubmit({ reason: reasonOf(result.failure) }),
           ),
         ],
       };
@@ -199,7 +196,15 @@ export const update = (model: Model, message: Message): Return =>
 
       return {
         model: { ...model, commandIds: allocation.commandIds, creating: true, error: undefined },
-        commands: [chatResult(Chat.CreateConversation({ commandId: allocation.commandId }))],
+        commands: [
+          Command.mapMessage(
+            Chat.CreateConversation({ commandId: allocation.commandId }),
+            (result) =>
+              result._tag === "SucceededCreateConversation"
+                ? Message.SucceededCreateConversation({ conversationId: result.conversationId })
+                : Message.FailedCreateConversation({ reason: reasonOf(result.failure) }),
+          ),
+        ],
       };
     },
     RequestedForkConversation: ({ entryId }) => {
@@ -212,12 +217,16 @@ export const update = (model: Model, message: Message): Return =>
       return {
         model: { ...model, commandIds: allocation.commandIds, forking: true, error: undefined },
         commands: [
-          chatResult(
+          Command.mapMessage(
             Chat.ForkConversation({
               conversationId,
               entryId,
               commandId: allocation.commandId,
             }),
+            (result) =>
+              result._tag === "SucceededForkConversation"
+                ? Message.SucceededForkConversation({ conversationId: result.conversationId })
+                : Message.FailedForkConversation({ reason: reasonOf(result.failure) }),
           ),
         ],
       };
@@ -229,61 +238,42 @@ export const update = (model: Model, message: Message): Return =>
       conversationId === model.activeConversationId
         ? { model: { ...model, typing: usernames } }
         : { model },
-    ReceivedChat: ({ result }) =>
-      Chat.Message.match<Return>(result, {
-        SucceededSubmit: () => ({
-          model: { ...model, status: "connected", submitting: false, error: undefined },
-        }),
-        FailedSubmit: ({ failure }) => ({
-          model: {
-            ...model,
-            submitting: false,
-            error: reasonOf(failure as AgentFailure),
-          },
-        }),
-        SucceededCreateConversation: ({ conversationId }) => ({
-          model: {
-            ...model,
-            status: "connected",
-            creating: false,
-            activeConversationId: conversationId,
-            snapshot: undefined,
-            typing: [],
-            error: undefined,
-          },
-          commands: [SyncConversationUrl({ conversationId })],
-        }),
-        FailedCreateConversation: ({ failure }) => ({
-          model: { ...model, creating: false, error: reasonOf(failure as AgentFailure) },
-        }),
-        SucceededForkConversation: ({ conversationId }) => ({
-          model: {
-            ...model,
-            status: "connected",
-            forking: false,
-            activeConversationId: conversationId,
-            snapshot: undefined,
-            typing: [],
-            error: undefined,
-          },
-          commands: [SyncConversationUrl({ conversationId })],
-        }),
-        FailedForkConversation: ({ failure }) => ({
-          model: { ...model, forking: false, error: reasonOf(failure as AgentFailure) },
-        }),
-        SucceededGetAgent: () => ({ model }),
-        FailedGetAgent: () => ({ model }),
-        SucceededConfigureConversation: () => ({ model }),
-        FailedConfigureConversation: () => ({ model }),
-        SucceededListEntries: () => ({ model }),
-        FailedListEntries: () => ({ model }),
-        SucceededSubmissionStatus: () => ({ model }),
-        FailedSubmissionStatus: () => ({ model }),
-        SucceededSubmissionWait: () => ({ model }),
-        FailedSubmissionWait: () => ({ model }),
-        SucceededListConversations: () => ({ model }),
-        FailedListConversations: () => ({ model }),
-      }),
+    SucceededSubmit: () => ({
+      model: { ...model, status: "connected", submitting: false, error: undefined },
+    }),
+    FailedSubmit: ({ reason }) => ({
+      model: { ...model, submitting: false, error: reason },
+    }),
+    SucceededCreateConversation: ({ conversationId }) => ({
+      model: {
+        ...model,
+        status: "connected",
+        creating: false,
+        activeConversationId: conversationId,
+        snapshot: undefined,
+        typing: [],
+        error: undefined,
+      },
+      commands: [SyncConversationUrl({ conversationId })],
+    }),
+    FailedCreateConversation: ({ reason }) => ({
+      model: { ...model, creating: false, error: reason },
+    }),
+    SucceededForkConversation: ({ conversationId }) => ({
+      model: {
+        ...model,
+        status: "connected",
+        forking: false,
+        activeConversationId: conversationId,
+        snapshot: undefined,
+        typing: [],
+        error: undefined,
+      },
+      commands: [SyncConversationUrl({ conversationId })],
+    }),
+    FailedForkConversation: ({ reason }) => ({
+      model: { ...model, forking: false, error: reason },
+    }),
     SyncedUrl: () => ({ model }),
     PresenceNoted: () => ({ model }),
   });

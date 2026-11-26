@@ -26,7 +26,7 @@ export default defineConfig({
       miniflare: {
         bindings: {
           OPENAI_API_KEY: "test-openai-key",
-          OPENAI_BASE_URL: "http://127.0.0.1:4014/v1",
+          PI_TEST_PROVIDER_BASE_URL: "http://127.0.0.1:4014/v1",
         },
       },
     }),

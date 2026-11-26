@@ -1,5 +1,9 @@
 import { Agent, AgentApiError, Models } from "@potion.run/pi-alchemy";
-import { CloudflareAgentObject } from "@potion.run/pi-alchemy/CloudflareAgentObject";
+import type { RawWebSocket } from "@potion.run/pi-alchemy/CloudflareAgentLive";
+import {
+  CloudflareAgentObject,
+  type CloudflareAgentObjectContext,
+} from "@potion.run/pi-alchemy/CloudflareAgentObject";
 import * as Effect from "effect/Effect";
 
 export interface AgentEnv {
@@ -32,4 +36,40 @@ export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, 
     authorizeUpgrade: verifyOriginOrCookie,
   },
 }) {}
+// #endregion object
+
+/** The app's own socket protocol, built per instance from the object's state. */
+interface Presence {
+  readonly owns: (socket: RawWebSocket) => boolean;
+  readonly message: (socket: RawWebSocket, frame: string | ArrayBuffer) => void;
+}
+
+declare const presenceOf: (ctx: CloudflareAgentObjectContext) => Presence;
+
+// #region owned-sockets
+/**
+ * An app-owned socket surface is built per instance, because a woken object
+ * restores the sockets it already accepted from `ctx`. Extend the class the
+ * factory returns: the agent's live transport ignores the sockets it did not
+ * accept, so the two protocols share one dispatch.
+ */
+export class AssistantWithPresence extends AssistantObject {
+  readonly #presence: Presence;
+
+  constructor(ctx: CloudflareAgentObjectContext, env: AgentEnv) {
+    super(ctx, env);
+    this.#presence = presenceOf(ctx);
+  }
+
+  // oxlint-disable-next-line effecttsgo/async-function -- the platform's socket handler is promise-based; this override must return what the base class returns.
+  override async webSocketMessage(
+    socket: RawWebSocket,
+    message: string | ArrayBuffer,
+  ): Promise<void> {
+    await super.webSocketMessage(socket, message);
+
+    if (this.#presence.owns(socket)) this.#presence.message(socket, message);
+  }
+}
+// #endregion owned-sockets
 // #endregion object

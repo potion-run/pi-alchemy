@@ -5,12 +5,12 @@ import type {
   Cursor,
   TranscriptView,
 } from "@earendil-works/pi-durable";
+import { makeTranscriptStore } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it } from "vitest";
 import { settledAtom } from "../src/client/settled-atom.ts";
-import { makeTranscriptStore } from "../src/client/transcript-store.ts";
 
 const entry = (id: number): EntryRecord =>
   ({
