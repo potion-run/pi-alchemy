@@ -63,7 +63,10 @@ prose and are not part of the fence corpus.
 proves the published tarball. A change is done when `pnpm check` and `pnpm build`
 are green. `.github/workflows/ci.yml` runs the same gate on every push and pull
 request, plus the Workerd suite, the local deploy-path suite, the seam model, the
-coverage floor, and every example. The local deploy-path suite boots the inline
+coverage floor, and every example. Its `sandbox` job is the one exception to the
+every-push rule: it provisions real E2B and Daytona sandboxes through
+`pnpm test:e2e`, so it runs only on a manual dispatch or a push to `main`, and
+only reaches a provider whose key secret is set. The local deploy-path suite boots the inline
 `CloudflareAgent` declaration in local workerd through `@alchemy.run/test` with
 no credentials; `pnpm test:cloudflare` drives the app-owned classes
 (`CloudflareAgentObject`, `MemoryAgentObject`, the live socket) in Workerd, and

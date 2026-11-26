@@ -80,3 +80,36 @@ jobs:
       # passes; the root gate formats it but does not run it.
       - name: Check every example
         run: pnpm -r --filter "./examples/*" run check
+
+  # Provisioning a real sandbox costs minutes and money, so this job is opt-in
+  # rather than part of every push: it runs on a manual dispatch (any ref) or a
+  # push to main, and each provider only when its key secret is set. Without a
+  # key the suite skips, which would make a green job prove nothing.
+  sandbox:
+    name: Sandbox (live)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    env:
+      E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
+      DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Note the absent provider keys
+        if: env.E2B_API_KEY == '' && env.DAYTONA_API_KEY == ''
+        run: echo "::notice::no E2B_API_KEY or DAYTONA_API_KEY secret; the live sandbox suite has nothing to reach"
+
+      - name: Live sandbox suite
+        if: env.E2B_API_KEY != '' || env.DAYTONA_API_KEY != ''
+        run: pnpm test:e2e
