@@ -14,6 +14,27 @@ const decode = <A>(schema: Schema.ConstraintDecoder<A>, body: unknown): Effect.E
     catch: (error) => new Error(requestFailure(error)),
   });
 
+const responseFailure = async (response: Response): Promise<string> => {
+  const fallback = `The workspace request failed (${response.status})`;
+
+  try {
+    const body: unknown = await response.json();
+
+    if (
+      typeof body === "object" &&
+      body !== null &&
+      "error" in body &&
+      typeof body.error === "string"
+    ) {
+      return `${fallback}: ${body.error}`;
+    }
+  } catch {
+    // A non-JSON error page has no message to preserve.
+  }
+
+  return fallback;
+};
+
 const fetchJson = <A>(schema: Schema.ConstraintDecoder<A>, url: string): Effect.Effect<A, Error> =>
   Effect.gen(function* () {
     const response = yield* Effect.tryPromise({
@@ -22,7 +43,9 @@ const fetchJson = <A>(schema: Schema.ConstraintDecoder<A>, url: string): Effect.
     });
 
     if (!response.ok) {
-      return yield* Effect.fail(new Error(`The workspace request failed (${response.status})`));
+      const reason = yield* Effect.promise(() => responseFailure(response));
+
+      return yield* Effect.fail(new Error(reason));
     }
 
     const body = yield* Effect.tryPromise({
