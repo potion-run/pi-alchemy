@@ -1,0 +1,156 @@
+# Coding agent in a durable sandbox
+
+A coding agent whose conversation owns an E2B sandbox, hosted by a Cloudflare
+Durable Object and driven by a Foldkit client.
+
+Ask for a change and the agent reads, writes, and runs commands in a Linux
+workspace through pi-durable's own `read`, `write`, `edit`, and `bash` tools.
+The page shows the transcript, the file tree, and the latest terminal output.
+Reload the page, or let the Durable Object go idle: the sandbox pauses and the
+next message resumes the same files.
+
+The seam is small:
+
+- **pi-alchemy** hosts the agent. `CloudflareAgent` declares the Durable Object
+  class, its namespace binding, and its SQLite migration inside the Worker.
+  `envOf(E2B)` turns one conversation into one sandbox, and the object serves
+  the published `AgentApi` plus a typed workspace read.
+- **alchemy** declares and deploys the Worker, the Foldkit site, the E2B
+  template, and the model secret. There is no `wrangler.jsonc` in the deploy
+  path, and no `env` type.
+- **Foldkit** is the client. `agentFoldkit(AgentApi)` turns the published calls
+  into Commands and the live read into a Subscription. Every command id comes
+  from the page's session, and every render is a pure function of one Model.
+
+> [!WARNING]
+> This demo has no authentication. A session id is the only capability: anyone
+> who has one can prompt the agent and read its workspace. Put the Worker behind
+> Cloudflare Access, or add an `AgentApi` middleware and an equivalent check on
+> the workspace route, before exposing it publicly.
+
+```text
+src/
+  worker.ts             CloudflareAgent + E2B.CreateSandbox + envOf, and the session router
+  agent.ts              the platform-free definition: CodingTools + list_files + prompt section
+  workspace.ts          the E2B template, autoPause environment, and typed workspace route
+  workspace-listing.ts  listFiles / read over an ExecutionEnv, with the bounded walk fallback
+  workspace-wire.ts     the shared workspace schemas and limits
+  routes.ts             one public URL shape: /api/sessions/<id>/* -> object routes
+  client/
+    entry.ts            landing or session, from the URL
+    api.ts              agentFoldkit(AgentApi)
+    domain/
+      conversation.ts   view -> renderable transcript, tool progress, terminal
+      transcript.ts     keeps entries the live window drops
+      workspace.ts      flat listing -> tree rows
+      failure.ts        typed write failures as text
+    page/
+      landing/          create a session
+      session/          model, message, command, update, subscription, view
+```
+
+The object is one conversation and one sandbox. The Worker names it, rewrites
+the public path to the object's route, and forwards; the object never parses a
+session id. Workspace files are an HTTP read, because they are host state, not
+conversation state. The transcript and the live run ride the session's
+hibernating WebSocket.
+
+## Run it locally
+
+You need Node.js 24.18 or newer, pnpm 11, an OpenAI API key, and an E2B access
+token. The token is what mints the Worker's own E2B key at deploy; the deployer's
+key never reaches the Worker.
+
+```sh
+pnpm install
+cp .env.example .env
+```
+
+Put both values in `.env`:
+
+```dotenv
+OPENAI_API_KEY=your-key
+E2B_ACCESS_TOKEN=your-token
+```
+
+Then:
+
+```sh
+pnpm dev
+```
+
+Open the URL alchemy prints, create a workspace, and ask for something small —
+`create a package.json and a hello script, then run it`. The file tree and the
+Terminal tab update as the agent works. Reload the page: the conversation and
+its files are still there.
+
+`pnpm dev` first builds this repository's `lib/`, because `alchemy.run.ts`
+imports the workspace package through its published export map.
+
+## Tests
+
+```sh
+pnpm check
+```
+
+The gate is credential-free. `test/agent.test.ts` runs the real coding tools
+against a local `NodeExecutionEnv` and drives the workspace route over the
+in-memory object; `test/workspace.test.ts` covers the listing, path safety, and
+preview limits; `test/foldkit.test.ts` exercises the update directly.
+
+The deployed sandbox path is the provider's own suite: the package root's
+`pnpm test:e2e` runs the `ExecutionEnv` conformance contract and the
+one-sandbox-per-conversation guarantee against real E2B and Daytona sandboxes
+(`E2B_API_KEY` / `DAYTONA_API_KEY`). This example's deploy is the same `envOf`
+call with a template and a model.
+
+## What to look at
+
+- [`src/worker.ts`](./src/worker.ts) — the Worker layer form. `CodingWorker.make`
+  builds the model catalog, the E2B sandbox client, and the conversation's
+  environment in one init; `CloudflareAgent` declares the object; the returned
+  `fetch` admits sessions and forwards `/api/sessions/<id>/*`.
+- [`src/workspace.ts`](./src/workspace.ts) — `E2B.Template` for the image,
+  `envOf` with `autoPause` so a sandbox outlives the object, and
+  `workspaceResponse`, the typed read the sidebar calls.
+- [`src/agent.ts`](./src/agent.ts) — `CodingTools` plus a `list_files` tool on the
+  call's own environment. The prompt section explains that the workspace is
+  persistent.
+- [`src/client/page/session/update.ts`](./src/client/page/session/update.ts) —
+  the Foldkit update: command-id allocation, the submit Command, the workspace
+  refresh when the conversation's tool state changes, and file selection.
+- [`src/client/page/session/view.ts`](./src/client/page/session/view.ts) — the
+  transcript, the Files panel with its preview, and the Terminal panel, as pure
+  HTML.
+
+## Swapping the provider
+
+E2B and Daytona are peers in pi-alchemy. The adapter call is the only thing that
+changes:
+
+```ts
+import { envOf } from "@potion.run/pi-alchemy/Daytona";
+import * as Daytona from "@alchemy.run/daytona";
+
+const sandboxes = yield* Daytona.CreateSandbox(WorkspaceSnapshot);
+const env = yield* envOf(sandboxes, { name: "coding", cwd: "/workspace" });
+```
+
+Add `Daytona.providers()` to the stack, provide `Daytona.CreateSandboxHttp` in
+the Worker init, and declare a `Daytona.Snapshot` instead of the E2B template.
+The definition, the tools, the workspace route, and the client do not change:
+they see an `ExecutionEnv`.
+
+## Notes
+
+- **A fork gets a new sandbox.** `envOf` keys the sandbox on the conversation id,
+  so a forked conversation starts from the template, not from the parent's
+  files. This example has no forks for that reason; copy files into the fork
+  first if that is what you want.
+- **The workspace is the conversation's, not the object's.** Closing the object
+  does not delete the sandbox; E2B's `autoPause` keeps the disk and the adapter
+  reconnects on the next use.
+- **The sidebar is a read.** Files are listed and previewed through the object's
+  own `fetch`, not through the model and not through a second wire protocol.
+  The tree refreshes when the conversation's tool state changes, and the
+  Refresh button is always available.

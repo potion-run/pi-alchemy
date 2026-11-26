@@ -1,0 +1,110 @@
+import type { ConversationView } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { describe, expect, it } from "vitest";
+import { init } from "../src/client/page/session/init.ts";
+import { Message } from "../src/client/page/session/message.ts";
+import type { Model } from "../src/client/page/session/model.ts";
+import { update } from "../src/client/page/session/update.ts";
+
+const flags = { sessionId: "session-1", commandSession: "test" };
+
+const view = (): ConversationView =>
+  ({
+    conversation: { id: ROOT_CONVERSATION_ID },
+    entries: [],
+    docs: {},
+  }) as unknown as ConversationView;
+
+const ready = (): Model => {
+  const opened = update(init(flags).model, Message.ReceivedConversationView({ view: view() }));
+
+  return update(
+    opened.model,
+    Message.ReceivedWorkspace({
+      listing: {
+        entries: [
+          { path: "src", kind: "directory" },
+          { path: "src/index.ts", kind: "file", size: 12 },
+          { path: "README.md", kind: "file", size: 8 },
+        ],
+        truncated: false,
+      },
+    }),
+  ).model;
+};
+
+describe("foldkit session update", () => {
+  it("loads the workspace when the first conversation view arrives", () => {
+    const result = update(init(flags).model, Message.ReceivedConversationView({ view: view() }));
+
+    expect(result.model.status).toBe("connected");
+    expect(result.model.workspaceStatus).toBe("loading");
+    expect(result.commands?.[0]).toMatchObject({
+      name: "LoadWorkspace",
+      args: { sessionId: "session-1" },
+    });
+  });
+
+  it("does not refetch the workspace for a view with the same entries", () => {
+    const first = update(init(flags).model, Message.ReceivedConversationView({ view: view() }));
+    const second = update(first.model, Message.ReceivedConversationView({ view: view() }));
+
+    expect(second.commands ?? []).toStrictEqual([]);
+  });
+
+  it("keeps the tree and loads the selected file", () => {
+    const model = ready();
+    const selected = update(model, Message.SelectedFile({ path: "src/index.ts" }));
+
+    expect(selected.model.selectedPath).toBe("src/index.ts");
+    expect(selected.model.fileStatus).toBe("loading");
+    expect(selected.commands?.[0]).toMatchObject({
+      name: "LoadFile",
+      args: { sessionId: "session-1", path: "src/index.ts" },
+    });
+  });
+
+  it("drops a selection the refreshed tree no longer contains", () => {
+    const selected = update(ready(), Message.SelectedFile({ path: "src/index.ts" })).model;
+    const refreshed = update(
+      selected,
+      Message.ReceivedWorkspace({
+        listing: {
+          entries: [{ path: "README.md", kind: "file", size: 8 }],
+          truncated: false,
+        },
+      }),
+    );
+
+    expect(refreshed.model.selectedPath).toBeUndefined();
+    expect(refreshed.model.file).toBeUndefined();
+  });
+
+  it("allocates a command id and submits the prompt to the one conversation", () => {
+    const model = { ...ready(), draft: "add a test" };
+    const result = update(model, Message.SubmittedDraft());
+
+    expect(result.model.draft).toBe("");
+    expect(result.model.submitting).toBe(true);
+    expect(result.model.commandIds.sent).toBe(1);
+    expect(result.commands?.[0]).toMatchObject({
+      name: "Submit",
+      args: {
+        conversationId: ROOT_CONVERSATION_ID,
+        commandId: "test:0",
+        draft: {
+          type: "input",
+          content: "add a test",
+          whenBusy: "followUp",
+        },
+      },
+    });
+  });
+
+  it("switches the sidebar without touching the conversation", () => {
+    const result = update(ready(), Message.ChangedSidebar({ sidebar: "terminal" }));
+
+    expect(result.model.sidebar).toBe("terminal");
+    expect(result.commands ?? []).toStrictEqual([]);
+  });
+});

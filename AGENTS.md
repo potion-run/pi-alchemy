@@ -134,15 +134,20 @@ has not run: `pnpm install`.
   deployment: one `CloudflareAgent` declared inside a `Cloudflare.Worker`, the
   published Api, and no hand-written class, `env`, or migration. It has its own
   install, typecheck, and test suite.
+- `examples/coding-agent/` — a coding agent whose conversation owns an E2B
+  sandbox: `CloudflareAgent`, `envOf(E2B)`, the coding tools, a typed workspace
+  read, and a Foldkit client for the transcript, file tree, and terminal. Its
+  gate runs the real tools against a local `NodeExecutionEnv`; the deployed
+  path needs an OpenAI key and an E2B access token.
 - `examples/rivet-object/` — the same shared object behind
   `RivetAgentObject`, driven by a fake actor activation over `node:sqlite`, so
   the peer is proved without a pool. It has its own install, typecheck, and
   test suite.
 - `examples/` — the ladder: `hello-agent`, `domain-tools`, `agent-mcp`,
   `agent-of-agents`, `cloudflare-object`, `cloudflare-foldkit-chat`,
-  `cloudflare-chat`, and `rivet-object`. Each has its own install, typecheck,
-  and test suite; the root gate only formats them. See `examples/README.md` for
-  what each proves.
+  `coding-agent`, `cloudflare-chat`, and `rivet-object`. Each has its own
+  install, typecheck, and test suite; the root gate only formats them. See
+  `examples/README.md` for what each proves.
 - `docs/` — the consumer guides (`testing.md`, `cloudflare.md`), the layout
   notes in `docs/upstream.md`, and `docs/snippets/*.ts`: real modules
   typechecked by `pnpm check:snippets` and rendered into the README/docs fences

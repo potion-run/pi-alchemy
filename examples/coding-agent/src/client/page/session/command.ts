@@ -1,0 +1,64 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { Command } from "foldkit";
+import { sessionWorkspaceFilePath, sessionWorkspaceFilesPath } from "../../../routes.ts";
+import { WorkspaceFileResult, WorkspaceListingResult } from "../../../workspace-wire.ts";
+import { Message } from "./message.ts";
+
+const requestFailure = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+const decode = <A>(schema: Schema.ConstraintDecoder<A>, body: unknown): Effect.Effect<A, Error> =>
+  Effect.try({
+    try: () => Schema.decodeUnknownSync(schema)(body),
+    catch: (error) => new Error(requestFailure(error)),
+  });
+
+const fetchJson = <A>(schema: Schema.ConstraintDecoder<A>, url: string): Effect.Effect<A, Error> =>
+  Effect.gen(function* () {
+    const response = yield* Effect.tryPromise({
+      try: () => fetch(url, { headers: { accept: "application/json" } }),
+      catch: (error) => new Error(`The workspace request failed: ${requestFailure(error)}`),
+    });
+
+    if (!response.ok) {
+      return yield* Effect.fail(new Error(`The workspace request failed (${response.status})`));
+    }
+
+    const body = yield* Effect.tryPromise({
+      try: () => response.json() as Promise<unknown>,
+      catch: (error) => new Error(`The workspace response was not JSON: ${requestFailure(error)}`),
+    });
+
+    return yield* decode(schema, body);
+  });
+
+export const LoadWorkspace = Command.define("LoadWorkspace", {
+  args: { sessionId: Schema.String },
+  messages: [Message],
+  execute: ({ sessionId }) =>
+    fetchJson(WorkspaceListingResult, sessionWorkspaceFilesPath(sessionId)).pipe(
+      Effect.match({
+        onFailure: (error) => Message.FailedWorkspace({ reason: error.message }),
+        onSuccess: (result) =>
+          result.ok
+            ? Message.ReceivedWorkspace({ listing: result.listing })
+            : Message.FailedWorkspace({ reason: result.error }),
+      }),
+    ),
+});
+
+export const LoadFile = Command.define("LoadFile", {
+  args: { sessionId: Schema.String, path: Schema.String },
+  messages: [Message],
+  execute: ({ sessionId, path }) =>
+    fetchJson(WorkspaceFileResult, sessionWorkspaceFilePath(sessionId, path)).pipe(
+      Effect.match({
+        onFailure: (error) => Message.FailedFile({ reason: error.message }),
+        onSuccess: (result) =>
+          result.ok
+            ? Message.ReceivedFile({ file: result.file })
+            : Message.FailedFile({ reason: result.error }),
+      }),
+    ),
+});

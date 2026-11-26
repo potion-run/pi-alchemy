@@ -1,0 +1,25 @@
+import { ConversationViewSchema } from "@potion.run/pi-alchemy";
+import * as Schema from "effect/Schema";
+import { defineMessageUnion } from "foldkit/message";
+import { WorkspaceFile, WorkspaceListing } from "../../../workspace-wire.ts";
+import { Sidebar } from "./model.ts";
+
+export const Message = defineMessageUnion({
+  UpdatedDraft: { value: Schema.String },
+  SubmittedDraft: {},
+  ReceivedConversationView: { view: ConversationViewSchema },
+  WatchFailed: { reason: Schema.String },
+  WatchEnded: { reason: Schema.String },
+  SucceededSubmit: {},
+  FailedSubmit: { reason: Schema.String },
+  RequestedWorkspace: {},
+  ReceivedWorkspace: { listing: WorkspaceListing },
+  FailedWorkspace: { reason: Schema.String },
+  SelectedFile: { path: Schema.String },
+  ClosedFile: {},
+  ReceivedFile: { file: WorkspaceFile },
+  FailedFile: { reason: Schema.String },
+  ChangedSidebar: { sidebar: Sidebar },
+});
+
+export type Message = typeof Message.Type;

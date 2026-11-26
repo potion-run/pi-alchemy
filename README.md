@@ -903,10 +903,20 @@ needs no key; `dev` and `deploy` need `OPENAI_API_KEY`. `test:e2e` starts
 `alchemy dev` and drives the actual page in Chrome through
 `@vitest/browser-playwright`.
 
+[`examples/coding-agent`](./examples/coding-agent) is a coding agent whose
+conversation owns an E2B sandbox. `envOf(E2B)` gives one sandbox per
+conversation, pi-durable's `read`/`write`/`edit`/`bash` tools run inside it,
+and a Foldkit client shows the transcript, the workspace file tree, and the
+latest terminal output. The Durable Object is declared with `CloudflareAgent`;
+the workspace is a typed read beside the published `AgentApi`. Its `pnpm check`
+uses a local `NodeExecutionEnv`, so it needs no credentials; `dev` and `deploy`
+need `OPENAI_API_KEY` and an `E2B_ACCESS_TOKEN` (the Worker's own E2B key is
+minted at deploy).
+
 [`examples/`](./examples/README.md) is a ladder from the smallest definition to
 a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,
-`agent-of-agents`, `cloudflare-object`, `cloudflare-foldkit-chat`, and
-`cloudflare-chat`.
+`agent-of-agents`, `cloudflare-object`, `cloudflare-foldkit-chat`,
+`coding-agent`, and `cloudflare-chat`.
 
 [`examples/cloudflare-chat`](./examples/cloudflare-chat) is the
 [`pi-durable-cloudflare`](https://github.com/earendil-works/pi-durable-cloudflare)
@@ -940,6 +950,7 @@ pnpm --dir examples/domain-tools start
 pnpm --dir examples/agent-mcp server
 pnpm --dir examples/agent-of-agents start
 pnpm --dir examples/cloudflare-object dev
+pnpm --dir examples/coding-agent dev
 pnpm --dir examples/cloudflare-chat dev
 pnpm --dir examples/rivet-object test
 ```
