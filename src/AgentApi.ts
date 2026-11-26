@@ -1853,6 +1853,15 @@ export interface AgentServeOptions extends AgentApiOptions {
   readonly authorizeUpgrade?: (
     request: HttpServerRequest.HttpServerRequest,
   ) => Effect.Effect<void, AgentApiError>;
+  /**
+   * Forward an app-owned object route (a workspace read, a presence route)
+   * instead of serving the Api. Return the object-local path, or `undefined`
+   * when the request belongs to the Api.
+   */
+  readonly forward?: (
+    request: HttpServerRequest.HttpServerRequest,
+    stub: AgentConversationStub,
+  ) => Option.Option<string>;
 }
 
 /**
@@ -2341,6 +2350,17 @@ export const agentApiServe = (
         conversationOf: options.conversationOf,
         pathOf: () => livePath,
       });
+    }
+
+    if (options.forward !== undefined) {
+      const forwardedPath = options.forward(request, stub);
+
+      if (Option.isSome(forwardedPath)) {
+        return yield* agentApiForward(conversations, {
+          conversationOf: options.conversationOf,
+          pathOf: () => forwardedPath.value,
+        });
+      }
     }
 
     const path = options.path ?? (stub.path as HttpRouter.PathInput);
