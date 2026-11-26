@@ -110,6 +110,21 @@ export class AgentDeclarationError extends Schema.TaggedError<
  * bridge rejects an unexposable RPC: silently dropping the name would publish
  * less than the caller asked for.
  */
+/**
+ * A platform object or gateway could not answer a conversation request.
+ *
+ * The failure is the transport's, not the agent's: a Durable Object, actor, or
+ * gateway rejected or lost the call. Retry after the platform recovers; the
+ * conversation state is still in the object's storage.
+ */
+export class AgentPlatformError extends Schema.TaggedError<
+  AgentPlatformError,
+  { readonly brand: unique symbol }
+>()("AgentPlatformError", {
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
 export class AgentApiConfigError extends Schema.TaggedError<
   AgentApiConfigError,
   { readonly brand: unique symbol }
@@ -140,6 +155,7 @@ export type AgentError =
   | AgentRequestError
   | AgentApiConfigError
   | AgentLiveError
+  | AgentPlatformError
   | SandboxEnvError
   | AgentModelError
   | AgentToolkitError

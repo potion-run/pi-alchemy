@@ -5,7 +5,9 @@ import {
   makeDurableObjectState,
   migrateStorage,
 } from "@alchemy.run/rivet/DurableObjectState";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
+import type { AgentRemoteRpc } from "@potion.run/pi-alchemy";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -91,6 +93,11 @@ describe("RivetAgentObject", () => {
 
           expect(entries[0]?.kind).toBe("app.note");
           expect(entries[0]?.data).toStrictEqual({ text: "first" });
+
+          const agentEntries = actor["agentEntries"] as AgentRemoteRpc["agentEntries"];
+          const remoteEntries = yield* agentEntries({ conversationId: ROOT_CONVERSATION_ID });
+
+          expect(remoteEntries.items[0]?.kind).toBe("app.note");
 
           if (actor.fetch === undefined) throw new Error("the actor served no fetch");
 

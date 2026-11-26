@@ -32,7 +32,8 @@ import type { AgentLiveSocket } from "./AgentLive.ts";
 import { agentObject, type AgentObjectCore, type AgentObjectOptions } from "./AgentObject.ts";
 import { CloudflareAgentSession, type AgentObjectState } from "./Cloudflare.ts";
 import { cloudflareAgentSockets, type CloudflareAgentLiveState } from "./CloudflareAgentLive.ts";
-import { AgentDeclarationError } from "./Errors.ts";
+import { AgentDeclarationError, AgentPlatformError } from "./Errors.ts";
+import { messageOf } from "./Message.ts";
 import { Models } from "./ModelLock.ts";
 import type { PiDurableOptions } from "./PiDurable.ts";
 
@@ -435,7 +436,15 @@ const cloudflareConversationStub = (stub: CloudflareAgentStub): AgentConversatio
   const conversation: AgentConversationStub = {
     path: stub.path,
     remote: stub.remote,
-    fetch: (request) => stub.fetch(request).pipe(Effect.orDie),
+    fetch: (request) =>
+      stub.fetch(request).pipe(
+        Effect.mapError((cause) =>
+          AgentPlatformError.make({
+            message: `The Cloudflare object for this conversation could not answer. Cause: ${messageOf(cause)}. Fix: retry the request; if it repeats, check the Durable Object's logs and that its route is still declared.`,
+            cause,
+          }),
+        ),
+      ),
     fetcher: stub.fetcher,
     client: stub.client,
     root: stub.root,

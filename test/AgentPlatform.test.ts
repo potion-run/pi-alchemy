@@ -18,6 +18,7 @@ import * as Agent from "../src/Agent.ts";
 import { AgentApi, type HttpEffect } from "../src/AgentApi.ts";
 import { AgentConversations } from "../src/AgentConversations.ts";
 import { agentWebSocketClient } from "../src/AgentWebSocket.ts";
+import { AgentPlatformError } from "../src/Errors.ts";
 import {
   MemoryAgentPlatform,
   memoryAgentSockets,
@@ -229,6 +230,41 @@ describe("Agent platform", () => {
 
         expect(Option.isSome(first)).toBe(true);
         expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
+      }),
+    ),
+  );
+
+  it.effect("answers a platform transport failure with a 502", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* MemoryAgentPlatform(Assistant, options);
+        const stub = conversations.getByName("demo");
+
+        const failing = {
+          ...stub,
+          fetch: () =>
+            Effect.fail(
+              AgentPlatformError.make({
+                message: "The test object could not answer. Fix: retry.",
+                cause: new Error("gateway"),
+              }),
+            ),
+        };
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* AgentApi.forward(
+          { getByName: () => failing },
+          { conversationOf: () => "demo" },
+        ).pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(new Request("https://agent.test/api/agent")),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        expect(response.status).toBe(502);
       }),
     ),
   );

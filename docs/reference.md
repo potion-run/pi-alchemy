@@ -172,9 +172,10 @@ refuses `AgentApi.subset`, because a Foldkit app drives every live read.
 
 Every failure is a `Schema.TaggedError` whose `message` says what happened, why,
 and the fix. The barrel exports `AgentApiConfigError`, `AgentHostConflict`,
-`AgentLiveError`, `AgentModelError`, `AgentRequestError`, `AgentStartError`,
-`AgentToolkitError`, `AgentDeclarationError`, and `SandboxEnvError`, plus the
-`AgentError` union and the client-facing `AgentFailure` and `AgentReadFailure`.
+`AgentLiveError`, `AgentModelError`, `AgentPlatformError`, `AgentRequestError`,
+`AgentStartError`, `AgentToolkitError`, `AgentDeclarationError`, and
+`SandboxEnvError`, plus the `AgentError` union and the client-facing
+`AgentFailure` and `AgentReadFailure`.
 
 ## Tests
 

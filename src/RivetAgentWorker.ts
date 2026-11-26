@@ -27,6 +27,8 @@ import {
   type AgentRemoteRpc,
   type FetcherLike,
 } from "./AgentApi.ts";
+import { AgentPlatformError } from "./Errors.ts";
+import { messageOf } from "./Message.ts";
 
 /**
  * The actor declaration `RivetAgentObject` returns: the class phase's Effect,
@@ -133,7 +135,16 @@ const rivetConversationStub = (
     path,
     // SAFETY: the Rivet gateway exposes the flat RPC methods of the actor record; the neutral stub type is structural.
     remote: agentRemoteOfRpc(stub as unknown as AgentRemoteRpc),
-    fetch: (request) => stub.fetch(request).pipe(Effect.provideContext(runtime), Effect.orDie),
+    fetch: (request) =>
+      stub.fetch(request).pipe(
+        Effect.provideContext(runtime),
+        Effect.mapError((cause) =>
+          AgentPlatformError.make({
+            message: `The Rivet actor for this conversation could not answer. Cause: ${messageOf(cause)}. Fix: retry the request; if it repeats, check the actor gateway and control plane.`,
+            cause,
+          }),
+        ),
+      ),
     fetcher,
     client,
     root: agentRootConversation(client),

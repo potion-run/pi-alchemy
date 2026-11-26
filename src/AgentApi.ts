@@ -35,7 +35,7 @@ import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerError from "effect/http/HttpServerError";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
-import type * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -57,7 +57,12 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
-import { AgentApiConfigError, AgentRequestError, AgentStartError } from "./Errors.ts";
+import {
+  AgentApiConfigError,
+  AgentPlatformError,
+  AgentRequestError,
+  AgentStartError,
+} from "./Errors.ts";
 import { messageOf } from "./Message.ts";
 import * as Middleware from "./Middleware.ts";
 import { agentRequestOf, type AgentHandle } from "./PiDurable.ts";
@@ -513,7 +518,7 @@ export interface AgentConversationStub {
   /** Forward one HTTP or WebSocket request to the object. */
   readonly fetch: (
     request: HttpServerRequest.HttpServerRequest,
-  ) => Effect.Effect<HttpServerResponse.HttpServerResponse>;
+  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, AgentPlatformError>;
   /** The object as an `AgentApi` `FetcherLike`, for any `AgentApiClass`. */
   readonly fetcher: FetcherLike;
   /** The default `AgentApi` client for this object; it lives in the caller's `Scope`. */
@@ -608,7 +613,17 @@ export const agentApiForward = (
     const rewritten = new Request(new URL(path, current), web);
 
     return yield* stub.fetch(HttpServerRequest.fromWeb(rewritten));
-  });
+  }).pipe(
+    Effect.catchTag("AgentPlatformError", () =>
+      Effect.logError("The agent host could not answer the forwarded request").pipe(
+        Effect.as(
+          HttpServerResponse.text("The agent host could not answer the request.", {
+            status: 502,
+          }),
+        ),
+      ),
+    ),
+  );
 
 /**
  * Resolve the first conversation a host opened, the one its object serves.

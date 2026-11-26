@@ -124,6 +124,7 @@ export {
   AgentHostConflict,
   AgentLiveError,
   AgentModelError,
+  AgentPlatformError,
   AgentRequestError,
   AgentStartError,
   AgentToolkitError,
