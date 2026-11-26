@@ -47,6 +47,7 @@ pnpm typecheck       # tsrs (The Effect-patched TypeScript 7)
 pnpm lint:types      # effect-tsgo diagnostics, warnings are errors
 pnpm check:snippets  # tsrs over docs/snippets, so doc examples cannot drift
 pnpm check:docs      # every README/docs fence renders its checked module
+pnpm check:upstream  # adapted files still match their pinned upstream
 pnpm test            # vitest against a real Harness
 ```
 
@@ -142,6 +143,10 @@ has not run: `pnpm install`.
   refreshes the source mirrors.
 - `scripts/release/` — the changelog generator copied from alchemy. Run it via
   `pnpm release:notes <tag>`; it owns no state and only edits `CHANGELOG.md`.
+- `scripts/upstream/` — `links.json` links every module adapted from alchemy to
+  the upstream file it tracks and that file's fingerprint, and `check.ts` fails
+  the gate when a pin or fingerprint moves; `docs/upstream.md` is the policy and
+  refresh loop.
 - `skills/pi-alchemy/SKILL.md` — the agent-facing convention, shipped in the
   tarball so a coding agent wires the seam, the host, the Api, and the tool
   bridges the way this package intends.

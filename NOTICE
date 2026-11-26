@@ -12,10 +12,21 @@ This product depends on pi-durable, chord, and the pi packages
 the Effect library (https://effect.website), also MIT.
 
 The release-note generator in scripts/release/, the hibernating WebSocket RPC
-transport in src/CloudflareAgentLive.ts, and the Api/middleware shape in
-src/AgentApi.ts and src/Middleware.ts are adapted from alchemy
+transport in src/AgentLive.ts and its Cloudflare adapter in
+src/CloudflareAgentLive.ts, and the Api surface in src/AgentApi.ts,
+src/Middleware.ts, src/AgentCli.ts, src/AgentFoldkit.ts, src/AgentHttpApi.ts,
+src/Domain.ts, and src/AgentMcp.ts are adapted from alchemy
 (https://github.com/alchemy-run/alchemy), licensed under the Apache License,
-Version 2.0. Upstream paths: packages/domain/src/Api.ts (client, protocols,
-`Client` service), packages/domain/src/Middleware.ts,
-packages/domain/src/Foldkit.ts (Commands, `Failure`, watches), and
+Version 2.0. The Cloudflare Durable Object declaration in src/CloudflareAgent.ts,
+the object factory in src/CloudflareAgentObject.ts, and the socket adapter in
+src/CloudflareAgentLive.ts follow alchemy and @alchemy.run/cloudflare's Worker
+and Durable Object surfaces. Upstream paths: packages/domain/src/Api.ts
+(client, protocols, `Client` service), packages/domain/src/Middleware.ts,
+packages/domain/src/Cli.ts, packages/domain/src/Foldkit.ts (Commands,
+`Failure`, watches), packages/domain/src/Http.ts, packages/domain/src/Ai.ts
+(toolkit and MCP generation), src/Workers/Workerd/RpcWebSocket.ts,
+src/Workers/Workerd/WebSocket.ts, src/Workers/Worker.ts,
+src/Workers/DurableObject.ts (@alchemy.run/cloudflare), and
 packages/domain/src/Cloudflare/index.ts (`layerDurableObjects`).
+scripts/upstream/links.json records the exact package, path, and fingerprint of
+each link; docs/upstream.md documents the review loop.

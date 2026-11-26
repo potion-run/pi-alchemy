@@ -281,6 +281,42 @@ describe("agentObject", () => {
     ),
   );
 
+  it.effect("runs each app socket hook once per event", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = makeSockets();
+        const socket = makeSocket();
+        const seen: Array<string> = [];
+
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            live: { path: "/live" },
+            socketHandlers: {
+              message: (_socket, _message) => {
+                seen.push("message");
+              },
+              close: (_socket, code) => {
+                seen.push(`close:${code}`);
+              },
+              error: () => {
+                seen.push("error");
+              },
+            },
+          },
+          runtime(fake.sockets),
+        );
+
+        yield* core.fetch(liveRequest());
+        yield* core.webSocketMessage(socket, "ping");
+        yield* core.webSocketClose(socket, 1000, "bye");
+        yield* core.webSocketError(socket, new Error("boom"));
+
+        expect(seen).toStrictEqual(["message", "close:1000", "error"]);
+      }),
+    ),
+  );
+
   it.effect("fails a live route on a host with no sockets", () =>
     Effect.gen(function* () {
       const failure = yield* Effect.flip(

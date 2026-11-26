@@ -1,3 +1,4 @@
+// upstream: alchemy src/Workers/Worker.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 import type { SessionEnd } from "@earendil-works/pi-durable";
 import { reifyBoundConfigProvider } from "alchemy/Runtime";
 import type * as Config from "effect/Config";
@@ -5,10 +6,11 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
-import type { AgentDefinition } from "./Agent.ts";
-import type { AgentConfig, AgentDefinitionRef } from "./AgentHost.ts";
+import { configForDefinition, type AgentDefinition } from "./Agent.ts";
+import type { AgentConfig } from "./AgentHost.ts";
 import {
   agentObject,
+  coreOptionsOf,
   type AgentObjectApiOptions,
   type AgentObjectCore,
   type AgentObjectOptions,
@@ -121,45 +123,19 @@ export interface CloudflareAgentObjectClass<Env> {
   new (ctx: CloudflareAgentObjectContext, env: Env): CloudflareAgentObjectInstance<Env>;
 }
 
-const definitionRef = (definition: AgentDefinition): AgentDefinitionRef => ({
-  agentName: definition.agentName,
-  definitionId: definition.definitionId,
-});
-
-const resolvedConfig = (definition: AgentDefinition, config: AgentConfig): AgentConfig => ({
-  ...config,
-  definition: definitionRef(definition),
-});
-
 const coreOptions = <Env>(
   ctx: CloudflareAgentObjectContext,
   env: Env,
   options: CloudflareAgentObjectOptions<Env>,
-): AgentObjectOptions => {
-  const core: AgentObjectOptions = {};
-
-  if (options.live !== undefined) core.live = options.live;
-
-  if (options.provide !== undefined) core.provide = options.provide;
-
-  if (options.api !== undefined) core.api = options.api;
-
-  const fetch = options.fetch;
-
-  if (fetch !== undefined) core.fetch = (request, session) => fetch(request, { env, session });
-
-  const closed = options.onHarnessClosed;
-
-  if (closed !== undefined) {
-    core.onHarnessClosed = (end) =>
+): AgentObjectOptions =>
+  coreOptionsOf(options, {
+    fetch: (fetch, request, session) => fetch(request, { env, session }),
+    closed: (closed, end, _session) =>
       closed(end, {
         env,
         abort: (reason) => ctx.abort?.(reason),
-      });
-  }
-
-  return core;
-};
+      }),
+  });
 
 const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => ({
   // SAFETY: a live route asks for the hibernating WebSocket API, which a workerd Durable Object state provides. A class that never sets `live` never reads it.
@@ -240,7 +216,7 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
         reifyBoundConfigProvider(ConfigProvider.fromUnknown(bindings), bindings),
       );
 
-      const resolved = Effect.map(config, (value) => resolvedConfig(definition, value));
+      const resolved = Effect.map(config, (value) => configForDefinition(definition, value));
 
       // The scope lives with the object: the Harness is closed by the platform's
       // teardown, never by a request.

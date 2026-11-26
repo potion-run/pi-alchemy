@@ -1,0 +1,145 @@
+{
+  "refs": {
+    "alchemy": "2.0.0-beta.87",
+    "@alchemy.run/domain": "v2.0.0-beta.87"
+  },
+  "links": [
+    {
+      "module": "src/Middleware.ts",
+      "adaptation": "The middleware list types (`List`, `Provides`, `Errors`, `Apply`) that an Api declares and applies to its RPCs.",
+      "review": "Confirm `Apply` still adds middleware in declaration order, and that `Provides` and `Errors` still match effect/rpc's `RpcMiddleware` types after an effect bump.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Middleware.ts",
+          "sha256": "617bd09dc3a193e88b8f6d1694c1d0afb07a93b3e9e5f4b90a1975138b19b8af"
+        }
+      ]
+    },
+    {
+      "module": "src/AgentApi.ts",
+      "adaptation": "The Api class's shape: the RPC group, the typed client and its failure mapping, the `Client` service, and the in-process, fetcher, and HTTP protocol layers.",
+      "review": "Re-check every published RPC and live stream against the client surface and the `Client` service, confirm the three protocol layers still encode the same wire shapes, and that the client-allocated `commandId` still becomes the submission's `requestId`.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Api.ts",
+          "sha256": "e2b19281430ab64e1e5172375ea14e4f40cb4b1673ce43bbff0ffa347f77c7e5"
+        }
+      ]
+    },
+    {
+      "module": "src/AgentCli.ts",
+      "adaptation": "The generated CLI: one command per one-shot RPC, kebab-cased names, the headers and payload flags, and the served-subset filter.",
+      "review": "Confirm each one-shot RPC still yields exactly one command, the flags still round-trip the payload, and the served subset still hides what the Api does not expose.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Cli.ts",
+          "sha256": "2bd8bd87a2b8315e89ea9ff26201a4f836014a3a375dca39a4b11a870a974e3b"
+        }
+      ]
+    },
+    {
+      "module": "src/AgentFoldkit.ts",
+      "adaptation": "The Foldkit surface: command ids, the `AgentHeaders` service, commands, the failure message, and the conversation and activity watches.",
+      "review": "Confirm the command constructors still carry their ids and headers, the failure mapping still covers every client failure, and each watch still closes its subscription when the model unmounts.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Foldkit.ts",
+          "sha256": "90a61e194c1551988fa5e03d9ad670b18fb9ee9a78d35bc2db02dc6e04130104"
+        }
+      ]
+    },
+    {
+      "module": "src/AgentHttpApi.ts",
+      "adaptation": "The OpenAPI document and HTTP endpoints generated from the published one-shot RPCs, including the path, parameter, and error derivation.",
+      "review": "Compare the generated endpoints and OpenAPI document with the one-shot calls, including payload decoding, error mapping, and the exposed-subset filter.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Http.ts",
+          "sha256": "606e0662945e3e71fb75bfb4102a2dce6283840a9cc6a22d9e0db3212adc9e81"
+        }
+      ]
+    },
+    {
+      "module": "src/Domain.ts",
+      "adaptation": "The `toToolkit` shape: one `effect/ai` tool per published one-shot call, tool names derived from the RPC, and the served and exposed filters.",
+      "review": "Confirm a new one-shot call becomes exactly one tool, the name and description derivation still matches, and the payload and success schemas are taken from the RPC rather than restated.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Ai.ts",
+          "sha256": "5778f7bc08e7cdf07e763dc2002cc6f234b2e72ed25ee9dca832cf3d9c66f725"
+        }
+      ]
+    },
+    {
+      "module": "src/AgentMcp.ts",
+      "adaptation": "`toMcp`: the MCP toolkit built from the same servable operations, including the tool-name cap and the duplicate-tool rejection.",
+      "review": "Confirm the MCP tool list still matches the servable one-shot calls, and that name truncation and collisions still fail loudly rather than dropping a tool.",
+      "sources": [
+        {
+          "package": "@alchemy.run/domain",
+          "path": "packages/domain/src/Ai.ts",
+          "sha256": "5778f7bc08e7cdf07e763dc2002cc6f234b2e72ed25ee9dca832cf3d9c66f725"
+        }
+      ]
+    },
+    {
+      "module": "src/AgentLive.ts",
+      "adaptation": "The hibernating RPC socket: the schema-versioned attachment, accept/list/restore, the ping auto-response, message routing into an Effect RPC server, and the reset close.",
+      "review": "Re-check the attachment version and key, the wake restore path over `all(tag)`, the ping/pong pair, and the close codes against the upstream transport; the agent's attachment schema is ours, not upstream's.",
+      "sources": [
+        {
+          "package": "alchemy",
+          "path": "src/Workers/Workerd/RpcWebSocket.ts",
+          "sha256": "2c0d53f0e050283d643143ceea70838e073d106acddcc1ccce5f792cf0667c09"
+        }
+      ]
+    },
+    {
+      "module": "src/CloudflareAgentLive.ts",
+      "adaptation": "The Cloudflare socket adapter: alchemy's `acceptWebSocketPair` builds the accepted pair and its `101` response, and this module adds `ctx.acceptWebSocket`, the runtime ping auto-response pair, and the attachment codec used on every socket.",
+      "review": "Confirm the native socket surface (`acceptWebSocket`, `serializeAttachment`, the auto-response pair) and the hibernation tags still match what workerd exposes and what alchemy wraps, and that the accepted `Response` still carries the client half.",
+      "sources": [
+        {
+          "package": "alchemy",
+          "path": "src/Workers/Workerd/WebSocket.ts",
+          "sha256": "d65e8f1ed0a13f27075b7eaf5bd94575598f2eba9b0a9c7a1392bfd51af4b23c"
+        },
+        {
+          "package": "@alchemy.run/cloudflare",
+          "path": "src/Workers/WebSocket.ts",
+          "sha256": "7b368f8b474b007a24093fa2cb46e6d1e09338a0fce0e8834c82a6b87e8b772f"
+        }
+      ]
+    },
+    {
+      "module": "src/CloudflareAgent.ts",
+      "adaptation": "The inline Durable Object declaration: the tag helper, the namespace and stub types (`getByName`, `idFromName`, `jurisdiction`, `locationHint`), and the fetch-based stub.",
+      "review": "Confirm the namespace surface and stub options still match alchemy's `DurableObject` tag, and that a declared agent still yields the class export, binding, and SQLite migration with no hand-written config.",
+      "sources": [
+        {
+          "package": "@alchemy.run/cloudflare",
+          "path": "src/Workers/DurableObject.ts",
+          "sha256": "379169559ec7bd253ea07033a75ec9b2ea99149097ef9ea85cdf4a039cb0975f"
+        }
+      ]
+    },
+    {
+      "module": "src/CloudflareAgentObject.ts",
+      "adaptation": "The Worker runtime's `ConfigProvider` over `env`, with its `ALCHEMY_PHASE: runtime` pin, and the per-instance constructor ceremony the object factory reuses.",
+      "review": "Confirm the `ConfigProvider` composition (`reifyBoundConfigProvider`, phase fallback) and the per-instance build still match alchemy's Worker runtime, so `Models.fromConfig` reads the same values.",
+      "sources": [
+        {
+          "package": "alchemy",
+          "path": "src/Workers/Worker.ts",
+          "sha256": "72b18757ecbff19eac8c773cd620f02b6605b9b15aabac838c30e8bf92ed87bf"
+        }
+      ]
+    }
+  ]
+}

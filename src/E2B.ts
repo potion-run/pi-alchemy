@@ -43,15 +43,19 @@ import {
   bytesOf,
   commandOf,
   concatBytes,
+  decodeText,
+  directoryError,
   dirReaderOf,
   dirnameOf,
+  joinPath,
   outputTapOf,
-  normalizePath,
   readLines,
+  resolvePath,
   spillOf,
   textLineReaderOf,
   timeoutSecondsOf,
   type OutputTap,
+  type SandboxChild as SandboxEnvChild,
   type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
 import { listFilesOf } from "./SandboxListing.ts";
@@ -135,9 +139,11 @@ export interface SandboxExecResult {
 export type SandboxOutput = SandboxEnvOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
-export interface SandboxChild extends Pick<Sandbox.Process<SandboxFailure>, "output" | "kill"> {
-  readonly wait: Effect.Effect<SandboxExecResult, SandboxFailure, RuntimeContext>;
-}
+export interface SandboxChild extends SandboxEnvChild<
+  SandboxFailure,
+  RuntimeContext,
+  SandboxExecResult
+> {}
 
 /** The sandbox calls one conversation's environment uses; E2B's `E2BSandbox` satisfies it. */
 export interface SandboxHandle {
@@ -207,10 +213,6 @@ export { SandboxEnvError };
 const DEFAULT_HOME = "/home/user";
 
 const TEMP_ROOT = "/tmp";
-
-const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
-
-const decodeText = (bytes: Uint8Array): string => textDecoder.decode(bytes);
 
 const fileKindOf = (type: string): FileKind | undefined => {
   if (type === "FILE_TYPE_FILE") return "file";
@@ -282,30 +284,6 @@ const executionErrorOf = (
   }
 
   return new ExecutionError("unknown", messageOf(failure), new Error(messageOf(failure)));
-};
-
-/**
- * `~` expansion for the sandbox's user account; it runs before `normalizePath`,
- * which is why a home with a trailing slash still resolves to one path.
- */
-const expandHome = (home: string, path: string): string => {
-  if (path === "~") return home;
-
-  if (S.startsWith("~/")(path)) return `${home}/${S.slice(2)(path)}`;
-
-  return path;
-};
-
-const joinPath = (parts: readonly string[]): string => {
-  const joined = Arr.join("/")(parts);
-
-  return normalizePath(joined, S.startsWith("/")(joined) ? "rooted" : "relative");
-};
-
-const resolvePath = (home: string, cwd: string, path: string): string => {
-  const expanded = expandHome(home, path);
-
-  return normalizePath(S.startsWith("/")(expanded) ? expanded : `${cwd}/${expanded}`, "rooted");
 };
 
 // oxlint-disable-next-line effecttsgo/crypto-random-uuid -- a temp name inside the sandbox only needs uniqueness, and `effect/crypto` is an unstable module this Worker-safe adapter does not pull in.
@@ -491,7 +469,8 @@ const makeEnv = (
   const statEntry = (path: string, context: PiContext) =>
     file(sandbox.files.stat(path), path, context);
 
-  const resolve = (path: string): string => resolvePath(home, env.cwd, path);
+  const resolve = (path: string): string =>
+    resolvePath(path, { home, cwd: env.cwd, mode: "rooted" });
 
   const readText = async (path: string, context: PiContext): Promise<Result<string, FileError>> => {
     const resolved = resolve(path);
@@ -692,9 +671,7 @@ const makeEnv = (
       if (!info.ok) return info;
 
       if (fileKindOf(stat.value.type) === "directory") {
-        return err(
-          new FileError("is_directory", "EISDIR: illegal operation on a directory, read", resolved),
-        );
+        return directoryError("read", resolved);
       }
 
       if (fileKindOf(stat.value.type) !== "file" && stat.value.isSymlink !== true) {
@@ -1302,7 +1279,12 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
 
   return async (target, context) => {
     const sandbox = await sandboxFor(target.conversationId, context);
-    const cwd = resolvePath(home, home, target.cwd ?? options.cwd ?? home);
+
+    const cwd = resolvePath(target.cwd ?? options.cwd ?? home, {
+      home,
+      cwd: home,
+      mode: "rooted",
+    });
 
     return makeEnv(sandbox, { home, cwd }, run, fork);
   };

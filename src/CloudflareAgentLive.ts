@@ -1,10 +1,14 @@
+// upstream: alchemy src/Workers/Workerd/WebSocket.ts and @alchemy.run/cloudflare src/Workers/WebSocket.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprints.
 /**
  * The Cloudflare half of the agent's live-read transport: accept hibernatable
  * sockets with `ctx.acceptWebSocket`, keep them at the edge, and answer pings
  * with the runtime's auto-response pair. The transport itself is shared with
- * every host in `AgentLive.ts`.
+ * every host in `AgentLive.ts`; the accepted pair and its `101` response come
+ * from alchemy's `acceptWebSocketPair` (see `pnpm check:upstream`).
  */
+import { acceptWebSocketPair } from "alchemy/Workers/Workerd/WebSocket";
 import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Schema from "effect/Schema";
 import {
   hibernatingAgentLive as agentLive,
@@ -38,9 +42,8 @@ export interface CloudflareAgentLiveState {
   abort?(reason?: string): void;
 }
 
-// SAFETY: a workerd Durable Object exposes `WebSocketPair` and its auto-response pair; this adapter only runs on that host.
+// SAFETY: a workerd Durable Object exposes `WebSocketRequestResponsePair`; `WebSocketPair` itself is read by alchemy's `acceptWebSocketPair`. This adapter only runs on that host.
 const workerd = globalThis as typeof globalThis & {
-  readonly WebSocketPair: new () => [RawWebSocket, RawWebSocket];
   readonly WebSocketRequestResponsePair?: new (
     request: string,
     response: string,
@@ -57,19 +60,25 @@ export const cloudflareAgentSockets = (state: CloudflareAgentLiveState): AgentLi
 
   const sockets: AgentLiveSockets = {
     accept: (tags) =>
-      Effect.sync(() => {
-        const pair = new workerd.WebSocketPair();
-        const socket = pair[1];
+      Effect.gen(function* () {
+        const context = yield* Effect.context<never>();
 
-        state.acceptWebSocket(socket, tags);
+        const [response, socket] = yield* acceptWebSocketPair(
+          {
+            acceptWebSocket: (peer, acceptTags) =>
+              // SAFETY: the pair wraps the same native server socket the runtime later hands to `webSocketMessage`, and that native identity is what the transport keys `bySocket` on.
+              Effect.sync(() => state.acceptWebSocket(peer.ws as RawWebSocket, acceptTags)),
+          },
+          tags,
+        );
 
-        // SAFETY: a workerd `Response` accepts the `webSocket` upgrade field; the DOM type does not declare it.
-        const response = new Response(null, {
-          status: 101,
-          webSocket: pair[0],
-        } as ResponseInit & { readonly webSocket: RawWebSocket });
-
-        return [response, socket] as const;
+        // The pair's `101` carries the client half and no headers, so `toWeb`
+        // returns the accepted `Response` as it is, socket included.
+        // SAFETY: the wrapper's `ws` is the native server socket `acceptWebSocketPair` just accepted, and it is the identity the runtime hands back to `webSocketMessage`.
+        return [
+          HttpServerResponse.toWeb(response, { context }),
+          socket.ws as RawWebSocket,
+        ] as const;
       }),
     all: (tag) => Effect.sync(() => state.getWebSockets(tag)),
     waitUntil: (effect) =>

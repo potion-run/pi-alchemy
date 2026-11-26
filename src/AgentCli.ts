@@ -1,5 +1,6 @@
+// upstream: @alchemy.run/domain packages/domain/src/Cli.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/cli and effect/rpc are this module's contract: the CLI is generated from the agent's published RPC group. effect is pinned exactly, so the adapter moves with it. */
-/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, enfect/prefer-option-over-null -- this module erases each call's payload and success type only after the RPC codec decoded it at the boundary; the erased shapes are what one generated command handler has to accept. */
+/* oxlint-disable anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type -- this module erases each call's payload and success type only after the RPC codec decoded it at the boundary; the erased shapes are what one generated command handler has to accept. */
 import * as Arr from "effect/Array";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
@@ -9,19 +10,22 @@ import * as Effect from "effect/Effect";
 import type * as Headers from "effect/http/Headers";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
-import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as SchemaAST from "effect/SchemaAST";
 import type * as Scope from "effect/Scope";
 import {
-  AgentApi,
   AgentApiDescriptions,
+  agentCallOf,
+  agentHeadersOf,
+  selectedAgentCalls,
   type AgentClient,
-  type AgentClientFailure,
+  type AgentOneShotTag,
   type AgentRpcs,
   type AgentApiTag,
 } from "./AgentApi.ts";
 import { AgentApiConfigError } from "./Errors.ts";
+import { messageOf } from "./Message.ts";
 
 /**
  * A command line for one `AgentApi` URL: one subcommand per exposed call that
@@ -56,62 +60,7 @@ export const kebab = (name: string): string =>
 const RESERVED = new Set(["json", "help", "version", "wizard", "completions", "log-level"]);
 
 /** The one-shot tags: every call whose success is not a stream. */
-export type AgentOneShotTag = Exclude<
-  AgentApiTag,
-  "Conversation.watch" | "Activity.watch" | "Conversations.watch"
->;
-
-const oneShot = (rpc: Rpc.AnyWithProps): boolean => !RpcSchema.isStreamSchema(rpc.successSchema);
-
-const oneShotTags = (): ReadonlyArray<string> =>
-  Arr.map(
-    Arr.filter(Arr.fromIterable(AgentApi.group.requests.values()), oneShot),
-    (rpc) => rpc._tag,
-  );
-
-const rpcOf = (tag: AgentApiTag): Rpc.AnyWithProps | undefined =>
-  // SAFETY: every value in `AgentApi.group.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
-  AgentApi.group.requests.get(tag) as Rpc.AnyWithProps | undefined;
-
-/** The exposed calls, or a construction failure that names what a CLI can expose. */
-const selectedOf = (
-  surface: string,
-  expose: ReadonlyArray<AgentApiTag>,
-): ReadonlyArray<Rpc.AnyWithProps> => {
-  const oneShots = oneShotTags();
-
-  const streams = Arr.filter(
-    Arr.fromIterable(AgentApi.group.requests.values()),
-    (rpc) => !oneShot(rpc),
-  );
-
-  const streamTags = new Set(Arr.map(streams, (rpc) => rpc._tag));
-
-  const invalid = Arr.filter(expose, (tag) => {
-    const rpc = rpcOf(tag);
-
-    return rpc === undefined || !oneShot(rpc);
-  });
-
-  if (invalid.length > 0) {
-    const what = Arr.map(invalid, (tag) =>
-      streamTags.has(tag) ? `"${tag}" (a stream)` : `"${tag}"`,
-    );
-
-    throw AgentApiConfigError.make({
-      message: `The agent ${surface} cannot expose ${Arr.join(what, ", ")}. It publishes only calls that return once, and ${Arr.join(
-        Arr.map(oneShots, (tag) => `"${tag}"`),
-        ", ",
-      )} are the one-shot calls of AgentApi. Fix: list those tags in \`expose\`, or use AgentApi's own client for streams.`,
-      cause: new Error(`Not one-shot AgentApi calls: ${Arr.join(invalid, ", ")}`),
-    });
-  }
-
-  return Arr.filter(
-    Arr.map(expose, (tag) => rpcOf(tag)),
-    (rpc): rpc is Rpc.AnyWithProps => rpc !== undefined,
-  );
-};
+export type { AgentOneShotTag } from "./AgentApi.ts";
 
 type FieldKind =
   | { readonly kind: "string" }
@@ -238,54 +187,8 @@ const parseValue = (text: string): unknown => {
   }
 };
 
-const messageOf = (error: unknown): string => {
-  for (let at = error, depth = 0; at !== undefined && depth < 5; depth++) {
-    // SAFETY: `error` is an unknown thrown value narrowed through its message/reason/cause chain; every read is optional.
-    const { message, reason, cause } = at as {
-      message?: unknown;
-      reason?: { message?: unknown; cause?: unknown };
-      cause?: unknown;
-    };
-
-    const own = Arr.findFirst(
-      [reason?.message, message],
-      (candidate): candidate is string =>
-        Predicate.isString(candidate) &&
-        // oxlint-disable-next-line effecttsgo/prefer-effect-string -- the trim only rejects a blank message; a non-blank trimmed value is not the value returned.
-        candidate.trim() !== "",
-    );
-
-    if (Option.isSome(own)) return own.value;
-
-    at = reason?.cause ?? cause;
-  }
-
-  return String(error);
-};
-
 const userError = (message: string, cause?: unknown) =>
   CliError.UserError.make({ cause: cause ?? message, userMessage: message });
-
-const callOf = <Rpcs extends Rpc.Any = AgentRpcs>(
-  client: AgentClient<Rpcs>,
-  tag: AgentOneShotTag,
-  payload: unknown,
-  headers: Headers.Input | undefined,
-): Effect.Effect<unknown, AgentClientFailure<Rpcs>> => {
-  // SAFETY: every one-shot tag is a call on the concrete agent client; the cast only erases the per-tag payload and success types and widens the failure channel to the Api's middleware errors.
-  const call = client as unknown as (
-    tag: AgentOneShotTag,
-    payload: unknown,
-    options?: { readonly headers?: Headers.Input },
-  ) => Effect.Effect<unknown, AgentClientFailure>;
-
-  // SAFETY: `selectedOf` admitted only one-shot tags, and the flat client validates the payload against the tag's own schema; erasing the per-tag success type lets one handler print or return any of them.
-  return call(
-    tag,
-    payload as never,
-    headers === undefined ? undefined : { headers },
-  ) as Effect.Effect<unknown, AgentClientFailure<Rpcs>>;
-};
 
 const commandOf = <E, R, RConnect, Rpcs extends Rpc.Any = AgentRpcs>(
   connect: Effect.Effect<AgentClient<Rpcs>, never, RConnect | Scope.Scope>,
@@ -333,33 +236,23 @@ const commandOf = <E, R, RConnect, Rpcs extends Rpc.Any = AgentRpcs>(
           payload[field.name] = field.kind.kind === "json" ? parseValue(decoded) : value.value;
         }
 
-        const headers =
-          options.headers === undefined
-            ? undefined
-            : Effect.isEffect(options.headers)
-              ? yield* options.headers
-              : options.headers;
+        const headers = yield* agentHeadersOf(options.headers);
 
         const client = yield* connect;
 
         const body = fields.length === 0 ? undefined : payload;
 
-        const call = callOf<Rpcs>(client, tag, body, headers);
+        const outcome = yield* Effect.result(agentCallOf<Rpcs>(client, tag, body, headers));
 
-        const outcome = yield* call.pipe(
-          Effect.map((value) => ({ ok: true as const, value })),
-          Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
-        );
-
-        if (!outcome.ok) {
+        if (Result.isFailure(outcome)) {
           // oxlint-disable-next-line effecttsgo/global-json-in-effect -- stderr is a CLI text sink, so the Api failure is printed as its wire JSON.
-          yield* Console.error(JSON.stringify(outcome.error, null, 2));
+          yield* Console.error(JSON.stringify(outcome.failure, null, 2));
 
-          return yield* userError(`${tag} failed. ${messageOf(outcome.error)}`, outcome.error);
+          return yield* userError(`${tag} failed. ${messageOf(outcome.failure)}`, outcome.failure);
         }
 
         // oxlint-disable-next-line effecttsgo/global-json-in-effect -- stdout is a CLI text sink, so the success is printed as JSON.
-        yield* Console.log(JSON.stringify(outcome.value, null, 2));
+        yield* Console.log(JSON.stringify(outcome.success, null, 2));
       }),
     );
 
@@ -398,16 +291,19 @@ export const agentCli = <E = never, R = never, RConnect = never, Rpcs extends Rp
   CliError.UserError | E,
   R | Exclude<RConnect, Scope.Scope>
 > => {
-  const selected = selectedOf("CLI", options.expose);
+  const selected = selectedAgentCalls(
+    "CLI",
+    "It publishes only calls that return once",
+    options.expose,
+  );
+
   const name = options.name ?? "agent";
 
   const commands = Arr.map(selected, (rpc) => {
-    // SAFETY: `selectedOf` returned only one-shot RPCs, so its tag is one of `AgentOneShotTag`.
+    // SAFETY: `selectedAgentCalls` admitted only one-shot calls, so this tag is an `AgentOneShotTag`.
     const tag = rpc._tag as AgentOneShotTag;
-    // SAFETY: `selectedOf` reads constructed RPCs from `AgentApi.group.requests`; the group's map type only erased their schema fields.
-    const constructed = rpc as Rpc.AnyWithProps;
 
-    return commandOf(connect, tag, constructed, options);
+    return commandOf(connect, tag, rpc, options);
   });
 
   // SAFETY: a subcommand list is the one place the CLI's precise command type cannot be inferred, and every command was built by `commandOf`.

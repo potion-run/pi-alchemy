@@ -36,7 +36,12 @@ import {
   type ConfigureConversationPayload,
   type EntriesPayload,
 } from "./AgentApi.ts";
-import { classifyAgentFailure, denialsOf, type AgentFailure } from "./AgentFailure.ts";
+import {
+  classifyAgentFailure,
+  classifyCause,
+  denialsOf,
+  type AgentFailure,
+} from "./AgentFailure.ts";
 import type { Accepted, AgentInfo, ConversationListFrame, ConversationFrame } from "./Protocol.ts";
 
 /** The high-level atoms client's optional configuration. */
@@ -282,16 +287,14 @@ export function makeAgentChat<Name extends string, Rpcs extends Rpc.Any = AgentR
   ): Stream.Stream<A, AgentFailure<Rpcs>, R> =>
     stream.pipe(
       Stream.catchCause((cause) => {
-        if (Cause.hasDies(cause)) {
-          return Stream.fail(classifyAgentFailure(denials, cause));
+        const classified = classifyCause(cause);
+
+        if (classified.kind === "interruption") {
+          // SAFETY: classification ruled out every typed failure, so an interruption-only cause re-failed here preserves cancellation.
+          return Stream.failCause(cause as Cause.Cause<never>);
         }
 
-        const error = cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
-
-        return error === undefined
-          ? // SAFETY: no typed failure remains and `hasDies` was ruled out, so the cause is interruption-only; re-failing it preserves cancellation.
-            Stream.failCause(cause as Cause.Cause<never>)
-          : Stream.fail(classifyAgentFailure(denials, cause));
+        return Stream.fail(classifyAgentFailure(denials, cause));
       }),
     );
 
@@ -300,16 +303,14 @@ export function makeAgentChat<Name extends string, Rpcs extends Rpc.Any = AgentR
   ): Effect.Effect<A, AgentFailure<Rpcs>, ClientKey<Name>> =>
     effect.pipe(
       Effect.catchCause((cause) => {
-        if (Cause.hasDies(cause)) {
-          return Effect.fail(classifyAgentFailure(denials, cause));
+        const classified = classifyCause(cause);
+
+        if (classified.kind === "interruption") {
+          // SAFETY: classification ruled out every typed failure, so an interruption-only cause re-failed here preserves cancellation.
+          return Effect.failCause(cause as Cause.Cause<never>);
         }
 
-        const error = cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
-
-        return error === undefined
-          ? // SAFETY: no typed failure remains and `hasDies` was ruled out, so the cause is interruption-only; re-failing it preserves cancellation.
-            Effect.failCause(cause as Cause.Cause<never>)
-          : Effect.fail(classifyAgentFailure(denials, cause));
+        return Effect.fail(classifyAgentFailure(denials, cause));
       }),
     );
 

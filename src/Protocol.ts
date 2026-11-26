@@ -28,7 +28,8 @@ const typed = <T>(schema: Schema.Top): Schema.Codec<T, T, never, never> =>
   // SAFETY: pi-durable's branded ids and pi-ai messages have no Schema at this pin; the structural shape is what the wire validates, and the claimed type is the Harness record type.
   schema as Schema.Codec<T, T, never, never>;
 
-const Id = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
+/** A positive integer id: every record id and id-valued query field on the wire. */
+export const IdSchema = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
 
 const Message = Schema.Unknown;
 
@@ -91,22 +92,22 @@ export const ConversationRecordSchema: Schema.Codec<
   never
 > = typed(
   Schema.Struct({
-    id: Id,
-    parent: Schema.optionalKey(Schema.Struct({ conversationId: Id, at: Id })),
-    owner: Schema.optionalKey(Schema.Struct({ conversationId: Id, taskId: Id })),
+    id: IdSchema,
+    parent: Schema.optionalKey(Schema.Struct({ conversationId: IdSchema, at: IdSchema })),
+    owner: Schema.optionalKey(Schema.Struct({ conversationId: IdSchema, taskId: IdSchema })),
   }),
 );
 
 export const EntryRecordSchema: Schema.Codec<EntryRecord, EntryRecord, never, never> = typed(
   Schema.Struct({
-    id: Id,
-    conversationId: Id,
+    id: IdSchema,
+    conversationId: IdSchema,
     kind: Schema.String,
     model: Schema.optionalKey(Message.pipe(Schema.Array)),
     data: Schema.optionalKey(Schema.MutableJson),
-    head: Schema.optionalKey(Id),
+    head: Schema.optionalKey(IdSchema),
     edits: Schema.optionalKey(Schema.Unknown.pipe(Schema.Array)),
-    byTaskId: Schema.optionalKey(Id),
+    byTaskId: Schema.optionalKey(IdSchema),
   }),
 );
 
@@ -119,7 +120,7 @@ export const ConversationViewSchema: Schema.Codec<
   Schema.Struct({
     conversation: ConversationRecordSchema,
     entries: EntryRecordSchema.pipe(Schema.Array),
-    before: Schema.optionalKey(Id),
+    before: Schema.optionalKey(IdSchema),
     docs: Schema.Record(Schema.String, Schema.MutableJson),
   }),
 );
@@ -133,7 +134,7 @@ const TaskGraphStateSchema: Schema.Codec<TaskGraphState, TaskGraphState, never, 
     Schema.Struct({
       status: Schema.Literal("waiting"),
       phase: Schema.String,
-      on: Id.pipe(Schema.Array),
+      on: IdSchema.pipe(Schema.Array),
       policy: Schema.Literals(["failFast", "allSettled", "any"]),
     }),
     Schema.Struct({
@@ -153,17 +154,17 @@ const TaskGraphStateSchema: Schema.Codec<TaskGraphState, TaskGraphState, never, 
 
 const TaskGraphNodeSchema: Schema.Codec<TaskGraphNode, TaskGraphNode, never, never> = typed(
   Schema.Struct({
-    id: Id,
+    id: IdSchema,
     kind: Schema.String,
-    conversationId: Id,
-    owner: Schema.optionalKey(Id),
+    conversationId: IdSchema,
+    owner: Schema.optionalKey(IdSchema),
     background: Schema.Boolean,
     abortRequested: Schema.Boolean,
     state: TaskGraphStateSchema,
     blocked: Schema.optionalKey(
       Schema.Literals(["missing_task", "task_too_old", "migration_failed"]),
     ),
-    conversations: Id.pipe(Schema.Array),
+    conversations: IdSchema.pipe(Schema.Array),
   }),
 );
 
@@ -196,7 +197,7 @@ export interface Accepted {
 }
 
 export const AcceptedSchema: Schema.Codec<Accepted, Accepted, never, never> = typed(
-  Schema.Struct({ submissionId: Id, conversationId: Id }),
+  Schema.Struct({ submissionId: IdSchema, conversationId: IdSchema }),
 );
 
 export const OpSchema: Schema.Codec<readonly Op[], readonly Op[], never, never> = typed(
@@ -276,12 +277,12 @@ export const SubmissionSnapshotSchema: Schema.Codec<
   never
 > = typed(
   Schema.Struct({
-    id: Id,
-    conversationId: Id,
+    id: IdSchema,
+    conversationId: IdSchema,
     type: Schema.Literals(["input", "write", "continue"]),
     status: Schema.Literals(["queued", "placed", "done", "unanswered"]),
-    entry: Schema.optionalKey(Id),
-    answer: Schema.optionalKey(Id),
+    entry: Schema.optionalKey(IdSchema),
+    answer: Schema.optionalKey(IdSchema),
     reason: Schema.optionalKey(Schema.String),
     detail: Schema.optionalKey(Schema.MutableJson),
   }),

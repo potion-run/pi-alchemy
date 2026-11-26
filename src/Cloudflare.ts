@@ -6,9 +6,11 @@ import type { AgentDefinition } from "./Agent.ts";
 import {
   agentAlarm,
   agentHostLayer,
+  hostErrors,
   type AgentConfig,
   type AgentHost,
   type AgentHostPlatform,
+  type HostErrorWording,
 } from "./AgentHost.ts";
 import { agentSession, type AgentSession, type AgentSessionOptions } from "./AgentSession.ts";
 import { AgentHostConflict, AgentRequestError, AgentStartError } from "./Errors.ts";
@@ -37,53 +39,20 @@ export type CloudflareObjectState = AgentObjectState | EffectNativeAgentObjectSt
 const nativeState = (state: CloudflareObjectState): AgentObjectState =>
   "raw" in state ? state.raw : state;
 
-const alarmError = (cause: unknown) =>
-  AgentRequestError.make({
-    message:
-      "The Cloudflare agent could not arm its alarm. The Durable Object's `setAlarm` or `deleteAlarm` rejected. Fix: let the object reset and restart, so `onWake` arms it again from the committed wake state.",
-    cause,
-  });
+const wording: HostErrorWording = {
+  platform: "Cloudflare",
+  open: "build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime",
+  storage: "Durable Object's SQLite storage",
+  storageFix:
+    "declare the object under a SQLite-backed class (`new_sqlite_classes` in its migration) and open it with a valid `models` from `PiDurable({ models })`.",
+  alarmWriter: "Durable Object's `setAlarm` or `deleteAlarm`",
+  alarmFix:
+    "let the object reset and restart, so `onWake` arms it again from the committed wake state.",
+  missingCause: "No CloudflareHost memo for this Durable Object state",
+  closedCause: "The CloudflareHost memo is closed for this Durable Object state",
+};
 
-const wakeError = (cause: unknown) =>
-  AgentRequestError.make({
-    message:
-      "The Cloudflare agent could not read its wake state. The Harness is closed or failed. Fix: reopen the agent with a host whose scope is still open, and do not arm or resume after the Harness closes.",
-    cause,
-  });
-
-const resumeError = (cause: unknown) =>
-  AgentRequestError.make({
-    message:
-      "The Cloudflare agent could not resume its Harness. The Harness is closed or failed. Fix: let the object reset and reopen it with `CloudflareHost`; do not call `resume()` after the host's scope closed.",
-    cause,
-  });
-
-const startError = (what: string, cause: unknown) =>
-  AgentStartError.make({
-    message: `The Cloudflare agent ${what}. The Durable Object's SQLite storage rejected it. Fix: declare the object under a SQLite-backed class (\`new_sqlite_classes\` in its migration) and open it with a valid \`models\` from \`PiDurable({ models })\`.`,
-    cause,
-  });
-
-const missingHostError = () =>
-  AgentStartError.make({
-    message:
-      "The Cloudflare alarm found no host for this Durable Object. `CloudflareHost(ctx)` was never built or its scope closed, so the alarm has no Harness to resume. Fix: build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime.",
-    cause: new Error("No CloudflareHost memo for this Durable Object state"),
-  });
-
-const closedHostError = () =>
-  AgentStartError.make({
-    message:
-      "The Cloudflare host is closed for this Durable Object. Its scope owns the Harness, so no new Harness can open after the scope closes. Fix: build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime; do not acquire after the layer's scope closes.",
-    cause: new Error("The CloudflareHost memo is closed for this Durable Object state"),
-  });
-
-const closedRequestError = () =>
-  AgentRequestError.make({
-    message:
-      "The Cloudflare host is closed for this Durable Object. Its scope owns the Harness, so arming a wake after the scope closes would write an alarm for work that cannot run. Fix: build `CloudflareHost(ctx)` once in the Durable Object constructor and keep its scope for the object's lifetime.",
-    cause: new Error("The CloudflareHost memo is closed for this Durable Object state"),
-  });
+const errors = hostErrors(wording);
 
 /**
  * The Cloudflare half of a hosted agent: the object's SQLite storage, its
@@ -102,15 +71,7 @@ const cloudflarePlatform = (input: CloudflareObjectState): AgentHostPlatform => 
       delete: () => state.storage.deleteAlarm(),
       abort: (reason) => state.abort?.(reason),
     },
-    errors: {
-      start: startError,
-      alarm: alarmError,
-      wake: wakeError,
-      resume: resumeError,
-      missing: missingHostError,
-      closedHost: closedHostError,
-      closedRequest: closedRequestError,
-    },
+    errors,
   };
 };
 

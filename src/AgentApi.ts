@@ -1,9 +1,11 @@
+// upstream: @alchemy.run/domain packages/domain/src/Api.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop-effect/require-service-make-layer, anti-slop-effect/no-service-parameters -- this module is the erased RPC adapter: `RpcClient.make` returns a per-tag record, the group's own tag list is the only narrowing evidence, and `Client` is bound to the caller's protocol as alchemy's `Api.layerClient` binds it. Every value crossing the boundary is encoded by the RPC codec. */
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc and effect/reactivity are this module's contract: the agent's published surface is an RPC group, and the typed client/atoms are generated from it. effect is pinned exactly, so the adapter moves with it. */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type {
   Agent as ResolvedAgent,
+  AgentChange,
   CommitChange,
   ConversationId,
   ConversationRecord,
@@ -47,6 +49,7 @@ import type * as RpcClientTypes from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as RpcMessage from "effect/rpc/RpcMessage";
+import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schedule from "effect/Schedule";
@@ -55,8 +58,9 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
 import { AgentApiConfigError, AgentRequestError, AgentStartError } from "./Errors.ts";
+import { messageOf } from "./Message.ts";
 import * as Middleware from "./Middleware.ts";
-import type { AgentHandle } from "./PiDurable.ts";
+import { agentRequestOf, type AgentHandle } from "./PiDurable.ts";
 import {
   AcceptedSchema,
   AgentInfoSchema,
@@ -66,6 +70,7 @@ import {
   ConversationRecordSchema,
   CursorSchema,
   EntryPageSchema,
+  IdSchema,
   ModelRefSchema,
   SubmissionDraftBody,
   SubmissionSnapshotSchema,
@@ -113,7 +118,7 @@ const apiDefect = (cause: Cause.Cause<unknown>): AgentApiError => {
 
   return AgentApiError.make({
     reason: "AgentApiDefect",
-    message: `The agent API handler failed unexpectedly. Cause: ${Predicate.isError(defect) ? defect.message : String(defect)}. Fix: retry the call, then check the host's \`onReport\` output if the defect repeats.`,
+    message: `The agent API handler failed unexpectedly. Cause: ${messageOf(defect)}. Fix: retry the call, then check the host's \`onReport\` output if the defect repeats.`,
   });
 };
 
@@ -133,14 +138,7 @@ const requestOf = <A>(
   what: string,
   fix: string,
   call: () => Promise<A>,
-): Effect.Effect<A, AgentApiError> =>
-  mapErrors(
-    Effect.tryPromise({
-      try: call,
-      catch: (cause) =>
-        AgentRequestError.make({ message: `The agent ${what}. Fix: ${fix}`, cause }),
-    }),
-  );
+): Effect.Effect<A, AgentApiError> => mapErrors(agentRequestOf(what, fix, call));
 
 const commit = <A>(
   agent: AgentHandle,
@@ -152,19 +150,33 @@ const commit = <A>(
 
 // ------------------------------------------------------------------ surface
 
-const Id = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
+/** The entries-page query, shared by `Entries.list` and every client surface. */
+export const EntriesQueryFields = {
+  minEntryId: Schema.optionalKey(IdSchema),
+  maxEntryId: Schema.optionalKey(IdSchema),
+  order: Schema.optionalKey(Schema.Literals(["ascending", "descending"])),
+  take: Schema.optionalKey(Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)))),
+  after: Schema.optionalKey(CursorSchema),
+} satisfies Schema.Struct.Fields;
 
-const ConversationIdPayload = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
+/**
+ * The model/thinking change, shared by `Conversation.configure` and every client
+ * surface. `null` clears a field; an absent key leaves it as it is.
+ */
+export const ConfigureConversationFields = {
+  model: Schema.optionalKey(ModelRefSchema.pipe(Schema.NullOr)),
+  thinkingLevel: Schema.optionalKey(ThinkingLevelSchema.pipe(Schema.NullOr)),
+} satisfies Schema.Struct.Fields;
 
 const SubmissionPayload = {
-  conversationId: ConversationIdPayload,
-  submissionId: ConversationIdPayload,
+  conversationId: IdSchema,
+  submissionId: IdSchema,
 };
 
 /** Admit one submission. `commandId` becomes the durable `requestId`, so a retry is idempotent. */
 const Submit = Rpc.make("Submit", {
   payload: {
-    conversationId: ConversationIdPayload,
+    conversationId: IdSchema,
     draft: SubmissionDraftBody,
     commandId: Schema.optionalKey(CommandId),
   },
@@ -179,7 +191,7 @@ const Submit = Rpc.make("Submit", {
  */
 const CreateConversation = Rpc.make("CreateConversation", {
   payload: { commandId: Schema.optionalKey(CommandId) },
-  success: Schema.Struct({ conversationId: Id }),
+  success: Schema.Struct({ conversationId: IdSchema }),
   error: AgentApiError,
 });
 
@@ -190,11 +202,11 @@ const CreateConversation = Rpc.make("CreateConversation", {
  */
 const ForkConversation = Rpc.make("ForkConversation", {
   payload: {
-    conversationId: ConversationIdPayload,
-    entryId: ConversationIdPayload,
+    conversationId: IdSchema,
+    entryId: IdSchema,
     commandId: Schema.optionalKey(CommandId),
   },
-  success: Schema.Struct({ conversationId: Id }),
+  success: Schema.Struct({ conversationId: IdSchema }),
   error: AgentApiError,
 });
 
@@ -214,7 +226,7 @@ const SubmissionWait = Rpc.make("Submission.wait", {
 
 /** One conversation's configured model, thinking level, and offered tools. */
 const ReadAgent = Rpc.make("Agent.get", {
-  payload: { conversationId: ConversationIdPayload },
+  payload: { conversationId: IdSchema },
   success: AgentInfoSchema,
   error: AgentApiError,
 });
@@ -222,10 +234,10 @@ const ReadAgent = Rpc.make("Agent.get", {
 /** One conversation's snapshot, then the operations that advance it. */
 const WatchConversation = Rpc.make("Conversation.watch", {
   payload: {
-    conversationId: ConversationIdPayload,
-    from: Schema.optionalKey(ConversationIdPayload),
-    min: Schema.optionalKey(Id),
-    max: Schema.optionalKey(Id),
+    conversationId: IdSchema,
+    from: Schema.optionalKey(IdSchema),
+    min: Schema.optionalKey(IdSchema),
+    max: Schema.optionalKey(IdSchema),
   },
   success: ConversationFrameSchema,
   error: AgentApiError,
@@ -238,9 +250,8 @@ const WatchConversation = Rpc.make("Conversation.watch", {
  */
 const ConfigureConversation = Rpc.make("Conversation.configure", {
   payload: {
-    conversationId: ConversationIdPayload,
-    model: Schema.optionalKey(ModelRefSchema.pipe(Schema.NullOr)),
-    thinkingLevel: Schema.optionalKey(ThinkingLevelSchema.pipe(Schema.NullOr)),
+    conversationId: IdSchema,
+    ...ConfigureConversationFields,
   },
   success: AgentInfoSchema,
   error: AgentApiError,
@@ -256,12 +267,8 @@ const WatchActivity = Rpc.make("Activity.watch", {
 /** One page of a conversation's fork-aware history. */
 const ListEntries = Rpc.make("Entries.list", {
   payload: {
-    conversationId: ConversationIdPayload,
-    minEntryId: Schema.optionalKey(ConversationIdPayload),
-    maxEntryId: Schema.optionalKey(ConversationIdPayload),
-    order: Schema.optionalKey(Schema.Literals(["ascending", "descending"])),
-    take: Schema.optionalKey(Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)))),
-    after: Schema.optionalKey(CursorSchema),
+    conversationId: IdSchema,
+    ...EntriesQueryFields,
   },
   success: EntryPageSchema,
   error: AgentApiError,
@@ -993,6 +1000,123 @@ export const AgentApi: AgentApiClass<"AgentApi", AgentRpcs> & {
 
 export type AgentApi = typeof AgentApi;
 
+// ----------------------------------------------------------- one-shot surface
+
+/** The live reads: every AgentApi call whose success is a stream. */
+export const AgentApiStreamTags = [
+  "Conversation.watch",
+  "Activity.watch",
+  "Conversations.watch",
+] as const;
+
+export type AgentApiStreamTag = (typeof AgentApiStreamTags)[number];
+
+/** The calls that answer once. */
+export type AgentOneShotTag = Exclude<AgentApiTag, AgentApiStreamTag>;
+
+/** Every RPC the published group holds, as the constructed RPCs their schemas live on. */
+const agentRpcs = (): ReadonlyArray<Rpc.AnyWithProps> =>
+  // SAFETY: the group stores constructed RPCs with their payload and success schemas; its map type only exposes `Rpc.Any`.
+  Arr.fromIterable(AgentApi.group.requests.values()) as ReadonlyArray<Rpc.AnyWithProps>;
+
+const isStreamRpc = (rpc: Rpc.AnyWithProps): boolean => RpcSchema.isStreamSchema(rpc.successSchema);
+
+/** Every one-shot tag, in group order. Derived from `AgentApi.group`, never hand-listed. */
+export const AgentOneShotTags: ReadonlyArray<AgentOneShotTag> = Arr.map(
+  Arr.filter(agentRpcs(), (rpc) => !isStreamRpc(rpc)),
+  // SAFETY: `AgentApiStreamTags` lists the group's streams (pinned by `test/AgentApi.surfaces.test.ts`), so a non-stream tag is an `AgentOneShotTag`.
+  (rpc) => rpc._tag as AgentOneShotTag,
+);
+
+const AgentOneShotTagSet: ReadonlySet<string> = new Set(AgentOneShotTags);
+
+/** Whether a runtime tag is one of the group's one-shot calls. */
+export const isAgentOneShotTag = (tag: string): tag is AgentOneShotTag =>
+  AgentOneShotTagSet.has(tag);
+
+/** The RPC behind a tag, or `undefined` when the group does not hold it. */
+// oxlint-disable-next-line enfect/prefer-option-over-null -- this mirrors `Map.get`: a miss and a held RPC are distinct, and every caller branches on the miss.
+export const agentRpcOf = (tag: AgentApiTag): Rpc.AnyWithProps | undefined =>
+  // SAFETY: every value in `AgentApi.group.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- this mirrors `Map.get`: a miss and a held RPC are distinct, and every caller branches on the miss.
+  AgentApi.group.requests.get(tag) as Rpc.AnyWithProps | undefined;
+
+/**
+ * The exposed calls of one surface (CLI, MCP, ...), or an `AgentApiConfigError`
+ * naming what that surface can expose. `surface` is the noun in the message
+ * (`"CLI"`, `"MCP server"`), and `why` is the sentence after the list, e.g.
+ * "An MCP tool returns once, so a stream tag cannot become a tool".
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the surface's name, its explanation, and the caller's expose list are the whole input; a pipeable form would make one of them the `this`.
+export const selectedAgentCalls = (
+  surface: string,
+  why: string,
+  expose: ReadonlyArray<AgentApiTag>,
+): ReadonlyArray<Rpc.AnyWithProps> => {
+  const invalid = Arr.filter(expose, (tag) => {
+    const rpc = agentRpcOf(tag);
+
+    return rpc === undefined || isStreamRpc(rpc);
+  });
+
+  if (invalid.length > 0) {
+    const listed = Arr.map(invalid, (tag) => {
+      const rpc = agentRpcOf(tag);
+
+      return rpc === undefined ? `"${tag}"` : `"${tag}" (a stream)`;
+    });
+
+    throw AgentApiConfigError.make({
+      message: `The agent ${surface} cannot expose ${Arr.join(listed, ", ")}. ${why}, and ${Arr.join(
+        Arr.map(AgentOneShotTags, (tag) => `"${tag}"`),
+        ", ",
+      )} are the one-shot calls of AgentApi. Fix: list those tags in \`expose\`, or use AgentApi's own client for streams.`,
+      cause: new Error(`Not one-shot AgentApi calls: ${Arr.join(invalid, ", ")}`),
+    });
+  }
+
+  return Arr.filter(
+    Arr.map(expose, (tag) => agentRpcOf(tag)),
+    (rpc): rpc is Rpc.AnyWithProps => rpc !== undefined,
+  );
+};
+
+/** Call one one-shot tag through a flat client with per-tag types erased. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the client is the resource this call binds, as `agentApiHandler(agent)` binds the agent; a pipeable form would make the client the `this`.
+export const agentCallOf = <Rpcs extends Rpc.Any = AgentRpcs>(
+  client: AgentClient<Rpcs>,
+  tag: AgentOneShotTag,
+  payload: unknown,
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- the flat client's own `options` is absent as `undefined`; an `Option` here would be unwrapped back before the call.
+  headers: Headers.Input | undefined,
+): Effect.Effect<unknown, AgentClientFailure<Rpcs>> => {
+  // SAFETY: every one-shot tag is a call on the concrete agent client; the cast only erases the per-tag payload and success types and widens the failure channel to the Api's middleware errors.
+  const call = client as unknown as (
+    tag: AgentOneShotTag,
+    payload: unknown,
+    options?: { readonly headers?: Headers.Input },
+  ) => Effect.Effect<unknown, AgentClientFailure>;
+
+  // SAFETY: `selectedAgentCalls` admitted only one-shot tags, and the flat client validates the payload against the tag's own schema; erasing the per-tag success type lets one handler print or return any of them.
+  return call(
+    tag,
+    payload as never,
+    headers === undefined ? undefined : { headers },
+  ) as Effect.Effect<unknown, AgentClientFailure<Rpcs>>;
+};
+
+/** Resolve an optional header thunk (plain input or Effect) to the call's headers. */
+/* oxlint-disable enfect/prefer-option-over-null -- the absent header thunk and absent resolved headers are the RPC client's own `undefined` options; an `Option` would only be unwrapped back at the call. */
+export const agentHeadersOf = <E = never, R = never>(
+  headers: Headers.Input | Effect.Effect<Headers.Input, E, R> | undefined,
+): Effect.Effect<Headers.Input | undefined, E, R> =>
+  headers === undefined
+    ? Effect.as(Effect.void, undefined)
+    : Effect.isEffect(headers)
+      ? headers
+      : Effect.succeed(headers);
+/* oxlint-enable enfect/prefer-option-over-null */
+
 // ------------------------------------------------------------------ handlers
 
 const DEFAULT_TAKE = 50;
@@ -1031,13 +1155,6 @@ const closedOf = (watch: { readonly closed: Promise<unknown> }): Effect.Effect<v
   // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- `WatchHandle.closed` settles with the watch's terminal result and never rejects; a rejection would be a Harness defect.
   Effect.promise(() => watch.closed).pipe(Effect.ignore);
 
-interface ConversationWindowPayload {
-  readonly conversationId: number;
-  readonly from?: number;
-  readonly min?: number;
-  readonly max?: number;
-}
-
 interface AgentConversationWindow {
   from?: EntryId;
   min: number;
@@ -1049,7 +1166,7 @@ interface ConversationWindowOf {
   readonly window: AgentConversationWindow;
 }
 
-const windowOf = (payload: ConversationWindowPayload): ConversationWindowOf => {
+const windowOf = (payload: ConversationWatchPayload): ConversationWindowOf => {
   const min = payload.min ?? CONVERSATION_WINDOW_MIN;
 
   const window: AgentConversationWindow = {
@@ -1064,7 +1181,7 @@ const windowOf = (payload: ConversationWindowPayload): ConversationWindowOf => {
 
 const frameStream = (
   agent: AgentHandle,
-  payload: ConversationWindowPayload,
+  payload: ConversationWatchPayload,
 ): Stream.Stream<ConversationFrame, AgentApiError> =>
   Stream.callback<ConversationFrame, AgentApiError>((queue) =>
     Effect.gen(function* () {
@@ -1169,22 +1286,13 @@ const conversationListStream = (
     }),
   );
 
-interface EntryListPayload {
-  readonly conversationId: number;
-  readonly minEntryId?: number;
-  readonly maxEntryId?: number;
-  readonly order?: "ascending" | "descending";
-  readonly take?: number;
-  readonly after?: Cursor;
-}
-
 interface EntryQueryFields {
   minEntryId?: EntryId;
   maxEntryId?: EntryId;
   order?: "ascending" | "descending";
 }
 
-const entryQueryOf = (payload: EntryListPayload): EntryQueryFields => {
+const entryQueryOf = (payload: EntriesPayload): EntryQueryFields => {
   const query: EntryQueryFields = {};
 
   if (payload.minEntryId !== undefined) query.minEntryId = entryIdOf(payload.minEntryId);
@@ -1195,53 +1303,6 @@ const entryQueryOf = (payload: EntryListPayload): EntryQueryFields => {
 
   return query;
 };
-
-interface ForkCommandPayload {
-  readonly conversationId: number;
-  readonly entryId: number;
-  readonly commandId?: string;
-}
-
-interface CreateConversationInput {
-  readonly commandId?: string;
-}
-
-interface SubmissionInput {
-  readonly conversationId: number;
-  readonly submissionId: number;
-}
-
-interface ConfigureConversationInput {
-  readonly conversationId: number;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- `null` clears a stored field and an absent key leaves it unchanged; `Option` cannot carry that three-way wire contract.
-  readonly model?: ModelRef | null;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- `null` clears a stored field and an absent key leaves it unchanged; `Option` cannot carry that three-way wire contract.
-  readonly thinkingLevel?: ModelThinkingLevel | null;
-}
-
-interface AgentInfoFields {
-  model?: ModelRef;
-  thinkingLevel: ModelThinkingLevel;
-  tools: readonly string[];
-}
-
-interface SubmissionSnapshotFields {
-  id: number;
-  conversationId: number;
-  type: SubmissionSnapshot["type"];
-  status: SubmissionSnapshot["status"];
-  entry?: number;
-  answer?: number;
-  reason?: string;
-  detail?: Exclude<SubmissionSnapshot["detail"], undefined>;
-}
-
-interface AgentChangeFields {
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors pi-durable's `AgentChange`, where `null` clears and an absent key leaves the stored value.
-  model?: ModelRef | null;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors pi-durable's `AgentChange`, where `null` clears and an absent key leaves the stored value.
-  thinkingLevel?: ModelThinkingLevel | null;
-}
 
 // ------------------------------------------------------- command receipts
 
@@ -1326,7 +1387,7 @@ const commandedCreate = (
 
 const createConversationOf = (
   agent: AgentHandle,
-  input: CreateConversationInput,
+  input: CreateConversationPayload,
 ): Effect.Effect<{ readonly conversationId: number }, AgentApiError> => {
   const commandId = input.commandId;
 
@@ -1339,7 +1400,7 @@ const createConversationOf = (
 
 const commandedFork = (
   agent: AgentHandle,
-  payload: ForkCommandPayload,
+  payload: ForkConversationPayload,
   commandId: string,
 ): Effect.Effect<{ readonly conversationId: number }, AgentApiError> =>
   Effect.gen(function* () {
@@ -1389,7 +1450,7 @@ const commandedFork = (
 
 const forkConversationOf = (
   agent: AgentHandle,
-  payload: ForkCommandPayload,
+  payload: ForkConversationPayload,
 ): Effect.Effect<{ readonly conversationId: number }, AgentApiError> => {
   const commandId = payload.commandId;
 
@@ -1423,28 +1484,23 @@ const foreignSubmission = (
 const isSettled = (record: SubmissionRecord): boolean =>
   record.status === "done" || record.status === "unanswered";
 
-const submissionSnapshot = (record: SubmissionRecord): SubmissionSnapshot => {
-  const snapshot: SubmissionSnapshotFields = {
-    id: record.id,
-    conversationId: record.conversationId,
-    type: record.type,
-    status: record.status,
-  };
-
-  if (record.entry !== undefined) snapshot.entry = record.entry;
-
-  if (record.answer !== undefined) snapshot.answer = record.answer;
-
-  if (record.reason !== undefined) snapshot.reason = record.reason;
-
-  if (record.detail !== undefined) snapshot.detail = record.detail;
-
-  return snapshot;
-};
+const submissionSnapshot = (record: SubmissionRecord): SubmissionSnapshot =>
+  Object.assign(
+    {
+      id: record.id,
+      conversationId: record.conversationId,
+      type: record.type,
+      status: record.status,
+    },
+    record.entry === undefined ? {} : { entry: record.entry },
+    record.answer === undefined ? {} : { answer: record.answer },
+    record.reason === undefined ? {} : { reason: record.reason },
+    record.detail === undefined ? {} : { detail: record.detail },
+  );
 
 const submissionRecordOf = (
   agent: AgentHandle,
-  input: SubmissionInput,
+  input: SubmissionPayload,
 ): Effect.Effect<SubmissionRecord, AgentApiError> =>
   Effect.gen(function* () {
     const conversationId = conversationIdOf(input.conversationId);
@@ -1471,7 +1527,7 @@ const submissionRecordOf = (
 
 const submissionStatus = (
   agent: AgentHandle,
-  input: SubmissionInput,
+  input: SubmissionPayload,
 ): Effect.Effect<SubmissionSnapshot, AgentApiError> =>
   Effect.map(submissionRecordOf(agent, input), submissionSnapshot);
 
@@ -1483,7 +1539,7 @@ const submissionStatus = (
  */
 const submissionWait = (
   agent: AgentHandle,
-  input: SubmissionInput,
+  input: SubmissionPayload,
 ): Effect.Effect<SubmissionSnapshot, AgentApiError> =>
   Effect.gen(function* () {
     const current = yield* submissionRecordOf(agent, input);
@@ -1529,16 +1585,14 @@ const submissionWait = (
 
 // ------------------------------------------------------------------- agent
 
-const agentInfoOf = (resolved: ResolvedAgent): AgentInfo => {
-  const info: AgentInfoFields = {
-    thinkingLevel: resolved.thinkingLevel,
-    tools: Arr.map(resolved.tools, (tool) => tool.name),
-  };
-
-  if (resolved.model !== undefined) info.model = resolved.model;
-
-  return info;
-};
+const agentInfoOf = (resolved: ResolvedAgent): AgentInfo =>
+  Object.assign(
+    {
+      thinkingLevel: resolved.thinkingLevel,
+      tools: Arr.map(resolved.tools, (tool) => tool.name),
+    },
+    resolved.model === undefined ? {} : { model: resolved.model },
+  );
 
 const readAgent = (
   agent: AgentHandle,
@@ -1558,18 +1612,19 @@ const readAgent = (
 
 const configureConversationOf = (
   agent: AgentHandle,
-  input: ConfigureConversationInput,
+  input: ConfigureConversationPayload,
 ): Effect.Effect<AgentInfo, AgentApiError> =>
   Effect.gen(function* () {
     const conversation = yield* mapErrors(
       agent.conversation(conversationIdOf(input.conversationId)),
     );
 
-    const change: AgentChangeFields = {};
-
-    if (input.model !== undefined) change.model = input.model;
-
-    if (input.thinkingLevel !== undefined) change.thinkingLevel = input.thinkingLevel;
+    // `null` clears a stored field; an absent key leaves it as it is, as `AgentChange` defines it.
+    const change: Pick<AgentChange, "model" | "thinkingLevel"> = Object.assign(
+      {},
+      input.model === undefined ? {} : { model: input.model },
+      input.thinkingLevel === undefined ? {} : { thinkingLevel: input.thinkingLevel },
+    );
 
     yield* requestOf(
       "could not configure the conversation",

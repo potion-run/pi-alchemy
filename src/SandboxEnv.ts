@@ -78,13 +78,69 @@ export const dirnameOf = (path: string): string =>
     onSome: (index) => (index === 0 ? "/" : S.slice(0, index)(path)),
   });
 
+/** Join path parts and normalize them, keeping the result rooted when the joined path is. */
+export const joinPath = (parts: ReadonlyArray<string>): string => {
+  const joined = Arr.join(parts, "/");
+
+  return normalizePath(joined, S.startsWith("/")(joined) ? "rooted" : "relative");
+};
+
+/** Where `resolvePath` anchors the input it is given. */
+export interface ResolvePathOptions {
+  /** What `~` expands to. */
+  readonly home: string;
+  /** What a relative input is anchored to. */
+  readonly cwd: string;
+  /** `rooted` plants a relative input at `/`; `relative` keeps it cwd-relative. */
+  readonly mode: PathMode;
+  /** Read a `file://` URL as the path it names; Daytona does, E2B treats it as a relative path. */
+  readonly fileUrls?: boolean;
+}
+
+/**
+ * `~` expansion for the sandbox's user account; it runs before normalization,
+ * which is why a home with a trailing slash still resolves to one path.
+ */
+const expandHome = (home: string, path: string): string => {
+  if (path === "~") return home;
+
+  if (S.startsWith("~/")(path)) return `${home}/${S.slice(2)(path)}`;
+
+  return path;
+};
+
+/** Resolve one path against a sandbox's home and cwd, in the mode that adapter addresses paths with. */
+export const resolvePath = (path: string, options: ResolvePathOptions): string => {
+  const { home, cwd, mode } = options;
+
+  if (mode === "relative" && (path === "" || path === ".")) return cwd;
+
+  if (options.fileUrls === true && S.startsWith("file://")(path)) {
+    try {
+      return normalizePath(decodeURIComponent(new URL(path).pathname), mode);
+    } catch {
+      // A malformed file URL is an ordinary path, as the reference environment treats it.
+    }
+  }
+
+  // A bare `~` is the home directory as the sandbox reported it, so a relative
+  // mode answers it verbatim instead of normalizing the platform's own path.
+  if (mode === "relative" && path === "~") return home;
+
+  const expanded = expandHome(home, path);
+  const joined = S.startsWith("/")(expanded) ? expanded : `${cwd}/${expanded}`;
+
+  return normalizePath(joined, mode);
+};
+
 /** One piece of a running command's output, in the shape alchemy's sandbox handles expose. */
 export type SandboxOutput = Sandbox.ProcessOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
 export interface SandboxChild<E, R, Wait = { readonly exitCode: number }> {
   readonly output: Stream.Stream<SandboxOutput, E, R>;
-  readonly kill: () => Effect.Effect<void, E, R>;
+  /** The signal is the platform's, as alchemy's `Process` names it; a sandbox that takes none ignores it. */
+  readonly kill: (signal?: "SIGTERM" | "SIGKILL") => Effect.Effect<void, E, R>;
   readonly wait: Effect.Effect<Wait, E, R>;
 }
 
@@ -116,6 +172,12 @@ export const abortedResult = <A>(
 
   return failure === undefined ? undefined : err<A, FileError>(failure);
 };
+
+/** The `is_directory` answer a sandbox gives when a file operation is handed a directory. */
+export const directoryError = (operation: string, path: string): Result<never, FileError> =>
+  err(
+    new FileError("is_directory", `EISDIR: illegal operation on a directory, ${operation}`, path),
+  );
 
 /**
  * A command as a shell line or a non-empty argument vector. Both providers run

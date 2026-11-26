@@ -1,3 +1,4 @@
+// upstream: @alchemy.run/domain packages/domain/src/Ai.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/ai is this bridge's contract; the API is unstable upstream, and this package pins effect exactly so the adapter moves with it. */
 import {
   createRegistry,
@@ -5,6 +6,7 @@ import {
   defineTool,
   type HarnessOptions,
   type Registry as DurableRegistry,
+  type RegistrySnapshot,
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import type * as Tool from "effect/ai/Tool";
@@ -18,6 +20,7 @@ import type * as JsonSchema from "effect/JsonSchema";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Record from "effect/Record";
+import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
@@ -27,6 +30,7 @@ import * as SchemaAST from "effect/SchemaAST";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
 import { AgentToolkitError } from "./Errors.ts";
+import { messageOf } from "./Message.ts";
 
 type ToolkitTools = Record<string, Tool.Any>;
 
@@ -70,8 +74,6 @@ const isJson = Schema.is(Schema.Json);
 
 const isString = Schema.is(Schema.String);
 
-const isError = Schema.is(Schema.instanceOf(Error));
-
 /** `Schema.fromJsonString` encodes JSON to text; a value typed `Schema.Json` always encodes. */
 // oxlint-disable-next-line effecttsgo/schema-sync -- `Schema.Json` encodes to text as a total function: no failure and no service to compose through Effect.
 const jsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
@@ -89,17 +91,6 @@ const jsonSchemaOf = (schema: Schema.Constraint): JsonSchema.JsonSchema => {
   return Record.keys(document.definitions).length === 0
     ? document.schema
     : { ...document.schema, $defs: document.definitions };
-};
-
-/** The message of a thrown value, without throwing itself. */
-const messageOf = (cause: unknown): string => {
-  if (isError(cause)) return cause.message;
-
-  if (isString(cause)) return cause;
-
-  if (isJson(cause)) return jsonString(cause);
-
-  return Cause.pretty(Cause.fail(cause));
 };
 
 const errorResult = (message: string): ToolExecutionResult => ({
@@ -139,12 +130,6 @@ const resultOf = <T extends Tool.Any>(
   return final.isFailure ? errorResult(text) : { output: [{ type: "text", text }] };
 };
 
-/** The handlers and the services their layer was built with, kept for the lifetime of the bridge's layer. */
-interface Ready<T extends ToolkitTools> {
-  readonly handlers: Toolkit.WithHandler<T>;
-  readonly services: Context.Context<HandlerServicesOf<T>>;
-}
-
 /** Run one tool through the toolkit, taking its final handler result. */
 const answer = <T extends ToolkitTools>(
   handlers: Toolkit.WithHandler<T>,
@@ -156,6 +141,144 @@ const answer = <T extends ToolkitTools>(
 
     return yield* Stream.runLast(Stream.filter(stream, (result) => !result.preliminary));
   });
+
+/** How one bridge names itself in the errors and fixes both bridges share. */
+interface BridgeSurface {
+  /** The bridge's subject in an install error: `RPC group` or `toolkit`. */
+  readonly noun: string;
+  /** What an unprovided layer leaves absent: a `client` or `handlers`. */
+  readonly absent: string;
+  /** Whose layer the caller forgot, as the sentence's subject: `RPC bridge's` or `toolkit's`. */
+  readonly owner: string;
+  /** The extension-name fix, naming this bridge's call. */
+  readonly nameFix: string;
+  /** The duplicate-tool-name fix. */
+  readonly duplicateFix: string;
+  /** The unprovided-layer fix, naming this bridge's call. */
+  readonly layerFix: string;
+}
+
+/** A registry resolved from the caller's optional one, and the snapshot the install checks ran against. */
+interface Install {
+  readonly registry: DurableRegistry;
+  readonly installed: RegistrySnapshot;
+}
+
+/**
+ * The installed-name checks both bridges run before adding one tool: the
+ * extension name must be free, the tools must be uniquely named, and none may
+ * shadow an installed tool.
+ */
+const beginInstall = (
+  name: string,
+  // oxlint-disable-next-line enfect/prefer-option-over-null -- `registry` is the bridge input's own optional field; an absent one means "install into a fresh registry", so `undefined` is the caller's contract rather than an absence this helper invents.
+  registry: DurableRegistry | undefined,
+  toolNames: ReadonlyArray<string>,
+  surface: BridgeSurface,
+): Install => {
+  const resolved = registry ?? createRegistry();
+  const installed = resolved.snapshot();
+
+  if (installed.extension(name) !== undefined) {
+    throw toolkitError(
+      `The ${surface.noun} cannot install extension "${name}". The registry already has an extension with that name, and installing it would replace that extension. Fix: ${surface.nameFix}`,
+      name,
+    );
+  }
+
+  const duplicate = Array.findFirst(
+    toolNames,
+    (toolName, index) => toolNames.indexOf(toolName) !== index,
+  );
+
+  if (Option.isSome(duplicate)) {
+    throw toolkitError(
+      `The ${surface.noun} cannot install two tools named "${duplicate.value}". A pi-durable registry resolves a tool by unique name. Fix: ${surface.duplicateFix}`,
+      duplicate.value,
+    );
+  }
+
+  const installedNames = new Set(Array.map(installed.tools(), (entry) => entry.tool.name));
+  const collision = Array.findFirst(toolNames, (toolName) => installedNames.has(toolName));
+
+  if (Option.isSome(collision)) {
+    throw toolkitError(
+      `The ${surface.noun} cannot install tool "${collision.value}". A tool with that name is already installed in the registry, and installing this one would shadow it. Fix: install into a fresh registry (the default), or rename the conflicting tool.`,
+      collision.value,
+    );
+  }
+
+  return { registry: resolved, installed };
+};
+
+/** A bridge's layer, and the answer it publishes while it is built. */
+interface ReadyLayer<R, A> {
+  readonly layer: Layer.Layer<never, never, R>;
+  /** The published answer: absent before the layer builds and after it closes. */
+  readonly ready: () => Option.Option<A>;
+}
+
+/**
+ * The bridge's layer: `build` runs once and its value answers every tool call,
+ * and the finalizer clears it so a call after the layer closes fails loudly
+ * instead of reaching a dead client or handler set.
+ */
+const readyLayer = <R, A>(build: Effect.Effect<A, never, R>): ReadyLayer<R, A> => {
+  let ready = Option.none<A>();
+
+  const layer = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const running = yield* build;
+
+      yield* Effect.sync(() => {
+        ready = Option.some(running);
+      });
+
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          ready = Option.filter(ready, (current) => current !== running);
+        }),
+      );
+    }),
+  );
+
+  return { layer, ready: () => ready };
+};
+
+/** The result for arguments pi-durable's validator should already have rejected. */
+const notJsonResult = (toolName: string): ToolExecutionResult =>
+  errorResult(
+    `Tool ${toolName} received arguments that are not JSON. pi-durable validates arguments before calling a tool, so the call is malformed. Fix: call the tool with a JSON object.`,
+  );
+
+/** The failure for a call that arrives before the bridge's layer published its answer. */
+const noLayerError = (toolName: string, surface: BridgeSurface): AgentToolkitError =>
+  toolkitError(
+    `Tool ${toolName} has ${surface.absent}. The ${surface.owner} layer was never provided, so nothing answers its calls. Fix: ${surface.layerFix}`,
+    toolName,
+  );
+
+const rpcSurface: BridgeSurface = {
+  noun: "RPC group",
+  absent: "no client",
+  owner: "RPC bridge's",
+  nameFix:
+    'pass a different name, as in `Registry.fromRpcGroup({ apiName, group, client, name: "other" })`.',
+  duplicateFix: "pass a `toolName` that distinguishes the two tags.",
+  layerFix:
+    "provide the bridge's layer where the agent runs, as in `Effect.provide(Registry.fromRpcGroup(input).layer)`.",
+};
+
+const toolkitSurface: BridgeSurface = {
+  noun: "toolkit",
+  absent: "no handlers",
+  owner: "toolkit's",
+  nameFix:
+    'pass a different name, as in `Registry.fromToolkit({ toolkit, layer, name: "other" })`.',
+  duplicateFix: "give each `effect/ai` tool a unique name before `Registry.fromToolkit`.",
+  layerFix:
+    "provide the bridge's layer where the agent runs, as in `Effect.provide(Registry.fromToolkit(input).layer)`.",
+};
 
 /**
  * pi-durable registry entries for an Effect AI toolkit's tools: one tool per
@@ -249,15 +372,6 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
   input: RpcToolkitInput<R, Rpcs>,
 ): ToolkitBridge<R> => {
   const name = input.name ?? "rpc";
-  const registry = input.registry ?? createRegistry();
-  const installed = registry.snapshot();
-
-  if (installed.extension(name) !== undefined) {
-    throw toolkitError(
-      `The RPC group cannot install extension "${name}". The registry already has an extension with that name, and installing it would replace that extension. Fix: pass a different name, as in \`Registry.fromRpcGroup({ apiName, group, client, name: "other" })\`.`,
-      name,
-    );
-  }
 
   const exposed = new Set(input.expose ?? []);
 
@@ -287,17 +401,7 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
     rpcToolName(input.apiName, rpc._tag, input.toolName),
   );
 
-  const duplicate = Array.findFirst(
-    toolNames,
-    (toolName, index) => toolNames.indexOf(toolName) !== index,
-  );
-
-  if (Option.isSome(duplicate)) {
-    throw toolkitError(
-      `The RPC group cannot install two tools named "${duplicate.value}". A pi-durable registry resolves a tool by unique name. Fix: pass a \`toolName\` that distinguishes the two tags.`,
-      duplicate.value,
-    );
-  }
+  const { registry } = beginInstall(name, input.registry, toolNames, rpcSurface);
 
   const tooLong = Array.findFirst(toolNames, (toolName) => toolName.length > 64);
 
@@ -308,20 +412,14 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
     );
   }
 
-  const installedNames = new Set(Array.map(installed.tools(), (entry) => entry.tool.name));
-  const collision = Array.findFirst(toolNames, (toolName) => installedNames.has(toolName));
+  const { layer, ready } = readyLayer(
+    Effect.gen(function* () {
+      const ambient = yield* Effect.context<R>();
+      const client = yield* input.client;
 
-  if (Option.isSome(collision)) {
-    throw toolkitError(
-      `The RPC group cannot install tool "${collision.value}". A tool with that name is already installed in the registry, and installing this one would shadow it. Fix: install into a fresh registry (the default), or rename the conflicting tool.`,
-      collision.value,
-    );
-  }
-
-  let ready = Option.none<{
-    readonly client: RpcFlat<Rpcs>;
-    readonly services: Context.Context<never>;
-  }>();
+      return { client, services: Context.makeUnsafe<never>(ambient.mapUnsafe) };
+    }),
+  );
 
   const tools = Array.map(selected, (rpc) => {
     const toolName = rpcToolName(input.apiName, rpc._tag, input.toolName);
@@ -334,21 +432,14 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
         ? { type: "object", properties: {} }
         : jsonSchemaOf(rpc.payloadSchema),
       execute: (args) => {
-        const running = Option.getOrUndefined(ready);
+        const running = Option.getOrUndefined(ready());
 
         if (running === undefined) {
-          throw toolkitError(
-            `Tool ${toolName} has no client. The RPC bridge's layer was never provided, so nothing answers its calls. Fix: provide the bridge's layer where the agent runs, as in \`Effect.provide(Registry.fromRpcGroup(input).layer)\`.`,
-            toolName,
-          );
+          throw noLayerError(toolName, rpcSurface);
         }
 
         if (!isJson(args)) {
-          return Promise.resolve(
-            errorResult(
-              `Tool ${toolName} received arguments that are not JSON. pi-durable validates arguments before calling a tool, so the call is malformed. Fix: call the tool with a JSON object.`,
-            ),
-          );
+          return Promise.resolve(notJsonResult(toolName));
         }
 
         let payload = Option.none<Schema.Json>();
@@ -376,28 +467,25 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
             RpcClientError.RpcClientError
           >;
 
-          const outcome = yield* call.pipe(
-            Effect.map((value) => ({ ok: true as const, value })),
-            Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
-          );
+          const outcome = yield* Effect.result(call);
 
-          if (outcome.ok) {
-            return {
-              output: [
-                {
-                  type: "text" as const,
-                  text: textOf(encodedOf(rpc.successSchema, outcome.value)),
-                },
-              ],
-            };
+          if (Result.isFailure(outcome)) {
+            const message = yield* Effect.try({
+              try: () => textOf(encodedOf(rpc.errorSchema, outcome.failure)),
+              catch: (cause) => messageOf(cause),
+            }).pipe(Effect.catch((reason) => Effect.succeed(reason)));
+
+            return errorResult(message);
           }
 
-          const message = yield* Effect.try({
-            try: () => textOf(encodedOf(rpc.errorSchema, outcome.error)),
-            catch: (cause) => messageOf(cause),
-          }).pipe(Effect.catch((reason) => Effect.succeed(reason)));
-
-          return errorResult(message);
+          return {
+            output: [
+              {
+                type: "text" as const,
+                text: textOf(encodedOf(rpc.successSchema, outcome.success)),
+              },
+            ],
+          };
         });
 
         // SAFETY: the generator only succeeds with a tool result; `runPromiseExitWith` uses the layer's captured context.
@@ -414,27 +502,6 @@ const rpcBridge = <R = never, Rpcs extends Rpc.Any = Rpc.Any>(
 
   registry.install(defineExtension({ name, tools }));
 
-  const layer = Layer.effectDiscard(
-    Effect.gen(function* () {
-      const ambient = yield* Effect.context<R>();
-      const client = yield* input.client;
-
-      const running = {
-        client,
-        services: Context.makeUnsafe<never>(ambient.mapUnsafe),
-      };
-
-      yield* Effect.sync(() => {
-        ready = Option.some(running);
-      });
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          ready = Option.filter(ready, (current) => current !== running);
-        }),
-      );
-    }),
-  );
-
   return { registry, layer };
 };
 
@@ -442,45 +509,28 @@ export const Registry = {
   fromRpcGroup: rpcBridge,
   fromToolkit: <T extends ToolkitTools, R = never>(input: ToolkitInput<R, T>): ToolkitBridge<R> => {
     const name = input.name ?? "toolkit";
-    const registry = input.registry ?? createRegistry();
-    const installed = registry.snapshot();
-
-    if (installed.extension(name) !== undefined) {
-      throw toolkitError(
-        `The toolkit cannot install extension "${name}". The registry already has an extension with that name, and installing it would replace that extension. Fix: pass a different name, as in \`Registry.fromToolkit({ toolkit, layer, name: "other" })\`.`,
-        name,
-      );
-    }
 
     const toolNames: ReadonlyArray<string> = Array.map(
       Record.values(input.toolkit.tools),
       (tool) => tool.name,
     );
 
-    const duplicate = Array.findFirst(
-      toolNames,
-      (toolName, index) => toolNames.indexOf(toolName) !== index,
+    const { registry } = beginInstall(name, input.registry, toolNames, toolkitSurface);
+
+    const { layer, ready } = readyLayer(
+      Effect.gen(function* () {
+        const ambient = yield* Effect.context<R>();
+        const handlers = yield* Effect.provide(input.toolkit, input.layer);
+        // The layer's build context is where the toolkit's services live: its layer
+        // captured them for the handlers, and a tool's request-level dependency
+        // (`Tool.addDependency`) must be provided here too. `handle` names them in
+        // its requirements, but a generic tool record cannot relate them to `R`, so
+        // the context is restated as the services `handle` asks for.
+        const services = Context.makeUnsafe<HandlerServicesOf<T>>(ambient.mapUnsafe);
+
+        return { handlers, services };
+      }),
     );
-
-    if (Option.isSome(duplicate)) {
-      throw toolkitError(
-        `The toolkit cannot install two tools named "${duplicate.value}". A pi-durable registry resolves a tool by unique name. Fix: give each \`effect/ai\` tool a unique name before \`Registry.fromToolkit\`.`,
-        duplicate.value,
-      );
-    }
-
-    const installedNames = new Set(Array.map(installed.tools(), (entry) => entry.tool.name));
-
-    const collision = Array.findFirst(toolNames, (toolName) => installedNames.has(toolName));
-
-    if (Option.isSome(collision)) {
-      throw toolkitError(
-        `The toolkit cannot install tool "${collision.value}". A tool with that name is already installed in the registry, and installing this one would shadow it. Fix: install into a fresh registry (the default), or rename the conflicting tool.`,
-        collision.value,
-      );
-    }
-
-    let ready = Option.none<Ready<T>>();
 
     const tools = Array.map(Record.toEntries(input.toolkit.tools), ([toolName, tool]) =>
       defineTool({
@@ -488,21 +538,14 @@ export const Registry = {
         description: tool.description ?? `Call the ${tool.name} tool.`,
         parameters: jsonSchemaOf(tool.parametersSchema),
         execute: (args) => {
-          const running = Option.getOrUndefined(ready);
+          const running = Option.getOrUndefined(ready());
 
           if (running === undefined) {
-            throw toolkitError(
-              `Tool ${tool.name} has no handlers. The toolkit's layer was never provided, so nothing answers its calls. Fix: provide the bridge's layer where the agent runs, as in \`Effect.provide(Registry.fromToolkit(input).layer)\`.`,
-              tool.name,
-            );
+            throw noLayerError(tool.name, toolkitSurface);
           }
 
           if (!isJson(args)) {
-            return Promise.resolve(
-              errorResult(
-                `Tool ${tool.name} received arguments that are not JSON. pi-durable validates arguments before calling a tool, so the call is malformed. Fix: call the tool with a JSON object.`,
-              ),
-            );
+            return Promise.resolve(notJsonResult(tool.name));
           }
 
           return Effect.runPromiseExitWith(running.services)(
@@ -519,28 +562,6 @@ export const Registry = {
     );
 
     registry.install(defineExtension({ name, tools }));
-
-    const layer = Layer.effectDiscard(
-      Effect.gen(function* () {
-        const ambient = yield* Effect.context<R>();
-        const handlers = yield* Effect.provide(input.toolkit, input.layer);
-        // The layer's build context is where the toolkit's services live: its layer
-        // captured them for the handlers, and a tool's request-level dependency
-        // (`Tool.addDependency`) must be provided here too. `handle` names them in
-        // its requirements, but a generic tool record cannot relate them to `R`, so
-        // the context is restated as the services `handle` asks for.
-        const services = Context.makeUnsafe<HandlerServicesOf<T>>(ambient.mapUnsafe);
-        const running = { handlers, services };
-        yield* Effect.sync(() => {
-          ready = Option.some(running);
-        });
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            ready = Option.filter(ready, (current) => current !== running);
-          }),
-        );
-      }),
-    );
 
     return { registry, layer };
   },

@@ -13,9 +13,11 @@ import type { AgentDefinition } from "./Agent.ts";
 import {
   agentAlarm,
   agentHostLayer,
+  hostErrors,
   type AgentConfig,
   type AgentHost,
   type AgentHostPlatform,
+  type HostErrorWording,
 } from "./AgentHost.ts";
 import { agentSession, type AgentSession, type AgentSessionOptions } from "./AgentSession.ts";
 import { AgentRequestError, AgentStartError } from "./Errors.ts";
@@ -125,53 +127,19 @@ const sqliteDatabase = (actor: ActorStorage): SqliteDatabase => {
   };
 };
 
-const alarmError = (cause: unknown) =>
-  AgentRequestError.make({
-    message:
-      "The Rivet agent could not arm its alarm. The actor's `schedule` rejected the write. Fix: let the actor restart, so `RivetAlarm` arms it again from the committed wake state.",
-    cause,
-  });
+const wording: HostErrorWording = {
+  platform: "Rivet",
+  open: "open `RivetHost` through `RivetAgentSession(config)` once per actor activation and keep its scope for the activation's lifetime",
+  storage: "actor's SQLite storage",
+  storageFix:
+    "declare the actor with a SQLite database (`db: db({ onMigrate: (database) => migrateStorage(database) })`) and open it with a valid `models` from `PiDurable({ models })`.",
+  alarmWriter: "actor's `schedule`",
+  alarmFix: "let the actor restart, so `RivetAlarm` arms it again from the committed wake state.",
+  missingCause: "No RivetHost memo for this actor state",
+  closedCause: "The RivetHost memo is closed for this actor state",
+};
 
-const wakeError = (cause: unknown) =>
-  AgentRequestError.make({
-    message:
-      "The Rivet agent could not read its wake state. The Harness is closed or failed. Fix: reopen the agent with a host whose scope is still open, and do not arm or resume after the Harness closes.",
-    cause,
-  });
-
-const resumeError = (cause: unknown) =>
-  AgentRequestError.make({
-    message:
-      "The Rivet agent could not resume its Harness. The Harness is closed or failed. Fix: let the actor restart and reopen it with `RivetAgentSession`; do not call `resume()` after the host's scope closed.",
-    cause,
-  });
-
-const startError = (what: string, cause: unknown) =>
-  AgentStartError.make({
-    message: `The Rivet agent ${what}. The actor's SQLite storage rejected it. Fix: declare the actor with a SQLite database (\`db: db({ onMigrate: (database) => migrateStorage(database) })\`) and open it with a valid \`models\` from \`PiDurable({ models })\`.`,
-    cause,
-  });
-
-const missingHostError = () =>
-  AgentStartError.make({
-    message:
-      "The Rivet alarm found no host for this actor. `RivetHost` was never built or its scope closed, so the alarm has no Harness to resume. Fix: open `RivetAgentSession(config)` once per actor activation and keep its scope for the activation's lifetime.",
-    cause: new Error("No RivetHost memo for this actor state"),
-  });
-
-const closedHostError = () =>
-  AgentStartError.make({
-    message:
-      "The Rivet host is closed for this actor. Its scope owns the Harness, so no new Harness can open after the scope closes. Fix: open `RivetAgentSession(config)` once per actor activation and keep its scope for the activation's lifetime; do not acquire after the layer's scope closes.",
-    cause: new Error("The RivetHost memo is closed for this actor state"),
-  });
-
-const closedRequestError = () =>
-  AgentRequestError.make({
-    message:
-      "The Rivet host is closed for this actor. Its scope owns the Harness, so arming a wake after the scope closes would schedule work that cannot run. Fix: open `RivetAgentSession(config)` once per actor activation and keep its scope for the activation's lifetime.",
-    cause: new Error("The RivetHost memo is closed for this actor state"),
-  });
+const errors = hostErrors(wording);
 
 /**
  * The Rivet half of a hosted agent: the actor's SQLite database, its single
@@ -193,15 +161,7 @@ const rivetPlatform = (state: DurableObjectState["Service"]): Effect.Effect<Agen
         get: () => runInActor(actor, state.storage.getAlarm()),
         delete: () => runInActor(actor, state.storage.deleteAlarm()),
       },
-      errors: {
-        start: startError,
-        alarm: alarmError,
-        wake: wakeError,
-        resume: resumeError,
-        missing: missingHostError,
-        closedHost: closedHostError,
-        closedRequest: closedRequestError,
-      },
+      errors,
     };
   });
 

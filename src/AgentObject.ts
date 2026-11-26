@@ -9,6 +9,7 @@ import { agentApiHandler, type AgentApiOptions } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   hibernatingAgentLive,
+  settleHook,
   type AgentLiveSocket,
   type AgentLiveSockets,
   type HibernatingAgentLive,
@@ -90,6 +91,9 @@ export interface AgentObjectOptions {
   /**
    * Sockets the app accepted for its own protocol, e.g. presence. The agent's
    * live transport ignores them, so both share the object's socket API.
+   *
+   * The core dispatches these hooks for every socket event, and only the core
+   * does: a host that re-applied them would run each app hook twice.
    */
   socketHandlers?: AgentObjectSocketHandlers;
   /**
@@ -146,13 +150,55 @@ const routePath = (path: string): string =>
 const servesPath = (route: AgentApiRoute, pathname: string): boolean =>
   route.path === "*" || routePath(route.path) === routePath(pathname);
 
-/** Await a hook a host may implement synchronously or as an Effect. */
-const settle = (call: () => void | Effect.Effect<void>): Effect.Effect<void> =>
-  Effect.suspend(() => {
-    const result = call();
+/**
+ * Adapt an app's options to the core, with the platform's context projection.
+ * Only the platform's route changes; the rest is copied as-is. The hooks are
+ * adapted only when the app supplied them, so the platform's closure never
+ * invents a handler. `socketHandlers` is absent on purpose: the core owns their
+ * dispatch (see {@link AgentObjectOptions.socketHandlers}).
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the app's options and the platform's projection are the whole input; a pipeable form would pick one arbitrarily.
+export const coreOptionsOf = <FetchRoute, ClosedRoute>(
+  options: {
+    readonly fetch?: (request: Request, route: FetchRoute) => Response | Promise<Response>;
+    readonly onHarnessClosed?: (end: SessionEnd, route: ClosedRoute) => void;
+    readonly live?: HibernatingAgentLiveOptions;
+    readonly provide?: Layer.Layer<never>;
+    readonly api?: AgentObjectApiOptions;
+  },
+  adapt: {
+    readonly fetch: (
+      fetch: (request: Request, route: FetchRoute) => Response | Promise<Response>,
+      request: Request,
+      session: AgentSession,
+    ) => Response | Promise<Response>;
+    readonly closed: (
+      closed: (end: SessionEnd, route: ClosedRoute) => void,
+      end: SessionEnd,
+      session: AgentSession,
+    ) => void;
+  },
+): AgentObjectOptions => {
+  const core: AgentObjectOptions = {};
 
-    return Effect.isEffect(result) ? result : Effect.void;
-  });
+  if (options.live !== undefined) core.live = options.live;
+
+  if (options.provide !== undefined) core.provide = options.provide;
+
+  if (options.api !== undefined) core.api = options.api;
+
+  const fetch = options.fetch;
+
+  if (fetch !== undefined) core.fetch = (request, session) => adapt.fetch(fetch, request, session);
+
+  const closed = options.onHarnessClosed;
+
+  if (closed !== undefined) {
+    core.onHarnessClosed = (end, session) => adapt.closed(closed, end, session);
+  }
+
+  return core;
+};
 
 /** Build the Api's handler and hand its dispose to the object's scope. */
 const serveApi = (
@@ -274,7 +320,7 @@ export const agentObject = <R = never>(
 
           const hook = appSockets?.message;
 
-          if (hook !== undefined) yield* settle(() => hook(socket, message));
+          if (hook !== undefined) yield* settleHook(() => hook(socket, message));
         }),
       webSocketClose: (socket, code, reason) =>
         Effect.gen(function* () {
@@ -282,7 +328,7 @@ export const agentObject = <R = never>(
 
           const hook = appSockets?.close;
 
-          if (hook !== undefined) yield* settle(() => hook(socket, code, reason));
+          if (hook !== undefined) yield* settleHook(() => hook(socket, code, reason));
         }),
       webSocketError: (socket, error) =>
         Effect.gen(function* () {
@@ -290,7 +336,7 @@ export const agentObject = <R = never>(
 
           const hook = appSockets?.error;
 
-          if (hook !== undefined) yield* settle(() => hook(socket, error));
+          if (hook !== undefined) yield* settleHook(() => hook(socket, error));
         }),
     };
   });

@@ -11,11 +11,12 @@ import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Layer from "effect/Layer";
-import type { AgentDefinition } from "./Agent.ts";
-import type { AgentConfig, AgentDefinitionRef } from "./AgentHost.ts";
+import { configForDefinition, type AgentDefinition } from "./Agent.ts";
+import type { AgentConfig } from "./AgentHost.ts";
 import type { AgentLiveSockets, HibernatingAgentLiveOptions } from "./AgentLive.ts";
 import {
   agentObject,
+  coreOptionsOf,
   type AgentObjectApiOptions,
   type AgentObjectCore,
   type AgentObjectOptions,
@@ -80,16 +81,6 @@ export interface RivetAgentObjectOptions<Methods extends Record<string, unknown>
 /** The failure a Rivet actor hands its `webSocketError` handler, unparsed. */
 type RivetSocketFailure = Parameters<NonNullable<RivetActorHandlers["webSocketError"]>>[1];
 
-const definitionRef = (definition: AgentDefinition): AgentDefinitionRef => ({
-  agentName: definition.agentName,
-  definitionId: definition.definitionId,
-});
-
-const resolvedConfig = (definition: AgentDefinition, config: AgentConfig): AgentConfig => ({
-  ...config,
-  definition: definitionRef(definition),
-});
-
 /**
  * The Rivet actor's WebSocket surface: accept the current upgrade through the
  * control plane's gateway, list this activation's sockets, and keep the actor
@@ -110,25 +101,11 @@ export const rivetAgentSockets = (state: DurableObjectState["Service"]): AgentLi
 
 const coreOptions = <Methods extends Record<string, unknown>>(
   options: RivetAgentObjectOptions<Methods>,
-): AgentObjectOptions => {
-  const core: AgentObjectOptions = {};
-
-  if (options.live !== undefined) core.live = options.live;
-
-  if (options.provide !== undefined) core.provide = options.provide;
-
-  if (options.api !== undefined) core.api = options.api;
-
-  const fetch = options.fetch;
-
-  if (fetch !== undefined) core.fetch = (request, session) => fetch(request, { session });
-
-  const closed = options.onHarnessClosed;
-
-  if (closed !== undefined) core.onHarnessClosed = (end, session) => closed(end, { session });
-
-  return core;
-};
+): AgentObjectOptions =>
+  coreOptionsOf(options, {
+    fetch: (fetch, request, session) => fetch(request, { session }),
+    closed: (closed, end, session) => closed(end, { session }),
+  });
 
 /**
  * The whole Rivet actor ceremony in one Effect, shaped for
@@ -154,7 +131,7 @@ export const RivetAgentObject = <Methods extends Record<string, unknown> = {}>(
 
       const chosen = options.config ?? definition.config;
       const config = Effect.isEffect(chosen) ? chosen : Effect.succeed(chosen);
-      const resolved = Effect.map(config, (value) => resolvedConfig(definition, value));
+      const resolved = Effect.map(config, (value) => configForDefinition(definition, value));
 
       const runtime: AgentObjectRuntime<DurableObjectState> = {
         sockets: rivetAgentSockets(state),

@@ -1,5 +1,7 @@
+/* oxlint-disable effecttsgo/unstable-api-usage -- this suite reads the published group's RPC schemas to pin the one-shot surface; effect is pinned exactly. */
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
@@ -8,8 +10,22 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as RpcSchema from "effect/rpc/RpcSchema";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
-import { AgentApi, type FetcherLike, type HttpEffect } from "../src/AgentApi.ts";
+import {
+  AgentApi,
+  AgentApiStreamTags,
+  AgentOneShotTags,
+  agentHeadersOf,
+  agentRpcOf,
+  isAgentOneShotTag,
+  selectedAgentCalls,
+  type AgentApiTag,
+  type FetcherLike,
+  type HttpEffect,
+} from "../src/AgentApi.ts";
+import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 
@@ -132,4 +148,97 @@ describe("AgentApi.Client", () => {
       ),
     );
   });
+});
+
+// --------------------------------------------------------- one-shot surface
+
+const groupCalls = Array.from(AgentApi.group.requests.values());
+
+const groupTagsWith = (stream: boolean): ReadonlyArray<string> =>
+  Arr.map(
+    Arr.filter(groupCalls, (rpc) => RpcSchema.isStreamSchema(rpc.successSchema) === stream),
+    (rpc) => rpc._tag,
+  );
+
+/** The `AgentApiConfigError` a construction refused with, without asserting its wording. */
+const failureOf = (run: () => void): AgentApiConfigError => {
+  try {
+    run();
+  } catch (cause) {
+    if (Schema.is(AgentApiConfigError)(cause)) return cause;
+
+    throw cause;
+  }
+
+  throw new Error("The surface accepted an expose list it cannot publish");
+};
+
+describe("AgentApi one-shot surface", () => {
+  it("derives the one-shot tags from the published group, not a second list", () => {
+    expect(AgentOneShotTags).toStrictEqual(groupTagsWith(false));
+    expect([...AgentApiStreamTags]).toStrictEqual(groupTagsWith(true));
+  });
+
+  it("agrees with isAgentOneShotTag for every published tag and an unknown one", () => {
+    for (const rpc of groupCalls) {
+      expect(isAgentOneShotTag(rpc._tag)).toBe(!RpcSchema.isStreamSchema(rpc.successSchema));
+    }
+
+    expect(isAgentOneShotTag("NotACall")).toBe(false);
+  });
+
+  it("returns the published RPC for a held tag and nothing for an unknown one", () => {
+    expect(agentRpcOf("Submit")).toBe(AgentApi.group.requests.get("Submit"));
+    // SAFETY: the suite passes a tag the group does not hold, which is the miss under test.
+    expect(agentRpcOf("NotACall" as AgentApiTag)).toBeUndefined();
+  });
+
+  it("selects the exposed one-shot calls in the caller's order", () => {
+    const selected = selectedAgentCalls("CLI", "It publishes only calls that return once", [
+      "Entries.list",
+      "Submit",
+    ]);
+
+    expect(Arr.map(selected, (rpc) => rpc._tag)).toStrictEqual(["Entries.list", "Submit"]);
+  });
+
+  it("reports a stream tag and an unknown tag instead of publishing them", () => {
+    const stream = failureOf(() =>
+      selectedAgentCalls("MCP server", "An MCP tool returns once", ["Activity.watch"]),
+    );
+
+    expect(stream._tag).toBe("AgentApiConfigError");
+
+    const unknown = failureOf(() =>
+      selectedAgentCalls("CLI", "It publishes only calls that return once", [
+        // SAFETY: the suite passes a tag the group does not hold, which is the unknown under test.
+        "NotACall" as AgentApiTag,
+      ]),
+    );
+
+    expect(unknown._tag).toBe("AgentApiConfigError");
+
+    const both = failureOf(() =>
+      selectedAgentCalls("CLI", "It publishes only calls that return once", [
+        "Activity.watch",
+        // SAFETY: the suite passes a tag the group does not hold, which is the unknown under test.
+        "NotACall" as AgentApiTag,
+      ]),
+    );
+
+    expect(String(both.cause)).toContain("Activity.watch");
+    expect(String(both.cause)).toContain("NotACall");
+  });
+
+  it.effect("resolves a header thunk, plain or effectful, to the call's headers", () =>
+    Effect.gen(function* () {
+      const absent = yield* agentHeadersOf(undefined);
+      const plain = yield* agentHeadersOf({ authorization: "Bearer plain" });
+      const effectful = yield* agentHeadersOf(Effect.succeed({ authorization: "Bearer effect" }));
+
+      expect(absent).toBeUndefined();
+      expect(plain).toStrictEqual({ authorization: "Bearer plain" });
+      expect(effectful).toStrictEqual({ authorization: "Bearer effect" });
+    }),
+  );
 });

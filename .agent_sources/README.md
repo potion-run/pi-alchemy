@@ -10,7 +10,8 @@ typechecked, not linted.** Populate:
 
 Layout: `.agent_sources/github.com/<owner>/<repo>/` with a `.agent-source.json`
 metadata file per mirror. The trees are gitignored; the script and this file are
-the source of truth.
+the source of truth. Adapted-file links live in `scripts/upstream/links.json`
+and are checked by `pnpm check:upstream`.
 
 ## Inventory
 

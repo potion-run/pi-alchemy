@@ -1,19 +1,14 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness, MemoryStorage, type HarnessOptions } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
-import * as Scope from "effect/Scope";
-import * as Semaphore from "effect/Semaphore";
 import {
+  acquireMemoized,
   AgentHost,
   agentHarnessOptions,
-  definitionConflict,
+  hostMemo,
+  releaseHostMemo,
   type AgentConfig,
-  type AgentDefinitionRef,
-  type RunningAgent,
 } from "./AgentHost.ts";
 import { AgentStartError } from "./Errors.ts";
 
@@ -41,6 +36,13 @@ const startError = (what: string, cause: unknown) =>
   AgentStartError.make({
     message: `The agent ${what}. The in-memory storage rejected it. Fix: pass a model configuration to \`PiDurable({ models })\`; nothing else is needed for \`MemoryHost\`.`,
     cause,
+  });
+
+const closedHostError = () =>
+  AgentStartError.make({
+    message:
+      "The MemoryHost agent is closed. Its scope owns the Harness, so no new Harness can open after the layer's scope closes. Fix: provide a fresh `MemoryHost()` to the effect that needs an agent, and acquire before that layer's scope closes.",
+    cause: new Error("The MemoryHost memo is closed"),
   });
 
 const openHarness = (storage: MemoryStorage, config: AgentConfig, options: MemoryHostOptions) =>
@@ -90,36 +92,16 @@ const openMemoryAgent = (config: AgentConfig, options: MemoryHostOptions) =>
 
 const make = (options: MemoryHostOptions) =>
   Effect.gen(function* () {
-    const lifetime = yield* Scope.make();
-    yield* Effect.addFinalizer(() => Scope.close(lifetime, Exit.void));
-    const gate = yield* Semaphore.make(1);
-    const running = yield* Ref.make(Option.none<RunningAgent>());
-    const hostedDefinition = yield* Ref.make(Option.none<AgentDefinitionRef>());
+    const key = {};
+    const memo = hostMemo(key);
 
-    const acquire = Effect.fnUntraced(function* (config: AgentConfig) {
-      const existing = yield* Ref.get(running);
-
-      if (Option.isSome(existing)) {
-        const hosted = yield* Ref.get(hostedDefinition);
-        const conflict = definitionConflict(hosted, Option.fromNullishOr(config.definition));
-
-        return Option.isSome(conflict) ? yield* conflict.value : existing.value;
-      }
-
-      const started = yield* Effect.acquireRelease(openMemoryAgent(config, options), (agent) =>
-        // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- a failed close is a defect: no caller can act on it, and the finalizer must stay infallible.
-        Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
-      ).pipe(Scope.provide(lifetime));
-
-      yield* Ref.set(hostedDefinition, Option.fromNullishOr(config.definition));
-      yield* Ref.set(running, Option.some(started));
-
-      return started;
-    });
+    yield* Effect.addFinalizer(() => releaseHostMemo(key, memo));
 
     return AgentHost.of({
       kind: "memory",
-      acquire: (config) => gate.withPermits(1)(acquire(config)),
+      // A memory host owns no alarm register, so it never arms one.
+      acquire: (config) =>
+        acquireMemoized(memo, config, openMemoryAgent(config, options), closedHostError),
       arm: Effect.void,
     });
   });

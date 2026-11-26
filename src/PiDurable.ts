@@ -113,7 +113,13 @@ export interface AgentHandle {
   readonly close: Effect.Effect<void, AgentRequestError>;
 }
 
-const request = <A>(what: string, fix: string, call: () => Promise<A>) =>
+/** Wrap a Promise-returning Harness call as the typed failure the agent surface reports. */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the failure's description, its fix, and the promise are the whole input; a pipeable form would make one of them the `this`.
+export const agentRequestOf = <A>(
+  what: string,
+  fix: string,
+  call: () => Promise<A>,
+): Effect.Effect<A, AgentRequestError> =>
   Effect.tryPromise({
     try: call,
     catch: (cause) =>
@@ -213,7 +219,7 @@ export const PiDurable = (
     ): Effect.Effect<Conversation, AgentRequestError> =>
       Effect.gen(function* () {
         const target = yield* Effect.map(
-          request(
+          agentRequestOf(
             "could not read the conversation",
             "check that the id belongs to this Harness and that its host scope is still open",
             () => harness.conversation(conversationId, BACKGROUND_CONTEXT),
@@ -229,7 +235,7 @@ export const PiDurable = (
       found: ReadonlyArray<ConversationRecord>,
     ): Effect.Effect<ReadonlyArray<ConversationRecord>, AgentRequestError> =>
       Effect.gen(function* () {
-        const page = yield* request(
+        const page = yield* agentRequestOf(
           "could not list its conversations",
           "check that the Harness is still open; a Host whose scope closed rejects every read",
           () =>
@@ -253,7 +259,7 @@ export const PiDurable = (
       Effect.gen(function* () {
         yield* host.arm;
 
-        return yield* request(
+        return yield* agentRequestOf(
           "could not accept the submission",
           "check that the conversation exists, is idle (`waitForIdle`), and belongs to this Harness; a missing, busy, or read-only conversation rejects new input",
           () =>
@@ -268,7 +274,7 @@ export const PiDurable = (
       });
 
     const wait = (submission: Submission) =>
-      request(
+      agentRequestOf(
         "could not wait for the submission",
         "check that the Harness is still open; reacquire the submission with `harness.submission(id)` after a reopen",
         () => submission.wait(BACKGROUND_CONTEXT),
@@ -293,7 +299,7 @@ export const PiDurable = (
       Effect.gen(function* () {
         yield* requireConversation(conversationId);
 
-        const entry = yield* request(
+        const entry = yield* agentRequestOf(
           "could not read the entry its answer committed",
           "read the conversation's committed transcript with `agent.entriesPage(...)`; a Harness whose scope closed needs a reopen",
           () => harness.commit((tx) => tx.entry(answerId), BACKGROUND_CONTEXT),
@@ -333,7 +339,7 @@ export const PiDurable = (
       ask: (content) => askTo(conversation.id, content),
       askTo,
       entries: (limit = 50) =>
-        request(
+        agentRequestOf(
           "could not read the transcript",
           "check that the Harness is still open; a Host whose scope closed rejects every read",
           () =>
@@ -345,7 +351,7 @@ export const PiDurable = (
         Effect.gen(function* () {
           const target = yield* requireConversation(conversationId);
 
-          return yield* request(
+          return yield* agentRequestOf(
             "could not read the conversation's entries",
             "check that the conversation exists in this Harness and that the limit is at least 1",
             () => target.entries(query, limit, cursor, BACKGROUND_CONTEXT),
@@ -353,7 +359,7 @@ export const PiDurable = (
         }),
       conversations: scanConversations(Option.none(), []),
       conversation: requireConversation,
-      createConversation: request(
+      createConversation: agentRequestOf(
         "could not create a conversation",
         "check that the Harness is still open and writable; a read-only or closed Harness rejects new conversations",
         () => harness.createConversation(creationOptions, BACKGROUND_CONTEXT),
@@ -362,7 +368,7 @@ export const PiDurable = (
         Effect.gen(function* () {
           const target = yield* requireConversation(conversationId);
 
-          return yield* request(
+          return yield* agentRequestOf(
             "could not fork the conversation",
             "fork at an entry id the conversation can see; `agent.entriesPage` lists them oldest first",
             () => target.fork(at, creationOptions, BACKGROUND_CONTEXT),
@@ -372,13 +378,13 @@ export const PiDurable = (
         Effect.gen(function* () {
           const target = yield* requireConversation(conversationId);
 
-          return yield* request(
+          return yield* agentRequestOf(
             "could not watch the conversation",
             "check that the Harness is still open; a Host whose scope closed cannot keep a watch alive",
             () => target.watch(BACKGROUND_CONTEXT, window),
           );
         }),
-      watchActivity: request(
+      watchActivity: agentRequestOf(
         "could not watch the task graph",
         "check that the Harness is still open; a Host whose scope closed cannot keep a watch alive",
         () => harness.watchTaskGraph(BACKGROUND_CONTEXT),
@@ -397,7 +403,7 @@ export const PiDurable = (
           () => harness.resume(),
         );
       }),
-      close: request(
+      close: agentRequestOf(
         "could not close its Harness",
         "close the platform layer's scope instead, so its finalizer owns the close",
         () => harness.close(BACKGROUND_CONTEXT),

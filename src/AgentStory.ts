@@ -16,6 +16,7 @@ import * as Str from "effect/String";
 import type { AgentDefinition } from "./Agent.ts";
 import type { AgentRequestError } from "./Errors.ts";
 import { MemoryHost } from "./MemoryHost.ts";
+import { messageOf } from "./Message.ts";
 import { PiDurable, type AgentHandle } from "./PiDurable.ts";
 import { textOf, toolResultOf, toolTextOf } from "./Transcript.ts";
 
@@ -140,9 +141,6 @@ interface StoryState {
   readonly agent: AgentHandle;
   readonly turn: Option.Option<Result.Result<EntryRecord, AgentRequestError>>;
 }
-
-const causeText = (cause: unknown): string =>
-  Predicate.isError(cause) ? cause.message : String(cause);
 
 /** The reason part of an inner failure, without a second `Fix:` sentence in this one. */
 const withoutFix = (message: string): string => {
@@ -340,7 +338,7 @@ const thenStep = (
       catch: (cause) =>
         storyFailure(
           "`then(...)`",
-          `The assertion threw: ${causeText(cause)}.`,
+          `The assertion threw: ${messageOf(cause)}.`,
           transcript,
           "make the assertion match the scripted transcript, or script the responses it expects with `Agent.script([...])`",
           cause,
@@ -396,7 +394,7 @@ const repliedWithStep = (
       try: () => predicate(answer),
       catch: (cause) =>
         StoryFailure.make({
-          message: `The story step \`repliedWith(...)\` failed. The predicate threw: ${causeText(cause)}. Fix: make the predicate total over the answer entry.`,
+          message: `The story step \`repliedWith(...)\` failed. The predicate threw: ${messageOf(cause)}. Fix: make the predicate total over the answer entry.`,
           cause,
         }),
     });
@@ -425,19 +423,22 @@ const toolStep = (
     return { transcript, entry: toolResultOf(transcript.entries, name) };
   });
 
+const missingToolResult = (step: string, name: string, transcript: Transcript): StoryFailure =>
+  storyFailure(
+    step,
+    `No \`pi.tool-result\` names the tool "${name}".`,
+    transcript,
+    "script the tool call with `fauxToolCall(...)` and register a tool with that name",
+    new Error(`No tool result names ${name}`),
+  );
+
 const toolCalledStep = (state: StoryState, name: string): Effect.Effect<StoryState, StoryFailure> =>
   Effect.gen(function* () {
     const { transcript, entry } = yield* toolStep(state, name, "`toolCalled(...)`");
 
     if (entry !== undefined) return state;
 
-    return yield* storyFailure(
-      "`toolCalled(...)`",
-      `No \`pi.tool-result\` names the tool "${name}".`,
-      transcript,
-      "script the tool call with `fauxToolCall(...)` and register a tool with that name",
-      new Error(`No tool result names ${name}`),
-    );
+    return yield* missingToolResult("`toolCalled(...)`", name, transcript);
   });
 
 const toolRepliedStep = (
@@ -449,13 +450,7 @@ const toolRepliedStep = (
     const { transcript, entry } = yield* toolStep(state, name, "`toolReplied(...)`");
 
     if (entry === undefined) {
-      return yield* storyFailure(
-        "`toolReplied(...)`",
-        `No \`pi.tool-result\` names the tool "${name}".`,
-        transcript,
-        "script the tool call with `fauxToolCall(...)` and register a tool with that name",
-        new Error(`No tool result names ${name}`),
-      );
+      return yield* missingToolResult("`toolReplied(...)`", name, transcript);
     }
 
     const toolText = toolTextOf(entry);

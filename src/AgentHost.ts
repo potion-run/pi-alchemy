@@ -163,6 +163,77 @@ export interface AgentHostErrors {
   readonly closedRequest: () => AgentRequestError;
 }
 
+/**
+ * The platform-specific nouns and fixes a host's typed failures use. Every
+ * platform shares one message shape; only these words change.
+ */
+export interface HostErrorWording {
+  /** The platform noun: "Cloudflare", "Rivet". */
+  readonly platform: string;
+  /**
+   * The fix clause naming how the app opens the host and keeps its scope, used
+   * verbatim for a missing or closed host: `build \`CloudflareHost(ctx)\` once
+   * in the Durable Object constructor and keep its scope for the object's
+   * lifetime`.
+   */
+  readonly open: string;
+  /** What holds the storage, for `start`: "Durable Object's SQLite storage". */
+  readonly storage: string;
+  /** The storage fix sentence after `Fix:` (platform-specific migration/setup advice). */
+  readonly storageFix: string;
+  /** What writes the alarm, for `alarm`: "Durable Object's `setAlarm` or `deleteAlarm`". */
+  readonly alarmWriter: string;
+  /** The alarm fix sentence after `Fix:`. */
+  readonly alarmFix: string;
+  /** A cause description for the missing-host error, e.g. "No CloudflareHost memo for this Durable Object state". */
+  readonly missingCause: string;
+  /** A cause description for the closed-host errors. */
+  readonly closedCause: string;
+}
+
+/**
+ * The typed failures every platform reports, worded for that platform. A host
+ * supplies its nouns and fixes; the failure tags and the message shape stay
+ * shared, so no platform drifts from the house format.
+ */
+export const hostErrors = (wording: HostErrorWording): AgentHostErrors => ({
+  start: (what, cause) =>
+    AgentStartError.make({
+      message: `The ${wording.platform} agent ${what}. The ${wording.storage} rejected it. Fix: ${wording.storageFix}`,
+      cause,
+    }),
+  alarm: (cause) =>
+    AgentRequestError.make({
+      message: `The ${wording.platform} agent could not arm its alarm. The ${wording.alarmWriter} rejected. Fix: ${wording.alarmFix}`,
+      cause,
+    }),
+  wake: (cause) =>
+    AgentRequestError.make({
+      message: `The ${wording.platform} agent could not read its wake state. The Harness is closed or failed. Fix: reopen the agent with a host whose scope is still open, and do not arm or resume after the Harness closes.`,
+      cause,
+    }),
+  resume: (cause) =>
+    AgentRequestError.make({
+      message: `The ${wording.platform} agent could not resume its Harness. The Harness is closed or failed. Fix: reopen the agent with a host whose scope is still open, and do not call \`resume()\` after the Harness closes.`,
+      cause,
+    }),
+  missing: () =>
+    AgentStartError.make({
+      message: `The ${wording.platform} alarm found no host. The host was never opened or its scope closed, so the alarm has no Harness to resume. Fix: ${wording.open}.`,
+      cause: new Error(wording.missingCause),
+    }),
+  closedHost: () =>
+    AgentStartError.make({
+      message: `The ${wording.platform} host is closed. Its scope owns the Harness, so no new Harness can open after the scope closes. Fix: ${wording.open}; do not acquire after the layer's scope closes.`,
+      cause: new Error(wording.closedCause),
+    }),
+  closedRequest: () =>
+    AgentRequestError.make({
+      message: `The ${wording.platform} host is closed. Its scope owns the Harness, so arming a wake after the scope closes would write an alarm for work that cannot run. Fix: ${wording.open}.`,
+      cause: new Error(wording.closedCause),
+    }),
+});
+
 /** The seam steps a crash test can stop at. Each is a place the process may die mid-open, mid-arm, or mid-alarm. */
 export const HostFailpointLocations = [
   "acquire:after-fallback",
@@ -203,7 +274,7 @@ export interface AgentHostPlatform {
  * keys on the platform's instance state, so the host layer and the alarm
  * handler share one Harness and one register.
  */
-interface HostMemo {
+export interface HostMemo {
   readonly lifetime: Scope.Closeable;
   readonly gate: Semaphore.Semaphore;
   readonly running: Ref.Ref<Option.Option<RunningAgent>>;
@@ -221,7 +292,11 @@ const hosts = new WeakMap<object, HostMemo>();
 // oxlint-disable-next-line effecttsgo/global-date -- an alarm is wall-clock epoch milliseconds, the clock the platform fires on; Effect's `Clock` can be test-controlled and would arm an alarm the object never reaches.
 const alarmClock = () => Date.now();
 
-const memoFor = <Key extends object>(key: Key): HostMemo => {
+/**
+ * The host memo for one platform instance, created on first use. Two layer
+ * builds over the same key share one Harness; a fresh key is a fresh host.
+ */
+export const hostMemo = <Key extends object>(key: Key): HostMemo => {
   const existing = hosts.get(key);
 
   if (existing !== undefined) return existing;
@@ -240,6 +315,23 @@ const memoFor = <Key extends object>(key: Key): HostMemo => {
 
   return memo;
 };
+
+/**
+ * Close a memo's lifetime and forget it, so a later layer build over the same
+ * instance state opens a fresh Harness instead of a closed one.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the key and its memo are the whole input; a pipeable form would make the memo the `this` and invite releasing a memo that belongs to another key.
+export const releaseHostMemo = <Key extends object>(
+  key: Key,
+  memo: HostMemo,
+): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    memo.closed = true;
+
+    if (hosts.get(key) === memo) hosts.delete(key);
+
+    yield* Scope.close(memo.lifetime, Exit.void);
+  });
 
 /**
  * Append one alarm write to the memo's queue. A later call must not be able to
@@ -378,14 +470,30 @@ const openAgent = (memo: HostMemo, platform: AgentHostPlatform, config: AgentCon
       catch: (cause) => platform.errors.start("could not create its root conversation", cause),
     });
 
+    // The Harness is open, but its release is registered only after this effect
+    // completes: a crash here is the process dying with an open Harness, which
+    // the platform's restart and the fallback alarm recover.
+    yield* failpoint(platform, "acquire:after-open");
+
     return { harness, conversation };
   });
 
-const acquire = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfig) =>
+/**
+ * The one way a host opens its agent: take the gate, return the memoized
+ * Harness, or open one under the memo's lifetime. Every host shares this, so
+ * a capability added here reaches all of them.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the memo, config, open effect, and closed-host factory are the whole input; a pipeable form would make the open effect the `this`.
+export const acquireMemoized = (
+  memo: HostMemo,
+  config: AgentConfig,
+  open: Effect.Effect<RunningAgent, AgentStartError, Scope.Scope>,
+  closedHost: () => AgentStartError,
+): Effect.Effect<RunningAgent, AgentStartError | AgentHostConflict> =>
   memo.gate.withPermits(1)(
     Effect.gen(function* () {
       if (memo.closed) {
-        return yield* platform.errors.closedHost();
+        return yield* closedHost();
       }
 
       const existing = yield* Ref.get(memo.running);
@@ -397,18 +505,14 @@ const acquire = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfi
         return Option.isSome(conflict) ? yield* conflict.value : existing.value;
       }
 
-      const started = yield* Effect.acquireRelease(openAgent(memo, platform, config), (agent) =>
+      const started = yield* Effect.acquireRelease(open, (agent) =>
         // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- a failed close is a defect: no caller can act on it, and the finalizer must stay infallible.
         Effect.promise(() => agent.harness.close(BACKGROUND_CONTEXT)),
       ).pipe(Scope.provide(memo.lifetime));
 
-      // The Harness is open and its release is registered on the memo's scope,
-      // so a crash here still closes it when the host scope closes.
-      yield* failpoint(platform, "acquire:after-open");
-
       // The scope may have closed while the Harness was opening: `Scope.provide`
       // then ran the release immediately, so this Harness is already closed.
-      if (memo.closed) return yield* platform.errors.closedHost();
+      if (memo.closed) return yield* closedHost();
 
       yield* Ref.set(memo.hostedDefinition, Option.fromNullishOr(config.definition));
       yield* Ref.set(memo.running, Option.some(started));
@@ -416,6 +520,9 @@ const acquire = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfi
       return started;
     }),
   );
+
+const acquire = (memo: HostMemo, platform: AgentHostPlatform, config: AgentConfig) =>
+  acquireMemoized(memo, config, openAgent(memo, platform, config), platform.errors.closedHost);
 
 const armRunning = (
   memo: HostMemo,
@@ -460,17 +567,9 @@ export const agentHostLayer = <Key extends object>(
   Layer.effect(
     AgentHost,
     Effect.gen(function* () {
-      const memo = memoFor(key);
+      const memo = hostMemo(key);
 
-      yield* Effect.addFinalizer(() =>
-        Effect.gen(function* () {
-          memo.closed = true;
-
-          if (hosts.get(key) === memo) hosts.delete(key);
-
-          yield* Scope.close(memo.lifetime, Exit.void);
-        }),
-      );
+      yield* Effect.addFinalizer(() => releaseHostMemo(key, memo));
 
       // The layer is built before any `acquire`: an instance that never handles
       // a call still gets restarted when this fallback fires. `openAgent`

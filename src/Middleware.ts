@@ -1,3 +1,4 @@
+// upstream: @alchemy.run/domain packages/domain/src/Middleware.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc middleware is this module's contract: an agent Api declares its guards the way a domain Api does. effect is pinned exactly, so the adapter moves with it. */
 import * as Arr from "effect/Array";
 /**

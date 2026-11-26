@@ -22,7 +22,6 @@ import {
   type ShellExecResult,
   type TextLineReader,
 } from "@earendil-works/pi-durable/env";
-import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -40,14 +39,19 @@ import {
   bytesOf,
   commandOf,
   concatBytes,
+  decodeText,
+  directoryError,
   dirReaderOf,
   dirnameOf,
-  outputTapOf,
+  joinPath,
   normalizePath,
+  outputTapOf,
   readLines,
+  resolvePath,
   spillOf,
   textLineReaderOf,
   timeoutSecondsOf,
+  type SandboxChild as SandboxEnvChild,
   type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
 import { listFilesOf } from "./SandboxListing.ts";
@@ -77,9 +81,11 @@ export interface SandboxCommandOptions {
 export type SandboxOutput = SandboxEnvOutput;
 
 /** A started command; closing what started it detaches, it keeps running. */
-export interface SandboxChild extends Pick<Sandbox.Process<SandboxFault>, "output" | "kill"> {
-  readonly wait: Effect.Effect<{ readonly exitCode: number }, SandboxFault, SandboxRuntime>;
-}
+export interface SandboxChild extends SandboxEnvChild<
+  SandboxFault,
+  SandboxRuntime,
+  { readonly exitCode: number }
+> {}
 
 /** The part of a Daytona sandbox record this adapter reads. */
 export interface SandboxRecord {
@@ -221,10 +227,6 @@ const sandboxFailureOf = <E>(cause: Cause.Cause<E>): Option.Option<E> =>
 
 const contextAborted = (context: Context): boolean => context.abortSignal?.aborted === true;
 
-const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
-
-const decodeText = (bytes: Uint8Array): string => textDecoder.decode(bytes);
-
 const faultMessage = (cause: unknown): string =>
   Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)
     ? cause.message
@@ -292,34 +294,6 @@ const ownedNameError = (name: string): SandboxEnvError =>
     message: `The create options name the sandbox "${name}", but the environment owns that name. Fix: remove \`name\` from \`create\` and pass \`envOf(sandboxes, { name: "${name}" })\`, which appends the conversation id to the prefix.`,
     cause: name,
   });
-
-/**
- * `~` and relative paths resolve against the sandbox's own cwd; unlike E2B this
- * adapter keeps a relative input relative, so `ExecutionEnv.absolutePath`
- * reports what the sandbox itself would use.
- */
-const resolvePath = (cwd: string, home: string, path: string): string => {
-  if (path === "" || path === ".") return cwd;
-
-  if (path === "~") return home;
-
-  if (path.startsWith("~/")) return normalizePath(`${home}/${path.slice(2)}`, "relative");
-
-  if (path.startsWith("/")) return normalizePath(path, "relative");
-
-  if (path.startsWith("file://")) {
-    try {
-      return normalizePath(decodeURIComponent(new URL(path).pathname), "relative");
-    } catch {
-      // A malformed file URL is an ordinary path, as the reference environment treats it.
-    }
-  }
-
-  return normalizePath(`${cwd}/${path}`, "relative");
-};
-
-const joinPath = (parts: ReadonlyArray<string>): string =>
-  normalizePath(Arr.join(parts, "/"), "relative");
 
 const basename = (path: string): string => {
   const normalized = normalizePath(path, "relative");
@@ -472,6 +446,29 @@ interface ShellOutcome {
   readonly stdout: string;
   readonly stderr: string;
 }
+
+/**
+ * A shell helper's stdout, or the `FileError` its failure stands for. A helper
+ * reports a failed job with a non-zero exit and a real failure as an aborted or
+ * interrupted run, so both are read here instead of at every call site.
+ */
+const fileOfShell = (
+  result: Result<ShellOutcome, ExecutionError>,
+  what: string,
+  path?: string,
+): Result<string, FileError> => {
+  if (!result.ok) {
+    return err(
+      result.error.code === "aborted"
+        ? new FileError("aborted", "aborted", path)
+        : new FileError("unknown", result.error.message, path),
+    );
+  }
+
+  return result.value.exitCode === 0
+    ? ok(result.value.stdout.trim())
+    : err(new FileError("unknown", result.value.stderr.trim() || `${what} failed`, path));
+};
 
 const sandboxName = (prefix: string, conversationId: string): string =>
   `${prefix}-${conversationId}`;
@@ -632,7 +629,12 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
     openFor(String(target.conversationId), callContext).then(({ sandbox, workdir, home }) =>
       makeEnvironment({
         sandbox,
-        cwd: resolvePath(workdir, home, options.cwd ?? target.cwd ?? "."),
+        cwd: resolvePath(options.cwd ?? target.cwd ?? ".", {
+          home,
+          cwd: workdir,
+          mode: "relative",
+          fileUrls: true,
+        }),
         home,
         run,
       }),
@@ -693,7 +695,9 @@ interface EnvironmentTools {
 const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): ExecutionEnv => {
   const tempPaths = new Set<string>();
   const cwdState = { value: cwd };
-  const resolve = (path: string): string => resolvePath(cwdState.value, home, path);
+
+  const resolve = (path: string): string =>
+    resolvePath(path, { home, cwd: cwdState.value, mode: "relative", fileUrls: true });
 
   const runCommand = async (
     command: SandboxCommand,
@@ -798,11 +802,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     // daemon; stat once on the failure path so the caller gets the exact code.
     const info = await statFile(absolute, context);
 
-    return info.ok && info.value.kind === "directory"
-      ? err(
-          new FileError("is_directory", "EISDIR: illegal operation on a directory, read", absolute),
-        )
-      : read;
+    return info.ok && info.value.kind === "directory" ? directoryError("read", absolute) : read;
   };
 
   const readText = async (path: string, context: Context): Promise<Result<string, FileError>> => {
@@ -927,9 +927,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       const info = await statFile(absolute, context);
 
       if (info.ok && info.value.kind === "directory") {
-        return err(
-          new FileError("is_directory", "EISDIR: illegal operation on a directory, rm", absolute),
-        );
+        return directoryError("rm", absolute);
       }
 
       if (!info.ok && info.error.code !== "not_found") return info;
@@ -954,26 +952,17 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
   const realpath = async (path: string, context: Context): Promise<Result<string, FileError>> => {
     const absolute = resolve(path);
     const result = await shell(`realpath -- ${quote(absolute)}`, context);
+    const resolved = fileOfShell(result, "realpath", absolute);
 
-    if (!result.ok) {
-      return err(
-        result.error.code === "aborted"
-          ? new FileError("aborted", "aborted", absolute)
-          : new FileError("unknown", result.error.message, absolute),
-      );
-    }
-
-    if (result.value.exitCode !== 0) {
+    if (result.ok && !resolved.ok) {
+      // A non-zero exit may only mean the path is gone, so stat once before
+      // answering for the command's stderr.
       const info = await statFile(absolute, context);
 
       if (!info.ok) return info;
-
-      return err(
-        new FileError("unknown", result.value.stderr.trim() || "realpath failed", absolute),
-      );
     }
 
-    return ok(result.value.stdout.trim());
+    return resolved;
   };
 
   const tempPath = async (
@@ -991,42 +980,31 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     }
 
     const result = await shell(`mktemp /tmp/${quote(prefix)}XXXXXX`, context);
+    const created = fileOfShell(result, "mktemp");
 
-    if (!result.ok) {
-      return err(
-        result.error.code === "aborted"
-          ? new FileError("aborted", "aborted")
-          : new FileError("unknown", result.error.message),
-      );
-    }
+    if (!created.ok) return created;
 
-    if (result.value.exitCode !== 0) {
-      return err(new FileError("unknown", result.value.stderr.trim() || "mktemp failed"));
-    }
+    tempPaths.add(created.value);
 
-    const created = result.value.stdout.trim();
-
-    tempPaths.add(created);
-
-    if (suffix === "") return ok(created);
+    if (suffix === "") return created;
 
     // mktemp requires the X run at the end of its template; the suffix is
     // applied by renaming the fresh file, which can race only with ourselves.
-    const named = `${created}${suffix}`;
+    const named = `${created.value}${suffix}`;
 
     const moved = await run(
-      sandbox.fs.moveFile({ source: created, destination: named }).pipe(
+      sandbox.fs.moveFile({ source: created.value, destination: named }).pipe(
         Effect.match({
-          onFailure: (cause) => fileFailed<void>(cause, created),
+          onFailure: (cause) => fileFailed<void>(cause, created.value),
           onSuccess: () => fileOk<void>(undefined),
         }),
       ),
       context,
-    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, created));
+    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, created.value));
 
     if (!moved.ok) return moved;
 
-    tempPaths.delete(created);
+    tempPaths.delete(created.value);
     tempPaths.add(named);
 
     return ok(named);
@@ -1046,24 +1024,13 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     }
 
     const result = await shell(`mktemp -d /tmp/${quote(prefix)}XXXXXX`, context);
+    const created = fileOfShell(result, "mktemp -d");
 
-    if (!result.ok) {
-      return err(
-        result.error.code === "aborted"
-          ? new FileError("aborted", "aborted")
-          : new FileError("unknown", result.error.message),
-      );
-    }
+    if (!created.ok) return created;
 
-    if (result.value.exitCode !== 0) {
-      return err(new FileError("unknown", result.value.stderr.trim() || "mktemp -d failed"));
-    }
+    tempPaths.add(created.value);
 
-    const created = result.value.stdout.trim();
-
-    tempPaths.add(created);
-
-    return ok(created);
+    return created;
   };
 
   const writeFileBytes = async (
@@ -1126,9 +1093,7 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       if (!info.ok) return info;
 
       if (info.value.kind === "directory") {
-        return err(
-          new FileError("is_directory", "EISDIR: illegal operation on a directory, read", absolute),
-        );
+        return directoryError("read", absolute);
       }
 
       if (options?.noFollow === true && info.value.kind === "symlink") {
@@ -1174,28 +1139,13 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       if (!info.ok) return info;
 
       if (info.value.kind === "directory") {
-        return err(
-          new FileError(
-            "is_directory",
-            "EISDIR: illegal operation on a directory, truncate",
-            absolute,
-          ),
-        );
+        return directoryError("truncate", absolute);
       }
 
       const result = await shell(`truncate -s ${String(size)} -- ${quote(absolute)}`, context);
+      const truncated = fileOfShell(result, "truncate", absolute);
 
-      if (!result.ok) {
-        return err(
-          result.error.code === "aborted"
-            ? new FileError("aborted", "aborted", absolute)
-            : new FileError("unknown", result.error.message, absolute),
-        );
-      }
-
-      return result.value.exitCode === 0
-        ? ok(undefined)
-        : err(new FileError("unknown", result.value.stderr.trim() || "truncate failed", absolute));
+      return truncated.ok ? ok(undefined) : truncated;
     },
 
     flushFile: async (path, context) => {
@@ -1208,30 +1158,15 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
       if (!info.ok) return info;
 
       if (info.value.kind === "directory") {
-        return err(
-          new FileError(
-            "is_directory",
-            "EISDIR: illegal operation on a directory, flush",
-            absolute,
-          ),
-        );
+        return directoryError("flush", absolute);
       }
 
       // The daemon owns the handle, so flush the sandbox's filesystem: the
       // closest honest equivalent of syncing the file the caller wrote.
       const result = await shell("sync", context);
+      const flushed = fileOfShell(result, "sync", absolute);
 
-      if (!result.ok) {
-        return err(
-          result.error.code === "aborted"
-            ? new FileError("aborted", "aborted", absolute)
-            : new FileError("unknown", result.error.message, absolute),
-        );
-      }
-
-      return result.value.exitCode === 0
-        ? ok(undefined)
-        : err(new FileError("unknown", result.value.stderr.trim() || "sync failed", absolute));
+      return flushed.ok ? ok(undefined) : flushed;
     },
 
     renameFile: async (sourcePath, destinationPath, context) => {

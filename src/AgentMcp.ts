@@ -1,5 +1,6 @@
+// upstream: @alchemy.run/domain packages/domain/src/Ai.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/ai, effect/cli, and effect/rpc are this module's contract: MCP tools are generated from the agent's published RPC group. effect is pinned exactly, so the adapter moves with it. */
-/* oxlint-disable anti-slop/no-unknown-parameters, enfect/prefer-option-over-null -- this module erases each call's payload and success type only after the MCP or RPC codec decoded it at the boundary; the erased shapes are what one generated tool handler has to accept. */
+/* oxlint-disable anti-slop/no-unknown-parameters -- this module erases each call's payload and success type only after the MCP or RPC codec decoded it at the boundary; the erased shapes are what one generated tool handler has to accept. */
 import * as McpServer from "effect/ai/McpServer";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
@@ -10,22 +11,24 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Record_ from "effect/Record";
+import * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
-import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import type * as Scope from "effect/Scope";
 import * as Str from "effect/String";
 import {
-  AgentApi,
   AgentApiDescriptions,
   AgentApiError,
+  agentCallOf,
+  agentHeadersOf,
+  selectedAgentCalls,
   type AgentClient,
   type AgentApiTag,
+  type AgentOneShotTag,
   type AgentRpcs,
-  type AgentClientFailure,
 } from "./AgentApi.ts";
-import { AgentApiConfigError } from "./Errors.ts";
+import { messageOf } from "./Message.ts";
 
 /**
  * The agent's one-shot calls as MCP tools, over any protocol:
@@ -52,46 +55,7 @@ export interface AgentMcpToolkit<R = never> {
 }
 
 /** The one-shot tags: every call whose success is not a stream. */
-export type AgentOneShotTag = Exclude<
-  AgentApiTag,
-  "Conversation.watch" | "Activity.watch" | "Conversations.watch"
->;
-
-const oneShot = (rpc: Rpc.AnyWithProps): boolean => !RpcSchema.isStreamSchema(rpc.successSchema);
-
-const oneShotTags = (): ReadonlyArray<string> =>
-  Arr.map(
-    Arr.filter(Arr.fromIterable(AgentApi.group.requests.values()), oneShot),
-    (rpc) => rpc._tag,
-  );
-
-const rpcOf = (tag: AgentApiTag): Rpc.AnyWithProps | undefined =>
-  // SAFETY: every value in `AgentApi.group.requests` is a constructed RPC with its payload and success schemas; the group's map type erases that.
-  // SAFETY: the group stores constructed RPCs; `get` only erases their schema fields.
-  AgentApi.group.requests.get(tag) as Rpc.AnyWithProps | undefined;
-
-const selectedOf = (expose: ReadonlyArray<AgentApiTag>): ReadonlyArray<Rpc.AnyWithProps> => {
-  const oneShots = new Set(oneShotTags());
-  const invalid = Arr.filter(expose, (tag) => !oneShots.has(tag));
-
-  if (invalid.length > 0) {
-    throw AgentApiConfigError.make({
-      message: `The agent MCP server cannot expose ${Arr.join(
-        Arr.map(invalid, (tag) => `"${tag}"`),
-        ", ",
-      )}. An MCP tool returns once, so a stream tag cannot become a tool, and ${Arr.join(
-        Arr.map(Array.from(oneShots), (tag) => `"${tag}"`),
-        ", ",
-      )} are the one-shot calls of AgentApi. Fix: list those tags in \`expose\`, or use AgentApi's own client for streams.`,
-      cause: new Error(`Not one-shot AgentApi calls: ${Arr.join(invalid, ", ")}`),
-    });
-  }
-
-  return Arr.filter(
-    Arr.map(expose, (tag) => rpcOf(tag)),
-    (rpc): rpc is Rpc.AnyWithProps => rpc !== undefined,
-  );
-};
+export type { AgentOneShotTag } from "./AgentApi.ts";
 
 /** The tool's name: `Agent_Submit`, `Agent_Entries_list`, safe for a model provider. */
 const agentToolName = (prefix: string, tag: string): string =>
@@ -126,7 +90,7 @@ const toolOf = (prefix: string, rpc: Rpc.AnyWithProps) => {
     rpc,
     wrapped,
     tool: Tool.make(agentToolName(prefix, rpc._tag), {
-      // SAFETY: `rpc` was selected from `AgentApi.group.requests`, so its tag is a member of `AgentApiTag` and has a description.
+      // SAFETY: `selectedAgentCalls` returned an RPC from `AgentApi.group.requests`, so its tag is a member of `AgentApiTag` and has a description.
       description: AgentApiDescriptions[rpc._tag as AgentApiTag],
       parameters: parametersOf(rpc),
       success: Schema.toCodecJson(wrapped ? Schema.Struct({ value: success }) : success),
@@ -140,44 +104,14 @@ const toolOf = (prefix: string, rpc: Rpc.AnyWithProps) => {
   };
 };
 
-const callOf = <Rpcs extends Rpc.Any = AgentRpcs>(
-  client: AgentClient<Rpcs>,
-  tag: AgentOneShotTag,
-  payload: unknown,
-  headers: Headers.Input | undefined,
-): Effect.Effect<unknown, AgentClientFailure<Rpcs>> => {
-  // SAFETY: every one-shot tag is a call on the concrete agent client; the cast only erases the per-tag payload and success types and widens the failure channel to the Api's middleware errors.
-  const call = client as unknown as (
-    tag: AgentOneShotTag,
-    payload: unknown,
-    options?: { readonly headers?: Headers.Input },
-  ) => Effect.Effect<unknown, AgentClientFailure>;
-
-  // SAFETY: `selectedOf` admitted only one-shot tags, and the flat client validates the payload against the tag's own schema; erasing the per-tag success type lets one handler print or return any of them.
-  return call(
-    tag,
-    payload as never,
-    headers === undefined ? undefined : { headers },
-  ) as Effect.Effect<unknown, AgentClientFailure<Rpcs>>;
-};
-
 const transportError = (tag: string, error: unknown): AgentApiError =>
   AgentApiError.make({
     reason: "AgentMcpTransport",
-    message: `The agent MCP tool for \`${tag}\` did not reach the Api. Cause: ${
-      Predicate.isError(error) ? error.message : String(error)
-    }. Fix: check the agent host is open and, for a URL, that the endpoint answers.`,
+    message: `The agent MCP tool for \`${tag}\` did not reach the Api. Cause: ${messageOf(error)}. Fix: check the agent host is open and, for a URL, that the endpoint answers.`,
   });
 
 const encodedFailure = (tag: string, error: unknown): AgentApiError =>
   Schema.is(AgentApiError)(error) ? error : transportError(tag, error);
-
-const headersOf = (headers: AgentMcpOptions["headers"]): Effect.Effect<Headers.Input | undefined> =>
-  headers === undefined
-    ? Effect.void.pipe(Effect.as(undefined))
-    : Effect.isEffect(headers)
-      ? headers
-      : Effect.succeed(headers);
 
 /**
  * The tool definitions and their handlers, for an agent handle or an
@@ -188,12 +122,16 @@ const agentMcpToolkit = <R = never, Rpcs extends Rpc.Any = AgentRpcs>(
   source: Effect.Effect<AgentClient<Rpcs>, never, R | Scope.Scope>,
   options: AgentMcpOptions,
 ): AgentMcpToolkit<R> => {
-  const selected = selectedOf(options.expose);
+  const selected = selectedAgentCalls(
+    "MCP server",
+    "An MCP tool returns once, so a stream tag cannot become a tool",
+    options.expose,
+  );
+
   const prefix = options.name ?? "Agent";
   const tools = Arr.map(selected, (rpc) => toolOf(prefix, rpc));
 
   const built: unknown = Toolkit.make(...Arr.map(tools, ({ tool }) => tool));
-  // SAFETY: `Toolkit.make` keeps the exact tool record; the common type erases each tool's schema so one handler map can answer any of them.
   // SAFETY: `Toolkit.make` keeps the exact tool record; the common type erases each tool's schema so one handler map can answer any of them.
   const toolkit = built as Toolkit.Toolkit<Record<string, Tool.Any>>;
 
@@ -211,19 +149,17 @@ const agentMcpToolkit = <R = never, Rpcs extends Rpc.Any = AgentRpcs>(
           tool.name,
           (payload: unknown) =>
             Effect.gen(function* () {
-              const headers = yield* headersOf(options.headers);
+              const headers = yield* agentHeadersOf(options.headers);
 
-              // SAFETY: `selectedOf` admitted only one-shot RPCs, so its tag is one of `AgentOneShotTag`.
-              const call = callOf<Rpcs>(client, rpc._tag as AgentOneShotTag, payload, headers);
+              // SAFETY: `selectedAgentCalls` admitted only one-shot RPCs, so its tag is one of `AgentOneShotTag`.
+              const call = agentCallOf<Rpcs>(client, rpc._tag as AgentOneShotTag, payload, headers);
 
-              const outcome = yield* call.pipe(
-                Effect.map((value) => ({ ok: true as const, value })),
-                Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
-              );
+              const outcome = yield* Effect.result(call);
 
-              if (!outcome.ok) return yield* encodedFailure(rpc._tag, outcome.error);
+              if (Result.isFailure(outcome))
+                return yield* encodedFailure(rpc._tag, outcome.failure);
 
-              return wrapped ? { value: outcome.value } : outcome.value;
+              return wrapped ? { value: outcome.success } : outcome.success;
             }),
         ],
       );

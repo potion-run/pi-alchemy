@@ -8,9 +8,10 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
-import { AgentApi, type AgentApiTag } from "../src/AgentApi.ts";
+import { AgentApi, AgentOneShotTags, type AgentApiTag } from "../src/AgentApi.ts";
 import {
   agentHttpApi,
+  AgentHttpApiTags,
   type AgentHttpApiOptions,
   type AgentHttpApiSurface,
 } from "../src/AgentHttpApi.ts";
@@ -91,6 +92,10 @@ const read = <S extends Schema.Constraint>(response: Response, schema: S) =>
   });
 
 describe("agentHttpApi", () => {
+  it("publishes exactly the one-shot AgentApi calls", () => {
+    expect([...AgentHttpApiTags].sort()).toStrictEqual([...AgentOneShotTags].sort());
+  });
+
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {
     it.effect("submits a write and reads entries over plain HTTP", () =>
       Effect.gen(function* () {

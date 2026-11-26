@@ -1,3 +1,4 @@
+// upstream: @alchemy.run/domain packages/domain/src/Foldkit.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc and effect/reactivity are this module's contract: the agent's published surface is an RPC group, and Foldkit is built on the same Effect streams. effect is pinned exactly, so the adapter moves with it. */
 import { applyImmutable } from "@earendil-works/chord/delta";
 import type { ConversationRecord, ConversationView, TaskGraph } from "@earendil-works/pi-durable";
@@ -14,12 +15,19 @@ import { Command, type Subscription } from "foldkit";
 import { defineMessageUnion, type MessageUnion } from "foldkit/message";
 import {
   type AgentApiClass,
+  AgentApiStreamTags,
+  type AgentApiTag,
   type AgentCallOptions,
+  type AgentClientFailure,
+  AgentOneShotTags,
   type AgentRpcs,
   type ClientKey,
+  ConfigureConversationFields,
+  EntriesQueryFields,
 } from "./AgentApi.ts";
 import {
   classifyAgentFailure,
+  classifyCause,
   denialsOf,
   failureSchemaOf,
   readFailureOf,
@@ -38,12 +46,10 @@ import {
   AcceptedSchema,
   AgentInfoSchema,
   ConversationRecordSchema,
-  CursorSchema,
   EntryPageSchema,
-  ModelRefSchema,
+  IdSchema,
   SubmissionDraftBody,
   SubmissionSnapshotSchema,
-  ThinkingLevelSchema,
 } from "./Protocol.ts";
 
 /**
@@ -78,23 +84,11 @@ export const next = (ids: CommandIds) => ({
 
 /**
  * The adapted calls: every one-shot call and the three live reads `AgentApi`
- * always publishes. A subset that omits one of these is refused below rather
- * than silently publishing a smaller Foldkit surface.
+ * always publishes, derived from the shared sets so a new call cannot go
+ * missing. A subset that omits one of these is refused below rather than
+ * silently publishing a smaller Foldkit surface.
  */
-const AdaptedTags = [
-  "Submit",
-  "CreateConversation",
-  "ForkConversation",
-  "Submission.status",
-  "Submission.wait",
-  "Agent.get",
-  "Conversation.watch",
-  "Conversation.configure",
-  "Entries.list",
-  "Conversations.list",
-  "Activity.watch",
-  "Conversations.watch",
-] as const;
+const AdaptedTags: ReadonlyArray<AgentApiTag> = [...AgentOneShotTags, ...AgentApiStreamTags];
 
 const adapted = new Set<string>(AdaptedTags);
 
@@ -124,12 +118,10 @@ const callOptions = (headers: Option.Option<Headers.Input>): AgentCallOptions =>
 
 // --------------------------------------------------------------- messages
 
-const Id = Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)));
-
 const ConversationListSchema = Schema.Array(ConversationRecordSchema);
 
 const SubmitArgs = {
-  conversationId: Id,
+  conversationId: IdSchema,
   draft: SubmissionDraftBody,
   commandId: Schema.String,
 } satisfies Schema.Struct.Fields;
@@ -139,36 +131,31 @@ const CreateConversationArgs = {
 } satisfies Schema.Struct.Fields;
 
 const ForkConversationArgs = {
-  conversationId: Id,
-  entryId: Id,
+  conversationId: IdSchema,
+  entryId: IdSchema,
   commandId: Schema.String,
 } satisfies Schema.Struct.Fields;
 
 const GetAgentArgs = {
-  conversationId: Id,
+  conversationId: IdSchema,
   requestId: Schema.String,
 } satisfies Schema.Struct.Fields;
 
 const ConfigureConversationArgs = {
-  conversationId: Id,
+  conversationId: IdSchema,
   requestId: Schema.String,
-  model: Schema.optionalKey(ModelRefSchema.pipe(Schema.NullOr)),
-  thinkingLevel: Schema.optionalKey(ThinkingLevelSchema.pipe(Schema.NullOr)),
+  ...ConfigureConversationFields,
 } satisfies Schema.Struct.Fields;
 
 const ListEntriesArgs = {
-  conversationId: Id,
+  conversationId: IdSchema,
   requestId: Schema.String,
-  minEntryId: Schema.optionalKey(Id),
-  maxEntryId: Schema.optionalKey(Id),
-  order: Schema.optionalKey(Schema.Literals(["ascending", "descending"])),
-  take: Schema.optionalKey(Schema.Int.pipe(Schema.check(Schema.isGreaterThan(0)))),
-  after: Schema.optionalKey(CursorSchema),
+  ...EntriesQueryFields,
 } satisfies Schema.Struct.Fields;
 
 const SubmissionArgs = {
-  conversationId: Id,
-  submissionId: Id,
+  conversationId: IdSchema,
+  submissionId: IdSchema,
   requestId: Schema.String,
 } satisfies Schema.Struct.Fields;
 
@@ -187,7 +174,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly SucceededCreateConversation: {
     readonly commandId: typeof Schema.String;
-    readonly conversationId: typeof Id;
+    readonly conversationId: typeof IdSchema;
   };
   readonly FailedCreateConversation: {
     readonly commandId: typeof Schema.String;
@@ -195,7 +182,7 @@ type MessageCases<Rpcs extends Rpc.Any> = {
   };
   readonly SucceededForkConversation: {
     readonly commandId: typeof Schema.String;
-    readonly conversationId: typeof Id;
+    readonly conversationId: typeof IdSchema;
   };
   readonly FailedForkConversation: {
     readonly commandId: typeof Schema.String;
@@ -305,14 +292,18 @@ const catchReadCause =
   (stream: Stream.Stream<A, E, R>): Stream.Stream<A | Message, never, R> =>
     stream.pipe(
       Stream.catchCause((cause) => {
-        if (Cause.hasDies(cause)) return Stream.succeed(options.onDefect(cause));
+        const classified = classifyCause(cause);
 
-        const error = cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
+        if (classified.kind === "interruption") {
+          // SAFETY: classification ruled out every typed failure, so an interruption-only cause re-failed here does not widen the stream's error channel.
+          return Stream.failCause(cause as Cause.Cause<never>);
+        }
 
-        return error === undefined
-          ? // SAFETY: `hasDies` was ruled out above and no typed failure remains, so the cause is interruption-only; re-failing it does not widen the stream's error channel.
-            Stream.failCause(cause as Cause.Cause<never>)
-          : Stream.succeed(options.onFailure(readFailureOf(denials, error)));
+        return Stream.succeed(
+          classified.kind === "defect"
+            ? options.onDefect(cause)
+            : options.onFailure(readFailureOf(denials, classified.error)),
+        );
       }),
     );
 
@@ -424,9 +415,9 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
   const cases: MessageCases<Rpcs> = {
     SucceededSubmit: { commandId: Schema.String, accepted: AcceptedSchema },
     FailedSubmit: { commandId: Schema.String, failure },
-    SucceededCreateConversation: { commandId: Schema.String, conversationId: Id },
+    SucceededCreateConversation: { commandId: Schema.String, conversationId: IdSchema },
     FailedCreateConversation: { commandId: Schema.String, failure },
-    SucceededForkConversation: { commandId: Schema.String, conversationId: Id },
+    SucceededForkConversation: { commandId: Schema.String, conversationId: IdSchema },
     FailedForkConversation: { commandId: Schema.String, failure },
     SucceededGetAgent: { requestId: Schema.String, info: AgentInfoSchema },
     FailedGetAgent: { requestId: Schema.String, failure },
@@ -448,400 +439,292 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
   const Message = defineMessageUnion(cases);
   const client = Effect.service(api.Client);
 
-  const Submit = Command.define("Submit", {
-    args: SubmitArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, draft, commandId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Submit");
+  type CommandInput<Fields extends Schema.Struct.Fields> = Schema.Schema.Type<
+    Schema.Struct<Fields>
+  >;
 
-        const accepted = yield* running.conversation(conversationId).submit(draft, {
-          ...callOptions(headers),
-          commandId,
-        });
-
-        return Message.SucceededSubmit({ commandId, accepted });
-      },
-      (effect, { commandId }) =>
+  const commandOf = <
+    const Call extends string,
+    const Fields extends Schema.Struct.Fields,
+    Succeeded extends MessageType<Rpcs>,
+  >(
+    tag: Call,
+    args: Fields,
+    run: (
+      input: CommandInput<Fields>,
+    ) => Generator<
+      Effect.Effect<unknown, AgentClientFailure<Rpcs>, ClientKey<Name>>,
+      Succeeded,
+      never
+    >,
+    failed: (input: CommandInput<Fields>, failure: AgentFailure<Rpcs>) => MessageType<Rpcs>,
+  ): Command.CommandDefinitionWithArgs<
+    Call,
+    Fields,
+    Effect.Effect<MessageType<Rpcs>, never, ClientKey<Name>>
+  > =>
+    Command.define(tag, {
+      args,
+      messages: [Message],
+      execute: Effect.fn(run, (effect, input) =>
         effect.pipe(
           Effect.catchCauseIf(
             (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedSubmit({
-                  commandId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
+            (cause) => Effect.succeed(failed(input, classifyAgentFailure(denials, cause))),
           ),
           Effect.orDie,
         ),
-    ),
-  });
+      ),
+    });
 
-  const CreateConversation = Command.define("CreateConversation", {
-    args: CreateConversationArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ commandId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("CreateConversation");
+  const Submit = commandOf(
+    "Submit",
+    SubmitArgs,
+    function* ({ conversationId, draft, commandId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Submit");
 
-        const result = yield* running.CreateConversation({ commandId }, callOptions(headers));
+      const accepted = yield* running.conversation(conversationId).submit(draft, {
+        ...callOptions(headers),
+        commandId,
+      });
 
-        return Message.SucceededCreateConversation({
-          commandId,
-          conversationId: result.conversationId,
-        });
-      },
-      (effect, { commandId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedCreateConversation({
-                  commandId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededSubmit({ commandId, accepted });
+    },
+    ({ commandId }, failure) => Message.FailedSubmit({ commandId, failure }),
+  );
 
-  const ForkConversation = Command.define("ForkConversation", {
-    args: ForkConversationArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, entryId, commandId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("ForkConversation");
+  const CreateConversation = commandOf(
+    "CreateConversation",
+    CreateConversationArgs,
+    function* ({ commandId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("CreateConversation");
 
-        const result = yield* running
-          .conversation(conversationId)
-          .fork(entryId, commandId, callOptions(headers));
+      const result = yield* running.CreateConversation({ commandId }, callOptions(headers));
 
-        return Message.SucceededForkConversation({
-          commandId,
-          conversationId: result.conversationId,
-        });
-      },
-      (effect, { commandId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedForkConversation({
-                  commandId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededCreateConversation({
+        commandId,
+        conversationId: result.conversationId,
+      });
+    },
+    ({ commandId }, failure) => Message.FailedCreateConversation({ commandId, failure }),
+  );
 
-  const GetAgent = Command.define("Agent.get", {
-    args: GetAgentArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, requestId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Agent.get");
+  const ForkConversation = commandOf(
+    "ForkConversation",
+    ForkConversationArgs,
+    function* ({ conversationId, entryId, commandId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("ForkConversation");
 
-        const info = yield* running.conversation(conversationId).get(callOptions(headers));
+      const result = yield* running
+        .conversation(conversationId)
+        .fork(entryId, commandId, callOptions(headers));
 
-        return Message.SucceededGetAgent({ requestId, info });
-      },
-      (effect, { requestId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedGetAgent({
-                  requestId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededForkConversation({
+        commandId,
+        conversationId: result.conversationId,
+      });
+    },
+    ({ commandId }, failure) => Message.FailedForkConversation({ commandId, failure }),
+  );
 
-  const ConfigureConversation = Command.define("Conversation.configure", {
-    args: ConfigureConversationArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, requestId, ...change }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Conversation.configure");
+  const GetAgent = commandOf(
+    "Agent.get",
+    GetAgentArgs,
+    function* ({ conversationId, requestId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Agent.get");
 
-        const info = yield* running
-          .conversation(conversationId)
-          .configure(change, callOptions(headers));
+      const info = yield* running.conversation(conversationId).get(callOptions(headers));
 
-        return Message.SucceededConfigureConversation({ requestId, info });
-      },
-      (effect, { requestId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedConfigureConversation({
-                  requestId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededGetAgent({ requestId, info });
+    },
+    ({ requestId }, failure) => Message.FailedGetAgent({ requestId, failure }),
+  );
 
-  const ListEntries = Command.define("Entries.list", {
-    args: ListEntriesArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, requestId, ...query }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Entries.list");
+  const ConfigureConversation = commandOf(
+    "Conversation.configure",
+    ConfigureConversationArgs,
+    function* ({ conversationId, requestId, ...change }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Conversation.configure");
 
-        const page = yield* running
-          .conversation(conversationId)
-          .entries(query, callOptions(headers));
+      const info = yield* running
+        .conversation(conversationId)
+        .configure(change, callOptions(headers));
 
-        return Message.SucceededListEntries({ requestId, page });
-      },
-      (effect, { requestId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedListEntries({
-                  requestId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededConfigureConversation({ requestId, info });
+    },
+    ({ requestId }, failure) => Message.FailedConfigureConversation({ requestId, failure }),
+  );
 
-  const SubmissionStatus = Command.define("Submission.status", {
-    args: SubmissionArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, submissionId, requestId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Submission.status");
+  const ListEntries = commandOf(
+    "Entries.list",
+    ListEntriesArgs,
+    function* ({ conversationId, requestId, ...query }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Entries.list");
 
-        const snapshot = yield* running
-          .conversation(conversationId)
-          .status(submissionId, callOptions(headers));
+      const page = yield* running.conversation(conversationId).entries(query, callOptions(headers));
 
-        return Message.SucceededSubmissionStatus({ requestId, snapshot });
-      },
-      (effect, { requestId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedSubmissionStatus({
-                  requestId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededListEntries({ requestId, page });
+    },
+    ({ requestId }, failure) => Message.FailedListEntries({ requestId, failure }),
+  );
 
-  const SubmissionWait = Command.define("Submission.wait", {
-    args: SubmissionArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ conversationId, submissionId, requestId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Submission.wait");
+  const SubmissionStatus = commandOf(
+    "Submission.status",
+    SubmissionArgs,
+    function* ({ conversationId, submissionId, requestId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Submission.status");
 
-        const snapshot = yield* running
-          .conversation(conversationId)
-          .wait(submissionId, callOptions(headers));
+      const snapshot = yield* running
+        .conversation(conversationId)
+        .status(submissionId, callOptions(headers));
 
-        return Message.SucceededSubmissionWait({ requestId, snapshot });
-      },
-      (effect, { requestId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedSubmissionWait({
-                  requestId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
-  });
+      return Message.SucceededSubmissionStatus({ requestId, snapshot });
+    },
+    ({ requestId }, failure) => Message.FailedSubmissionStatus({ requestId, failure }),
+  );
 
-  const ListConversations = Command.define("Conversations.list", {
-    args: ListConversationsArgs,
-    messages: [Message],
-    execute: Effect.fn(
-      function* ({ requestId }) {
-        const running = yield* client;
-        const headers = yield* headersOf("Conversations.list");
+  const SubmissionWait = commandOf(
+    "Submission.wait",
+    SubmissionArgs,
+    function* ({ conversationId, submissionId, requestId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Submission.wait");
 
-        const conversations = yield* running.Conversations.list(callOptions(headers));
+      const snapshot = yield* running
+        .conversation(conversationId)
+        .wait(submissionId, callOptions(headers));
 
-        return Message.SucceededListConversations({
-          requestId,
-          conversations: [...conversations],
-        });
-      },
-      (effect, { requestId }) =>
-        effect.pipe(
-          Effect.catchCauseIf(
-            (cause) => Cause.hasFails(cause) || Cause.hasDies(cause),
-            (cause) =>
-              Effect.succeed(
-                Message.FailedListConversations({
-                  requestId,
-                  failure: classifyAgentFailure(denials, cause),
-                }),
-              ),
-          ),
-          Effect.orDie,
-        ),
-    ),
+      return Message.SucceededSubmissionWait({ requestId, snapshot });
+    },
+    ({ requestId }, failure) => Message.FailedSubmissionWait({ requestId, failure }),
+  );
+
+  const ListConversations = commandOf(
+    "Conversations.list",
+    ListConversationsArgs,
+    function* ({ requestId }) {
+      const running = yield* client;
+      const headers = yield* headersOf("Conversations.list");
+
+      const conversations = yield* running.Conversations.list(callOptions(headers));
+
+      return Message.SucceededListConversations({
+        requestId,
+        conversations: [...conversations],
+      });
+    },
+    ({ requestId }, failure) => Message.FailedListConversations({ requestId, failure }),
+  );
+
+  const subscriptionOf = <Model, WatchMessage, Dependencies extends { isEnabled: boolean }>(
+    dependenciesSchema: Schema.Schema<Dependencies> & {
+      readonly fields: Schema.Struct.Fields;
+    },
+    modelToDependencies: (model: Model) => Dependencies,
+    watch: (dependencies: Dependencies) => Stream.Stream<WatchMessage, never, ClientKey<Name>>,
+  ): Subscription.EntryWithoutKeepAlive<Model, WatchMessage, Dependencies, ClientKey<Name>> => ({
+    dependenciesSchema,
+    modelToDependencies,
+    dependenciesToStream: (dependencies) =>
+      dependencies.isEnabled ? watch(dependencies) : Stream.empty,
   });
 
   const watchConversation = <Model, WatchMessage>(
     options: ConversationWatchOptions<Model, WatchMessage, Rpcs>,
-  ): Subscription.EntryWithoutKeepAlive<
-    Model,
-    WatchMessage,
-    ConversationDependencies,
-    ClientKey<Name>
-  > => ({
-    dependenciesSchema: ConversationDependencies,
-    modelToDependencies: (model) => ({
-      conversationId: options.conversationId(model),
-      isEnabled: options.isEnabled?.(model) ?? true,
-    }),
-    dependenciesToStream: ({ conversationId, isEnabled }) =>
-      isEnabled
-        ? Stream.unwrap(
-            Effect.gen(function* () {
-              const running = yield* client;
-              const headers = yield* headersOf("Conversation.watch");
+  ) =>
+    subscriptionOf<Model, WatchMessage, ConversationDependencies>(
+      ConversationDependencies,
+      (model) => ({
+        conversationId: options.conversationId(model),
+        isEnabled: options.isEnabled?.(model) ?? true,
+      }),
+      ({ conversationId }) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const running = yield* client;
+            const headers = yield* headersOf("Conversation.watch");
 
-              return running
-                .conversation(conversationId)
-                .watch(options.window, callOptions(headers))
-                .pipe(
-                  Stream.mapAccum(
-                    () => Option.none<ConversationView>(),
-                    (view, frame) => {
-                      if (frame.kind === "snapshot") {
-                        return [Option.some(frame.view), [options.onView(frame.view)]];
-                      }
+            return running
+              .conversation(conversationId)
+              .watch(options.window, callOptions(headers))
+              .pipe(
+                Stream.mapAccum(
+                  () => Option.none<ConversationView>(),
+                  (view, frame) => {
+                    if (frame.kind === "snapshot") {
+                      return [Option.some(frame.view), [options.onView(frame.view)]];
+                    }
 
-                      if (frame.kind === "ops") {
-                        return Option.match(view, {
-                          onNone: () => [view, []],
-                          onSome: (current) => {
-                            const next = applyImmutable(current, frame.ops);
+                    if (frame.kind === "ops") {
+                      return Option.match(view, {
+                        onNone: () => [view, []],
+                        onSome: (current) => {
+                          const next = applyImmutable(current, frame.ops);
 
-                            return [Option.some(next), [options.onView(next)]];
-                          },
-                        });
-                      }
+                          return [Option.some(next), [options.onView(next)]];
+                        },
+                      });
+                    }
 
-                      return [view, [options.onFailed(frame.message)]];
-                    },
-                  ),
-                  catchReadCause(options, denials),
-                );
-            }),
-          )
-        : Stream.empty,
-  });
-
-  const watchActivity = <Model, WatchMessage>(
-    options: ActivityWatchOptions<Model, WatchMessage, Rpcs>,
-  ): Subscription.EntryWithoutKeepAlive<
-    Model,
-    WatchMessage,
-    EnabledDependencies,
-    ClientKey<Name>
-  > => ({
-    dependenciesSchema: EnabledDependencies,
-    modelToDependencies: (model) => ({
-      isEnabled: options.isEnabled?.(model) ?? true,
-    }),
-    dependenciesToStream: ({ isEnabled }) =>
-      isEnabled
-        ? Stream.unwrap(
-            Effect.gen(function* () {
-              const running = yield* client;
-              const headers = yield* headersOf("Activity.watch");
-
-              return running.Activity.watch(callOptions(headers)).pipe(
-                Stream.map((graph) => options.onGraph(graph)),
-                catchReadCause(options, denials),
-              );
-            }),
-          )
-        : Stream.empty,
-  });
-
-  const watchConversations = <Model, WatchMessage>(
-    options: ConversationsWatchOptions<Model, WatchMessage, Rpcs>,
-  ): Subscription.EntryWithoutKeepAlive<
-    Model,
-    WatchMessage,
-    EnabledDependencies,
-    ClientKey<Name>
-  > => ({
-    dependenciesSchema: EnabledDependencies,
-    modelToDependencies: (model) => ({
-      isEnabled: options.isEnabled?.(model) ?? true,
-    }),
-    dependenciesToStream: ({ isEnabled }) =>
-      isEnabled
-        ? Stream.unwrap(
-            Effect.gen(function* () {
-              const running = yield* client;
-              const headers = yield* headersOf("Conversations.watch");
-
-              return running.Conversations.watch(callOptions(headers)).pipe(
-                Stream.map((frame) =>
-                  frame.kind === "snapshot"
-                    ? options.onSnapshot(frame.conversations)
-                    : options.onChanged(frame.conversation),
+                    return [view, [options.onFailed(frame.message)]];
+                  },
                 ),
                 catchReadCause(options, denials),
               );
-            }),
-          )
-        : Stream.empty,
-  });
+          }),
+        ),
+    );
+
+  const watchActivity = <Model, WatchMessage>(
+    options: ActivityWatchOptions<Model, WatchMessage, Rpcs>,
+  ) =>
+    subscriptionOf<Model, WatchMessage, EnabledDependencies>(
+      EnabledDependencies,
+      (model) => ({ isEnabled: options.isEnabled?.(model) ?? true }),
+      () =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const running = yield* client;
+            const headers = yield* headersOf("Activity.watch");
+
+            return running.Activity.watch(callOptions(headers)).pipe(
+              Stream.map((graph) => options.onGraph(graph)),
+              catchReadCause(options, denials),
+            );
+          }),
+        ),
+    );
+
+  const watchConversations = <Model, WatchMessage>(
+    options: ConversationsWatchOptions<Model, WatchMessage, Rpcs>,
+  ) =>
+    subscriptionOf<Model, WatchMessage, EnabledDependencies>(
+      EnabledDependencies,
+      (model) => ({ isEnabled: options.isEnabled?.(model) ?? true }),
+      () =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const running = yield* client;
+            const headers = yield* headersOf("Conversations.watch");
+
+            return running.Conversations.watch(callOptions(headers)).pipe(
+              Stream.map((frame) =>
+                frame.kind === "snapshot"
+                  ? options.onSnapshot(frame.conversations)
+                  : options.onChanged(frame.conversation),
+              ),
+              catchReadCause(options, denials),
+            );
+          }),
+        ),
+    );
 
   return {
     Message,

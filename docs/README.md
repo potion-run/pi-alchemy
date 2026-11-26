@@ -58,3 +58,6 @@ comment carries no code at all, only the module that shows it.
   the host contract with a test runner.
 - [`snippets/failpoint.ts`](./snippets/failpoint.ts) — crashing a host at a named
   seam step.
+
+Contributor policy: [`upstream.md`](./upstream.md) — how every file adapted from
+alchemy is linked to its pinned upstream source and refreshed.

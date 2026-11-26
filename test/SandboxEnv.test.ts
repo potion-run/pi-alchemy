@@ -12,10 +12,13 @@ import {
   bytesOf,
   commandOf,
   concatBytes,
+  directoryError,
   dirnameOf,
   exceedsSpill,
+  joinPath,
   lineScanOf,
   normalizePath,
+  resolvePath,
   timeoutSecondsOf,
 } from "../src/SandboxEnv.ts";
 
@@ -210,6 +213,72 @@ describe("dirnameOf", () => {
     expect(dirnameOf("a/note.txt")).toBe("a");
     expect(dirnameOf("/note.txt")).toBe("/");
     expect(dirnameOf("/")).toBe("/");
+  });
+});
+
+describe("joinPath", () => {
+  it("joins the parts with one separator and normalizes them", () => {
+    expect(joinPath(["/home/user", "notes/", "./a.txt"])).toBe("/home/user/notes/a.txt");
+  });
+
+  it("keeps a relative answer relative", () => {
+    expect(joinPath(["notes", "a.txt"])).toBe("notes/a.txt");
+    expect(joinPath(["..", "a"])).toBe("../a");
+    expect(joinPath([])).toBe(".");
+  });
+});
+
+describe("resolvePath", () => {
+  const home = "/home/user";
+
+  it("plants a relative path at the root in rooted mode and keeps it relative otherwise", () => {
+    expect(resolvePath("notes/a.txt", { home, cwd: "work", mode: "rooted" })).toBe(
+      "/work/notes/a.txt",
+    );
+    expect(resolvePath("notes/a.txt", { home, cwd: "work", mode: "relative" })).toBe(
+      "work/notes/a.txt",
+    );
+  });
+
+  it("leaves an absolute path at its own root", () => {
+    expect(resolvePath("/srv/app", { home, cwd: "/work", mode: "rooted" })).toBe("/srv/app");
+    expect(resolvePath("/srv/app", { home, cwd: "/work", mode: "relative" })).toBe("/srv/app");
+  });
+
+  it("expands `~` and `~/` against the sandbox home", () => {
+    expect(resolvePath("~", { home, cwd: "/work", mode: "rooted" })).toBe(home);
+    expect(resolvePath("~", { home, cwd: "/work", mode: "relative" })).toBe(home);
+    expect(resolvePath("~/notes", { home, cwd: "/work", mode: "relative" })).toBe(
+      "/home/user/notes",
+    );
+  });
+
+  it("answers the cwd for an empty or dot path in relative mode", () => {
+    expect(resolvePath("", { home, cwd: "/work", mode: "relative" })).toBe("/work");
+    expect(resolvePath(".", { home, cwd: "/work", mode: "relative" })).toBe("/work");
+  });
+
+  it("reads a file URL as a path only when the adapter asks for it", () => {
+    const options = { home, cwd: "/work", mode: "relative" } as const;
+
+    expect(resolvePath("file:///home/user/note.txt", { ...options, fileUrls: true })).toBe(
+      "/home/user/note.txt",
+    );
+    expect(resolvePath("file:///home/user/note.txt", options)).toBe(
+      "/work/file:/home/user/note.txt",
+    );
+  });
+});
+
+describe("directoryError", () => {
+  it("names the operation and the path it refused", () => {
+    const result = directoryError("truncate", "/notes.txt");
+
+    if (result.ok) throw new Error("expected a directory to be refused");
+
+    expect(result.error.code).toBe("is_directory");
+    expect(result.error.message).toBe("EISDIR: illegal operation on a directory, truncate");
+    expect(result.error.path).toBe("/notes.txt");
   });
 });
 

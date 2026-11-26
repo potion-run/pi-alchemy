@@ -23,6 +23,7 @@ import * as Tracer from "effect/Tracer";
 import {
   AgentApi,
   agentApiHandler,
+  agentCallOf,
   type AgentApiGroup,
   type AgentClient,
 } from "../src/AgentApi.ts";
@@ -110,6 +111,31 @@ describe("AgentApi", () => {
 
         expect(page.items[0]?.kind).toBe("app.note");
         expect(page.items[0]?.data).toStrictEqual({ text: "hello from the client" });
+      }),
+    );
+
+    it.effect("calls one one-shot tag through the flat client", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+        const { client, dispose } = yield* openClient(agent);
+        yield* Effect.addFinalizer(() => Effect.promise(() => dispose()).pipe(Effect.ignore));
+
+        const accepted = yield* agentCallOf(
+          client,
+          "Submit",
+          {
+            conversationId: agent.conversationId,
+            draft: { type: "write", entry: { kind: "app.note", data: { text: "through callOf" } } },
+            commandId: "call-of-write",
+          },
+          undefined,
+        );
+
+        expect(accepted).toMatchObject({ conversationId: agent.conversationId });
+
+        const page = yield* client.conversation(agent.conversationId).entries();
+
+        expect(page.items[0]?.data).toStrictEqual({ text: "through callOf" });
       }),
     );
 

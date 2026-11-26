@@ -40,6 +40,24 @@ export type AgentReadFailure<Rpcs extends Rpc.Any = AgentRpcs> =
   | RpcClientError.RpcClientError
   | MiddlewareErrors<Rpcs>;
 
+/**
+ * How a failed stream or effect ended: a defect, a typed failure, or only
+ * interruption. Every adapter's cause guard starts here, so one classification
+ * decides what a defect, a failure, and a cancellation are.
+ */
+export type CauseKind<E> =
+  | { readonly kind: "defect" }
+  | { readonly kind: "failure"; readonly error: E }
+  | { readonly kind: "interruption" };
+
+export const classifyCause = <E>(cause: Cause.Cause<E>): CauseKind<E> => {
+  if (Cause.hasDies(cause)) return { kind: "defect" };
+
+  const error = cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
+
+  return error === undefined ? { kind: "interruption" } : { kind: "failure", error };
+};
+
 /** The middleware errors declared by the group's calls, optionally limited to a set of tags. */
 export const denialsOf = (
   group: AgentApiGroup,

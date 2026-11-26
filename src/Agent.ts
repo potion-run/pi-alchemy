@@ -34,6 +34,31 @@ export interface AgentDefinition<Name extends string = string> {
 }
 
 /**
+ * The identity a host compares: the agent's name for its messages, and the
+ * symbol that separates two definitions of the same name. Every platform's
+ * config projection goes through this, so a host never compares configs.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- these two build the identity and config a host closes over; a pipeable form would invent a self to pipe into.
+export const definitionRefOf = (agentName: string, definitionId: symbol): AgentDefinitionRef => ({
+  agentName,
+  definitionId,
+});
+
+/**
+ * A config resolved for one object's definition. The definition identity is
+ * always kept, so a platform's config override cannot change what the host
+ * believes it is serving.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and config are the whole input; a pipeable form would pick one arbitrarily.
+export const configForDefinition = (
+  definition: AgentDefinition,
+  config: AgentConfig,
+): AgentConfig => ({
+  ...config,
+  definition: definitionRefOf(definition.agentName, definition.definitionId),
+});
+
+/**
  * Name an agent once, then hand the definition to `PiDurable` or
  * `Agent.layer`.
  */
@@ -43,7 +68,7 @@ export const define = <const Name extends string>(
   options: PiDurableOptions,
 ): AgentDefinition<Name> => {
   const definitionId = Symbol(`@potion.run/pi-alchemy/Agent/${name}`);
-  const definition: AgentDefinitionRef = { agentName: name, definitionId };
+  const definition: AgentDefinitionRef = definitionRefOf(name, definitionId);
 
   return {
     kind: "AgentDefinition",

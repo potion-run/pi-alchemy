@@ -1,3 +1,4 @@
+// upstream: @alchemy.run/domain packages/domain/src/Http.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/http-api is this module's contract: the OpenAPI document is generated from the published one-shot RPCs. effect is pinned exactly, so the adapter moves with it. */
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -19,19 +20,27 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
 import {
-  AgentApi,
+  type AgentApiGroup,
   type AgentApiOptions,
+  AgentApiStreamTags,
   type AgentApiTag,
   type AgentClientFailure,
+  isAgentOneShotTag,
 } from "./AgentApi.ts";
 import { AgentApiConfigError } from "./Errors.ts";
 import type { AgentHandle } from "./PiDurable.ts";
+
+/** The published group this facade reads; re-exported so the subpath keeps the name it had. */
+export type { AgentApiGroup };
 
 // ---------------------------------------------------------------- one-shot
 
 /**
  * The tags `agentHttpApi` can publish: every `AgentApi` call that answers once.
- * A stream has no single JSON body, so it is not a REST endpoint.
+ * A stream has no single JSON body, so it is not a REST endpoint. The tuple
+ * stays literal because `pathsOf` and `successStatusOf` are exhaustive over it
+ * and `AgentHttpApiTag` is derived from it; `test/AgentHttpApi.test.ts` pins it
+ * to the shared one-shot set.
  */
 export const AgentHttpApiTags = [
   "Submit",
@@ -73,8 +82,16 @@ const successStatusOf: Record<AgentHttpApiTag, number> = {
   "Conversations.list": 200,
 };
 
-const isOneShotTag = (tag: string): tag is AgentHttpApiTag =>
-  Arr.some(AgentHttpApiTags, (oneShot) => oneShot === tag);
+/**
+ * Narrow a validated tag to the tuple `pathsOf` and `successStatusOf` are
+ * exhaustive over. `AgentOneShotTags` decides what a one-shot call is; this
+ * only maps a tag the facade publishes.
+ */
+const isPublishedTag = (tag: string): tag is AgentHttpApiTag =>
+  Arr.some(AgentHttpApiTags, (published) => published === tag);
+
+/** The shared live reads, so a new one is refused without restating the set here. */
+const streamTags: ReadonlySet<string> = new Set(AgentApiStreamTags);
 
 /** The body of a failed call. `error` is the `AgentApiError` reason. */
 interface ErrorBody extends Schema.JsonObject {
@@ -89,11 +106,6 @@ type FlatCall = (
   payload: Schema.Json | undefined,
   options: { readonly headers: Headers.Headers },
 ) => Effect.Effect<Schema.Json, AgentClientFailure>;
-
-/** The part of a published RPC group this facade reads: its calls by tag. */
-export interface AgentApiGroup {
-  readonly requests: ReadonlyMap<string, Rpc.AnyWithProps>;
-}
 
 type RouteFailure = AgentClientFailure | Schema.SchemaError | HttpServerError.HttpServerError;
 
@@ -184,7 +196,7 @@ const configError = (message: string): AgentApiConfigError =>
   AgentApiConfigError.make({ message, cause: new Error(message) });
 
 const oneShotNames = (group: AgentApiGroup): ReadonlyArray<string> =>
-  Arr.filter(Arr.fromIterable(group.requests.keys()), isOneShotTag);
+  Arr.filter(Arr.fromIterable(group.requests.keys()), isAgentOneShotTag);
 
 const validOneShotList = (group: AgentApiGroup): string =>
   Arr.join(
@@ -199,15 +211,10 @@ const publishedOf = (
   const known = new Set(group.requests.keys());
   const oneShot = new Set<string>(oneShotNames(group));
 
-  const streamTags = Arr.filter(
-    Arr.fromIterable(AgentApi.group.requests.keys()),
-    (tag) => !isOneShotTag(tag),
-  );
-
   const valid = validOneShotList(group);
 
   for (const tag of expose) {
-    if (streamTags.includes(tag)) {
+    if (streamTags.has(tag)) {
       throw configError(
         `The agent HTTP facade cannot publish "${tag}". It is a live read, and \`agentHttpApi\` publishes one-shot calls only; a stream has no single JSON body. Fix: use \`AgentApi.client\` for live reads, or expose one of ${valid}.`,
       );
@@ -220,7 +227,7 @@ const publishedOf = (
     }
   }
 
-  return Arr.dedupe(Arr.filter(expose, isOneShotTag));
+  return Arr.dedupe(Arr.filter(expose, isPublishedTag));
 };
 
 /** A dynamically assembled group builder: the endpoint identifiers are runtime values. */

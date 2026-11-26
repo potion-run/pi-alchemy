@@ -1,3 +1,4 @@
+// upstream: alchemy src/Workers/Workerd/RpcWebSocket.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 /* oxlint-disable effecttsgo/unstable-api-usage -- this transport is built directly on effect/rpc's socket protocol and serialization, the same contract alchemy's Workerd/RpcWebSocket uses; effect is pinned exactly. */
 /**
  * The agent's live-read transport, adapted from alchemy's
@@ -141,8 +142,12 @@ type RpcSerializationService =
 const abort = (sockets: AgentLiveSockets, reason: string) =>
   Effect.sync(() => sockets.abort?.(reason));
 
-/** Await a socket call that a host may implement synchronously or as an Effect. */
-const settle = (call: () => void | Effect.Effect<void>): Effect.Effect<void> =>
+/**
+ * Await a hook that a host or an app may implement synchronously or as an
+ * Effect. Exported because the object core dispatches the same app hooks; a
+ * second copy would drift from this one.
+ */
+export const settleHook = (call: () => void | Effect.Effect<void>): Effect.Effect<void> =>
   Effect.suspend(() => {
     const result = call();
 
@@ -265,7 +270,7 @@ const makeTransport = (
 
     const close = (socket: AgentLiveSocket, code = 1012, reason = restartReason) =>
       bySocket.has(socket)
-        ? settle(() => socket.close(code, reason)).pipe(
+        ? settleHook(() => socket.close(code, reason)).pipe(
             Effect.ensuring(unregister(socket)),
             Effect.catchCause(() => abort(sockets, "Unable to close RPC WebSocket")),
             Effect.uninterruptible,
@@ -324,7 +329,7 @@ const makeTransport = (
         // A buffered response cannot be recovered after hibernation.
         if (encoded === undefined) return yield* close(connection.socket);
 
-        yield* settle(() => connection.socket.send(encoded));
+        yield* settleHook(() => connection.socket.send(encoded));
 
         if (Predicate.isTagged(response, "Exit")) {
           connection.pending.delete(response.requestId);

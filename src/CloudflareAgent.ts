@@ -1,3 +1,4 @@
+// upstream: @alchemy.run/cloudflare src/Workers/DurableObject.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type {
   DurableObjectGetDurableObjectOptions,
@@ -10,10 +11,9 @@ import { toHttpClient } from "@alchemy.run/cloudflare/Fetcher";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
-import { define as defineAgent, type AgentDefinition } from "./Agent.ts";
+import { define as defineAgent, isAgentDefinition, type AgentDefinition } from "./Agent.ts";
 import {
   AgentApi,
   AgentApiError,
@@ -24,12 +24,7 @@ import {
   type HttpEffect,
 } from "./AgentApi.ts";
 import type { AgentLiveSocket } from "./AgentLive.ts";
-import {
-  agentObject,
-  type AgentObjectCore,
-  type AgentObjectOptions,
-  type AgentObjectSocketHandlers,
-} from "./AgentObject.ts";
+import { agentObject, type AgentObjectCore, type AgentObjectOptions } from "./AgentObject.ts";
 import { CloudflareAgentSession, type AgentObjectState } from "./Cloudflare.ts";
 import { cloudflareAgentSockets, type CloudflareAgentLiveState } from "./CloudflareAgentLive.ts";
 import { AgentDeclarationError } from "./Errors.ts";
@@ -49,14 +44,10 @@ export type CloudflareAgentInput<Name extends string = string> =
   | AgentDefinition<Name>
   | (PiDurableOptions & { readonly name: Name });
 
-const isDefinition = <Name extends string>(
-  input: CloudflareAgentInput<Name>,
-): input is AgentDefinition<Name> => "kind" in input && input.kind === "AgentDefinition";
-
 const definitionOf = <Name extends string>(
   input: CloudflareAgentInput<Name>,
 ): AgentDefinition<Name> => {
-  if (isDefinition(input)) return input;
+  if (isAgentDefinition<Name>(input)) return input;
 
   const { name, ...options } = input;
 
@@ -249,27 +240,12 @@ const responseOf = (response: Response): HttpServerResponse.HttpServerResponse =
   return HttpServerResponse.raw(upgrade, { status: 101 });
 };
 
-/** Await a hook the app may implement synchronously or as an Effect. */
-const settle = (call: () => void | Effect.Effect<void>): Effect.Effect<void> =>
-  Effect.suspend(() => {
-    const result = call();
-
-    return Effect.isEffect(result) ? result : Effect.void;
-  });
-
-const socketHook = <A extends ReadonlyArray<unknown>>(
-  hook: Option.Option<(...args: A) => void | Effect.Effect<void>>,
-  ...args: A
-): Effect.Effect<void> =>
-  Option.match(hook, {
-    onNone: () => Effect.void,
-    onSome: (run) => settle(() => run(...args)),
-  });
-
-const handlersOf = (
-  core: AgentObjectCore,
-  socketHandlers: Option.Option<AgentObjectSocketHandlers>,
-): CloudflareAgentHandlers => ({
+/**
+ * The platform's view of the core, one handler per Durable Object event. The
+ * app's socket hooks are not re-applied here: {@link agentObject} is their
+ * single owner, so each app hook runs once per event.
+ */
+const handlersOf = (core: AgentObjectCore): CloudflareAgentHandlers => ({
   fetch: Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
@@ -278,40 +254,9 @@ const handlersOf = (
     return responseOf(response);
   }),
   alarm: () => core.alarm.pipe(Effect.orDie),
-  webSocketMessage: (socket, message) =>
-    Effect.gen(function* () {
-      const peer = liveSocket(socket);
-
-      yield* core.webSocketMessage(peer, message);
-      yield* socketHook(
-        Option.flatMap(socketHandlers, (handlers) => Option.fromNullishOr(handlers.message)),
-        peer,
-        message,
-      );
-    }),
-  webSocketClose: (socket, code, reason) =>
-    Effect.gen(function* () {
-      const peer = liveSocket(socket);
-
-      yield* core.webSocketClose(peer, code, reason);
-      yield* socketHook(
-        Option.flatMap(socketHandlers, (handlers) => Option.fromNullishOr(handlers.close)),
-        peer,
-        code,
-        reason,
-      );
-    }),
-  webSocketError: (socket, error) =>
-    Effect.gen(function* () {
-      const peer = liveSocket(socket);
-
-      yield* core.webSocketError(peer, error);
-      yield* socketHook(
-        Option.flatMap(socketHandlers, (handlers) => Option.fromNullishOr(handlers.error)),
-        peer,
-        error,
-      );
-    }),
+  webSocketMessage: (socket, message) => core.webSocketMessage(liveSocket(socket), message),
+  webSocketClose: (socket, code, reason) => core.webSocketClose(liveSocket(socket), code, reason),
+  webSocketError: (socket, error) => core.webSocketError(liveSocket(socket), error),
 });
 
 const agentDurableObjectHandlers = <Name extends string>(
@@ -328,7 +273,7 @@ const agentDurableObjectHandlers = <Name extends string>(
       abort: (reason) => state.raw.abort?.(reason),
     }).pipe(Effect.orDie);
 
-    return handlersOf(core, Option.fromNullishOr(options.socketHandlers));
+    return handlersOf(core);
   });
 
 /**
@@ -366,27 +311,6 @@ export const agentDurableObject = <Name extends string>(
     const state = yield* Cloudflare.DurableObjectState;
 
     // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- this helper returns the per-instance Effect the Durable Object class form runs for each activation.
-    return agentDurableObjectHandlers(state, definition, options);
-  });
-
-const implOf = <Name extends string>(
-  definition: AgentDefinition<Name>,
-  options: CloudflareAgentOptions,
-): CloudflareAgentDeclaration =>
-  Effect.gen(function* () {
-    // The model lock is deploy work. A plan or a local run evaluates this branch
-    // (`undefined` in source); a deployed isolate folds it to `false`, so no
-    // conversation pays for the catalog walk.
-    if (globalThis.__ALCHEMY_RUNTIME__ !== true) {
-      yield* Models.validate({
-        models: definition.config.models,
-        settings: definition.config.settings,
-      }).pipe(Effect.orDie);
-    }
-
-    const state = yield* Cloudflare.DurableObjectState;
-
-    // oxlint-disable-next-line effecttsgo/return-effect-in-gen -- the inline declaration has the same two-stage contract: this generator returns the per-instance Effect, which the Durable Object bridge runs for each activation.
     return agentDurableObjectHandlers(state, definition, options);
   });
 
@@ -491,7 +415,8 @@ export const CloudflareAgent = <Name extends string>(
   const apiPath = options.api?.path;
   const path = apiPath === undefined || apiPath === "*" ? undefined : apiPath;
 
-  return Effect.map(declare(definition.agentName, {}, implOf(definition, options)), (namespace) =>
-    namespaceOf(namespace, path),
+  return Effect.map(
+    declare(definition.agentName, {}, agentDurableObject(definition, options)),
+    (namespace) => namespaceOf(namespace, path),
   );
 };
