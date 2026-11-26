@@ -6,6 +6,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Option from "effect/Option";
 import { listWorkspace, readWorkspaceFile } from "./workspace-listing.ts";
 import {
   type WorkspaceFileResult,
@@ -59,27 +60,19 @@ const result = (
  */
 export const workspaceResponse = (
   request: Request,
-  options: { readonly env: SandboxEnv; readonly session: AgentSession },
+  options: { readonly session: AgentSession },
 ): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
   Effect.gen(function* () {
     const url = new URL(request.url);
     const path = url.searchParams.get("path") ?? ".";
-    const conversationId = options.session.agent.conversationId;
 
-    const opened = yield* Effect.exit(
-      Effect.tryPromise({
-        try: () =>
-          options.env({ conversationId, read: options.session.agent.harness }, BACKGROUND_CONTEXT),
-        catch: (error) =>
-          new Error(
-            `The conversation's sandbox could not be opened: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-      }),
-    );
+    const opened = yield* Effect.exit(options.session.environment);
 
     if (Exit.isFailure(opened)) return fail(Cause.squash(opened.cause), 502);
+    if (Option.isNone(opened.value))
+      return fail(new Error("This conversation has no workspace environment."), 503);
 
-    const env = opened.value;
+    const env = opened.value.value;
 
     if (url.pathname === "/api/workspace/files") {
       const listed = yield* Effect.exit(
