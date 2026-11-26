@@ -258,6 +258,77 @@ describe("AgentFoldkit", () => {
       ),
     );
 
+    it.effect("maps a watch model to its conversation and serves nothing when disabled", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+
+          const entry = Agent.Conversation.watch<string, string>({
+            conversationId: (model) => (model === "main" ? agent.conversationId : 2),
+            isEnabled: (model) => model !== "hidden",
+            onView: () => "view",
+            onFailed: (message) => `failed:${message}`,
+            onFailure: () => "failure",
+            onDefect: () => "defect",
+          });
+
+          expect(entry.modelToDependencies("main")).toStrictEqual({
+            conversationId: agent.conversationId,
+            isEnabled: true,
+          });
+          expect(entry.modelToDependencies("hidden")).toStrictEqual({
+            conversationId: 2,
+            isEnabled: false,
+          });
+
+          const disabled = yield* entry
+            .dependenciesToStream({ conversationId: 2, isEnabled: false })
+            .pipe(Stream.runHead, Effect.provide(clientOf(agent)));
+
+          expect(Option.isNone(disabled)).toBe(true);
+        }),
+      ),
+    );
+
+    it.effect("classifies a refused watch as onFailure", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+
+          const refused = yield* Refused.Conversations.watch<string, string>({
+            onSnapshot: () => "snapshot",
+            onChanged: () => "changed",
+            onFailure: (error) => `failed:${error._tag}`,
+            onDefect: () => "defect",
+          })
+            .dependenciesToStream({ isEnabled: true })
+            .pipe(Stream.take(1), Stream.runHead, Effect.provide(refusedLayer(agent)));
+
+          expect(Option.contains(refused, "failed:Unauthorized")).toBe(true);
+        }),
+      ),
+    );
+
+    it.effect("answers a fork the host cannot make with FailedForkConversation", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+
+          const result = yield* Agent.ForkConversation({
+            conversationId: 999_999,
+            entryId: 1,
+            commandId: "fork:9",
+          }).effect.pipe(Effect.provide(clientOf(agent)));
+
+          expect(result).toMatchObject({
+            _tag: "FailedForkConversation",
+            commandId: "fork:9",
+            failure: { _tag: "Rejected" },
+          });
+        }),
+      ),
+    );
+
     it.effect("classifies a typed failure as Rejected and a defect as Unknown", () =>
       Effect.scoped(
         Effect.gen(function* () {

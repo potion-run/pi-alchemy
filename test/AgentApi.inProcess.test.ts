@@ -1,5 +1,6 @@
 /* oxlint-disable effecttsgo/unstable-api-usage -- this suite declares an effect/rpc middleware and names the group types it guards; effect is pinned exactly. */
-import { createModels } from "@earendil-works/pi-ai/models";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai";
+import { configure } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -8,6 +9,7 @@ import * as Predicate from "effect/Predicate";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Agent from "../src/Agent.ts";
 import { AgentApi } from "../src/AgentApi.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
@@ -94,6 +96,32 @@ describe("AgentApi.clientInProcess", () => {
             const page = yield* reader.conversation(agent.conversationId).entries();
             expect(page.items[0]?.data).toStrictEqual({ text: "shared" });
           }).pipe(Effect.provide(AgentApi.layerClientInProcess(agent)));
+        }),
+      ),
+    );
+
+    it.effect("asks one question and returns its settled submission", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const faux = fauxProvider();
+          faux.setResponses([fauxAssistantMessage([fauxText("answered")])]);
+
+          const answering = createModels();
+          answering.setProvider(faux.provider);
+
+          const Answering = Agent.define("ApiAsk", {
+            models: answering,
+            conversationCreated: (tx, conversation) =>
+              configure(tx, conversation.id, { model: { provider: "faux", modelId: "faux-1" } }),
+          });
+
+          const agent = yield* PiDurable(Answering);
+          const client = yield* AgentApi.clientInProcess(agent);
+
+          const settled = yield* client.conversation(agent.conversationId).ask("what is durable?");
+
+          expect(settled.status).toBe("done");
+          expect(settled.conversationId).toBe(agent.conversationId);
         }),
       ),
     );

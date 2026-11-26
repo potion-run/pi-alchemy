@@ -17,10 +17,11 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import type * as Schema from "effect/Schema";
 import * as S from "effect/String";
 import * as Agent from "../src/Agent.ts";
-import { AgentApi } from "../src/AgentApi.ts";
+import { AgentApi, AgentApiError } from "../src/AgentApi.ts";
 import type { AgentHostPlatform } from "../src/AgentHost.ts";
 import type { AgentLiveSocket, AgentLiveSockets } from "../src/AgentLive.ts";
 import { agentObject, type AgentObjectRuntime } from "../src/AgentObject.ts";
@@ -281,6 +282,69 @@ describe("agentObject", () => {
     ),
   );
 
+  it.effect("refuses a live upgrade the app denies, before a socket is accepted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = makeSockets();
+        const checked: Array<Option.Option<string>> = [];
+
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            live: {
+              path: "/live",
+              authorizeUpgrade: (request) => {
+                const token = Option.fromNullishOr(request.headers.get("x-live-token"));
+
+                checked.push(token);
+
+                if (Option.contains(token, "ok")) return Effect.void;
+
+                return Effect.fail(
+                  AgentApiError.make({
+                    reason: Option.contains(token, "forbidden") ? "Forbidden" : "Unauthorized",
+                    message:
+                      "The live socket needs a token. Fix: send `x-live-token` with the live upgrade.",
+                  }),
+                );
+              },
+            },
+          },
+          runtime(fake.sockets),
+        );
+
+        const anonymous = yield* core.fetch(liveRequest());
+
+        const anonymousBody = yield* Effect.promise(() => anonymous.text());
+
+        expect(anonymous.status).toBe(401);
+        expect(anonymousBody).toBe("Unauthorized");
+
+        const forbidden = yield* core.fetch(
+          new Request("https://agent.test/live", {
+            headers: { Upgrade: "websocket", "x-live-token": "forbidden" },
+          }),
+        );
+
+        const forbiddenBody = yield* Effect.promise(() => forbidden.text());
+
+        expect(forbidden.status).toBe(403);
+        expect(forbiddenBody).toBe("Forbidden");
+        expect(fake.held).toHaveLength(0);
+
+        const allowed = yield* core.fetch(
+          new Request("https://agent.test/live", {
+            headers: { Upgrade: "websocket", "x-live-token": "ok" },
+          }),
+        );
+
+        expect(allowed.status).toBe(200);
+        expect(fake.held).toHaveLength(1);
+        expect(checked).toStrictEqual([Option.none(), Option.some("forbidden"), Option.some("ok")]);
+      }),
+    ),
+  );
+
   it.effect("fails a live route on a host with no sockets", () =>
     Effect.gen(function* () {
       const failure = yield* Effect.flip(
@@ -331,6 +395,126 @@ describe("agentObject", () => {
       );
 
       expect(events).toStrictEqual(["provide", "open", "release"]);
+    }),
+  );
+
+  it.effect("routes an app's socket lifecycle beside the live transport", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = makeSockets();
+        const seen: Array<string> = [];
+
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            live: { path: "/live" },
+            socketHandlers: {
+              message: (_socket, message) => {
+                seen.push(`message:${Predicate.isString(message) ? message : "binary"}`);
+              },
+              close: (_socket, code, reason) =>
+                Effect.sync(() => {
+                  seen.push(`close:${code}:${reason}`);
+                }),
+              error: () => {
+                seen.push("error");
+              },
+            },
+          },
+          runtime(fake.sockets),
+        );
+
+        yield* core.fetch(liveRequest());
+
+        const socket = fake.held[0];
+
+        if (socket === undefined) throw new Error("the live route accepted no socket");
+
+        yield* core.webSocketMessage(socket, "[]");
+        yield* core.webSocketError(socket, new Error("boom"));
+        yield* core.webSocketClose(socket, 1000, "bye");
+
+        expect(seen).toStrictEqual(["message:[]", "error", "close:1000:bye"]);
+        // The transport closed the failed socket once; the app's later close hit an unowned socket.
+        expect(socket.closed).toStrictEqual([1012]);
+      }),
+    ),
+  );
+
+  it.effect("serves an app's presence sockets on an object with no live transport", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const seen: Array<string> = [];
+
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            socketHandlers: {
+              message: (_socket, message) => {
+                seen.push(`message:${Predicate.isString(message) ? message : "binary"}`);
+              },
+              close: (_socket, code, reason) =>
+                Effect.sync(() => {
+                  seen.push(`close:${code}:${reason}`);
+                }),
+              error: () => {
+                seen.push("error");
+              },
+            },
+          },
+          runtime(),
+        );
+
+        const socket = makeSocket();
+
+        yield* core.webSocketMessage(socket, "presence");
+        yield* core.webSocketClose(socket, 1000, "left");
+        yield* core.webSocketError(socket, new Error("dropped"));
+
+        expect(seen).toStrictEqual(["message:presence", "close:1000:left", "error"]);
+        expect(socket.closed).toStrictEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("builds `agentSession`'s provide inside the session's scope", () =>
+    Effect.gen(function* () {
+      const events: Array<string> = [];
+
+      const bridge = Layer.effectDiscard(
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            events.push("provide");
+          }),
+          () =>
+            Effect.sync(() => {
+              events.push("release");
+            }),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* agentSession(
+            {},
+            testPlatform(new MemoryStorage()),
+            Assistant.config,
+            { provide: bridge },
+          );
+
+          yield* session.agent.submit({
+            type: "write",
+            entry: { kind: "app.note", data: { text: "provided" } },
+          });
+
+          const entries = yield* session.agent.entries();
+
+          expect(entries[0]?.kind).toBe("app.note");
+          expect(events).toStrictEqual(["provide"]);
+        }),
+      );
+
+      expect(events).toStrictEqual(["provide", "release"]);
     }),
   );
 

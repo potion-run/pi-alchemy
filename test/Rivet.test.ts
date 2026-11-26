@@ -5,6 +5,7 @@ import {
   makeDurableObjectState,
   migrateStorage,
 } from "@alchemy.run/rivet/DurableObjectState";
+import type { WebSocket as RivetWebSocket } from "@alchemy.run/rivet/WebSocket";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SqliteValue } from "@earendil-works/chord/sqlite";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -569,6 +570,54 @@ describe("RivetAgentObject", () => {
           // The actor runtime provides the state to every handler; the test does the
           // same for the alarm call.
           yield* record.alarm().pipe(Effect.provideService(DurableObjectState, actor.state));
+        }),
+      ).pipe(Effect.provide(RuntimeContext.phantom));
+    }),
+  );
+
+  it.effect("leaves an app socket alone when the transport does not own it", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+      const closed: Array<number> = [];
+
+      const socket: RivetWebSocket = {
+        tags: ["app"],
+        send: () => Effect.void,
+        close: (code = 0) =>
+          Effect.sync(() => {
+            closed.push(code);
+          }),
+        serializeAttachment: () => undefined,
+        deserializeAttachment: () => null,
+      };
+
+      const build = yield* RivetAgentObject(Assistant, { live: {} });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const record = yield* Effect.provideService(build, DurableObjectState, actor.state);
+
+          if (
+            record.webSocketMessage === undefined ||
+            record.webSocketClose === undefined ||
+            record.webSocketError === undefined
+          ) {
+            throw new Error("the actor served no WebSocket lifecycle handlers");
+          }
+
+          // The transport only closes sockets it accepted; an app's presence
+          // socket shares the actor's socket API and must survive its events.
+          yield* record
+            .webSocketMessage(socket, "[]")
+            .pipe(Effect.provideService(DurableObjectState, actor.state));
+          yield* record
+            .webSocketError(socket, new Error("dropped"))
+            .pipe(Effect.provideService(DurableObjectState, actor.state));
+          yield* record
+            .webSocketClose(socket, 1000, "left", true)
+            .pipe(Effect.provideService(DurableObjectState, actor.state));
+
+          expect(closed).toStrictEqual([]);
         }),
       ).pipe(Effect.provide(RuntimeContext.phantom));
     }),
