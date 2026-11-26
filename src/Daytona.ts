@@ -1,29 +1,20 @@
 import type { Command, CreateSandboxClient, CreateSandboxInput } from "@alchemy.run/daytona";
 // oxlint-disable effecttsgo/async-function -- pi-durable's `ExecutionEnv` is promise-based: every method must return a Promise, and this adapter enters the Effect runtime once per call through `runPromiseExitWith`.
 // oxlint-disable effecttsgo/prefer-effect-string -- path arithmetic and shell quoting are plain string work; Effect's data-last `String` helpers (with `Option`-returning `indexOf`/`lastIndexOf`) add indirection, not safety, here.
-import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
+import type { Context } from "@earendil-works/chord/context";
 import type { EnvTarget } from "@earendil-works/pi-durable";
 import {
   err,
   ExecutionError,
-  FileError,
   ok,
-  type BinaryReader,
-  type DirReader,
   type ExecutionEnv,
+  FileError,
   type FileErrorCode,
   type FileInfo,
   type FileKind,
-  type FileSystem,
-  type FileWatcher,
   type Result,
-  type Shell,
-  type ShellExecOptions,
-  type ShellExecResult,
-  type TextLineReader,
 } from "@earendil-works/pi-durable/env";
 import * as Arr from "effect/Array";
-import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -33,28 +24,22 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SandboxEnvError } from "./Errors.ts";
 import {
-  abortedFailure,
   abortedResult,
-  binaryReaderOf,
-  bytesOf,
-  commandOf,
   concatBytes,
   decodeText,
   directoryError,
-  dirReaderOf,
   dirnameOf,
+  failureOf,
+  isAborted,
   joinPath,
+  memoizeOpen,
   normalizePath,
-  outputTapOf,
-  readLines,
   resolvePath,
-  spillOf,
-  textLineReaderOf,
-  timeoutSecondsOf,
+  sandboxEnvError,
   type SandboxChild as SandboxEnvChild,
   type SandboxOutput as SandboxEnvOutput,
 } from "./SandboxEnv.ts";
-import { listFilesOf } from "./SandboxListing.ts";
+import { sandboxEnvironmentOf, type SandboxEnvironmentProvider } from "./SandboxEnvironment.ts";
 import { pollWatcherOf } from "./SandboxWatch.ts";
 
 /**
@@ -216,16 +201,12 @@ const SANDBOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 const POLL_STEP = "1 second";
 
+/** A conversation waits for its own sandbox; upstream's platform helper allows 10 minutes. */
 const POLL_BUDGET = "5 minutes";
 
 const HELPER_TIMEOUT_SECONDS = 60;
 
 type Run = <A, E>(effect: Effect.Effect<A, E, SandboxRuntime>, context?: Context) => Promise<A>;
-
-const sandboxFailureOf = <E>(cause: Cause.Cause<E>): Option.Option<E> =>
-  Cause.findErrorOption(cause);
-
-const contextAborted = (context: Context): boolean => context.abortSignal?.aborted === true;
 
 const faultMessage = (cause: unknown): string =>
   Predicate.hasProperty(cause, "message") && Predicate.isString(cause.message)
@@ -259,29 +240,26 @@ const toFileError = (cause: unknown, path?: string): FileError =>
 const toExecutionError = (cause: unknown): ExecutionError =>
   new ExecutionError("unknown", faultMessage(cause));
 
-const fileFailed = <A>(cause: unknown, path?: string): Result<A, FileError> =>
-  err<A, FileError>(toFileError(cause, path));
-
 const fileFailedWith = <A>(
   cause: unknown,
   context: Context,
   path?: string,
 ): Result<A, FileError> => {
-  const aborted = abortedFailure(context, path);
+  const aborted = abortedResult<A>(context, path);
 
-  return err<A, FileError>(aborted ?? toFileError(cause, path));
+  return aborted ?? err<A, FileError>(toFileError(cause, path));
 };
-
-const fileOk = <A>(value: A): Result<A, FileError> => ok<A, FileError>(value);
 
 const executionFailed = (cause: unknown): Result<never, ExecutionError> =>
   err<never, ExecutionError>(toExecutionError(cause));
 
 const environmentFailure = (what: string, cause: unknown): SandboxEnvError =>
-  SandboxEnvError.make({
-    message: `The agent ${what}. ${faultMessage(cause)}. Fix: check that the Daytona binding is available and that conversation's sandbox has not been deleted; \`envOf(sandboxes, options)\` opens one sandbox per conversation.`,
+  sandboxEnvError(
+    `The agent ${what}`,
+    `${faultMessage(cause)}.`,
+    "check that the Daytona binding is available and that conversation's sandbox has not been deleted; `envOf(sandboxes, options)` opens one sandbox per conversation.",
     cause,
-  });
+  );
 
 const invalidPrefixError = (prefix: string): SandboxEnvError =>
   SandboxEnvError.make({
@@ -428,19 +406,6 @@ const driveChild = async (
   return ok({ exitCode: exit.exitCode });
 };
 
-interface CommandSettings {
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
-  readonly cwd?: string | undefined;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
-  readonly env?: Readonly<Record<string, string>> | undefined;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
-  readonly timeout?: number | undefined;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
-  readonly callContext?: Context | undefined;
-  // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
-  readonly onChunk?: ((chunk: SandboxOutput) => void) | undefined;
-}
-
 interface ShellOutcome {
   readonly exitCode: number;
   readonly stdout: string;
@@ -585,58 +550,40 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
   if (options.create?.name !== undefined) return yield* ownedNameError(options.create.name);
 
   const services = yield* Effect.context<SandboxRuntime>();
+  const runExit = Effect.runPromiseExitWith(services);
 
   const run: Run = async (effect, callContext) => {
-    const exit = await Effect.runPromiseExitWith(services)(
+    const exit = await runExit(
       effect,
       callContext === undefined ? undefined : { signal: callContext.abortSignal },
     );
 
     if (Exit.isSuccess(exit)) return exit.value;
 
-    const failure = sandboxFailureOf(exit.cause);
+    const failure = exit.cause.pipe(failureOf);
 
     if (Option.isSome(failure)) throw failure.value;
 
     throw new Error(
-      callContext?.abortSignal?.aborted === true
+      callContext !== undefined && isAborted(callContext)
         ? "The sandbox call was aborted"
         : "The Daytona sandbox call was interrupted before it answered",
     );
   };
 
-  const opened = new Map<string, Promise<OpenedSandbox>>();
-
-  const openFor = (conversationId: string, callContext: Context): Promise<OpenedSandbox> => {
-    const existing = opened.get(conversationId);
-
-    if (existing !== undefined) return existing;
-
-    const opening = run(openSandbox(sandboxes, options, prefix, conversationId), callContext).then(
-      (value) => value,
-      (cause: unknown) => {
-        opened.delete(conversationId);
-        throw cause;
-      },
-    );
-
-    opened.set(conversationId, opening);
-
-    return opening;
-  };
+  const openFor = memoizeOpen<string, OpenedSandbox>((conversationId, callContext) =>
+    run(openSandbox(sandboxes, options, prefix, conversationId), callContext),
+  );
 
   const env: SandboxEnv = (target, callContext) =>
     openFor(String(target.conversationId), callContext).then(({ sandbox, workdir, home }) =>
-      makeEnvironment({
-        sandbox,
+      sandboxEnvironmentOf(providerOf(sandbox, home, workdir, run), {
         cwd: resolvePath(options.cwd ?? target.cwd ?? ".", {
           home,
           cwd: workdir,
           mode: "relative",
           fileUrls: true,
         }),
-        home,
-        run,
       }),
     );
 
@@ -685,63 +632,103 @@ const openSandbox = Effect.fn("Daytona.openSandbox")(function* (
   return { sandbox, workdir, home } satisfies OpenedSandbox;
 });
 
-interface EnvironmentTools {
-  readonly sandbox: SandboxHandle;
-  readonly cwd: string;
-  readonly home: string;
-  readonly run: Run;
-}
+/** The Daytona provider for the shared `ExecutionEnv`: `fs` primitives plus shell helpers. */
+const providerOf = (
+  sandbox: SandboxHandle,
+  home: string,
+  workdir: string,
+  run: Run,
+): SandboxEnvironmentProvider => {
+  const file = async <A>(
+    path: string,
+    context: Context,
+    effect: Effect.Effect<A, SandboxFault, SandboxRuntime>,
+  ): Promise<Result<A, FileError>> => {
+    const aborted = abortedResult<A>(context, path);
 
-const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): ExecutionEnv => {
-  const tempPaths = new Set<string>();
-  const cwdState = { value: cwd };
-
-  const resolve = (path: string): string =>
-    resolvePath(path, { home, cwd: cwdState.value, mode: "relative", fileUrls: true });
-
-  const runCommand = async (
-    command: SandboxCommand,
-    settings: CommandSettings,
-  ): Promise<Result<{ readonly exitCode: number }, ExecutionError>> => {
-    if (settings.callContext?.abortSignal?.aborted === true) {
-      return err(new ExecutionError("aborted", "aborted"));
-    }
+    if (aborted !== undefined) return aborted;
 
     try {
-      const child = await run(
-        Effect.scoped(
-          sandbox.start(
-            command,
-            settings.env === undefined
-              ? {
-                  cwd: settings.cwd === undefined ? cwdState.value : resolve(settings.cwd),
-                }
-              : {
-                  cwd: settings.cwd === undefined ? cwdState.value : resolve(settings.cwd),
-                  env: settings.env,
-                },
-          ),
-        ),
-        settings.callContext,
-      );
-
-      return await driveChild(run, child, {
-        callContext: settings.callContext,
-        timeout: settings.timeout,
-        onChunk: settings.onChunk,
-      });
+      return ok(await run(effect, context));
     } catch (cause) {
-      if (settings.callContext !== undefined && contextAborted(settings.callContext)) {
-        return err(new ExecutionError("aborted", "aborted"));
-      }
-
-      return err(
-        new ExecutionError(
-          "spawn_error",
-          `The sandbox could not start the command: ${faultMessage(cause)}`,
-        ),
-      );
+      return fileFailedWith<A>(cause, context, path);
     }
+  };
+
+  const statFile = async (path: string, context: Context): Promise<Result<FileInfo, FileError>> => {
+    const info = await file(path, context, sandbox.fs.getFileInfo({ path }));
+
+    return info.ok ? ok(toFileInfo(info.value, path)) : info;
+  };
+
+  const list = async (
+    path: string,
+    context: Context,
+  ): Promise<Result<ReadonlyArray<FileInfo>, FileError>> => {
+    const listed = await file(path, context, sandbox.fs.listFiles({ path, depth: 1 }));
+
+    if (!listed.ok) {
+      const info = await statFile(path, context);
+
+      return info.ok && info.value.kind !== "directory"
+        ? err(new FileError("not_directory", "ENOTDIR: not a directory", path))
+        : listed;
+    }
+
+    return ok(
+      Arr.map(listed.value, (entry) =>
+        toFileInfo(entry, entry.path === undefined ? joinPath([path, entry.name]) : entry.path),
+      ),
+    );
+  };
+
+  const readBytes = async (
+    path: string,
+    context: Context,
+  ): Promise<Result<Uint8Array, FileError>> => {
+    const read = await file(path, context, sandbox.fs.downloadFile({ path }));
+
+    if (read.ok) return read;
+
+    // A directory reads as an empty or failed download depending on the
+    // daemon; stat once on the failure path so the caller gets the exact code.
+    const info = await statFile(path, context);
+
+    return info.ok && info.value.kind === "directory" ? directoryError("read", path) : read;
+  };
+
+  const upload = (path: string, content: Uint8Array, context: Context) =>
+    file(path, context, sandbox.fs.uploadFile({ path, body: content }));
+
+  const makeDir = async (path: string, context: Context): Promise<Result<void, FileError>> => {
+    const made = await file(path, context, sandbox.fs.createFolder({ path, mode: "755" }));
+
+    return made.ok ? ok(undefined) : made;
+  };
+
+  const writeBytes = async (
+    path: string,
+    content: Uint8Array,
+    context: Context,
+  ): Promise<Result<void, FileError>> => {
+    const uploaded = await upload(path, content, context);
+
+    if (uploaded.ok) return ok(undefined);
+
+    if (uploaded.error.code !== "not_found") return uploaded;
+
+    const parent = dirnameOf(path);
+    const made = await makeDir(parent, context);
+
+    if (!made.ok) {
+      const info = await statFile(parent, context);
+
+      if (!(info.ok && info.value.kind === "directory")) return made;
+    }
+
+    const retried = await upload(path, content, context);
+
+    return retried.ok ? ok(undefined) : retried;
   };
 
   const shell = async (
@@ -751,213 +738,34 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     const stdout: Uint8Array[] = [];
     const stderr: Uint8Array[] = [];
 
-    const result = await runCommand(script, {
-      timeout: HELPER_TIMEOUT_SECONDS,
-      callContext: context,
-      onChunk: (chunk) =>
-        chunk.fd === "stdout" ? stdout.push(chunk.data) : stderr.push(chunk.data),
-    });
+    const started = await runCommand(
+      script,
+      {
+        cwd: workdir,
+        timeout: HELPER_TIMEOUT_SECONDS,
+        onChunk: (chunk) =>
+          chunk.fd === "stdout" ? stdout.push(chunk.data) : stderr.push(chunk.data),
+      },
+      context,
+    );
 
-    if (!result.ok) return result;
+    if (!started.ok) return started;
 
     return ok({
-      exitCode: result.value.exitCode,
+      exitCode: started.value.exitCode,
       stdout: decodeText(concatBytes(stdout)),
       stderr: decodeText(concatBytes(stderr)),
     });
   };
 
-  const statFile = async (path: string, context: Context): Promise<Result<FileInfo, FileError>> => {
-    const absolute = resolve(path);
-
-    return await run(
-      sandbox.fs.getFileInfo({ path: absolute }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<FileInfo>(cause, absolute),
-          onSuccess: (entry) => fileOk(toFileInfo(entry, absolute)),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) => fileFailedWith<FileInfo>(cause, context, absolute));
-  };
-
-  const readBytes = async (
-    path: string,
-    context: Context,
-  ): Promise<Result<Uint8Array, FileError>> => {
-    const absolute = resolve(path);
-
-    const read = await run(
-      sandbox.fs.downloadFile({ path: absolute }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<Uint8Array>(cause, absolute),
-          onSuccess: (bytes) => fileOk(bytes),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) => fileFailedWith<Uint8Array>(cause, context, absolute));
-
-    if (read.ok) return read;
-    // A directory reads as an empty or failed download depending on the
-    // daemon; stat once on the failure path so the caller gets the exact code.
-    const info = await statFile(absolute, context);
-
-    return info.ok && info.value.kind === "directory" ? directoryError("read", absolute) : read;
-  };
-
-  const readText = async (path: string, context: Context): Promise<Result<string, FileError>> => {
-    const bytes = await readBytes(path, context);
-
-    return bytes.ok ? ok(decodeText(bytes.value)) : bytes;
-  };
-
-  const list = async (
-    path: string,
-    context: Context,
-  ): Promise<Result<ReadonlyArray<FileInfo>, FileError>> => {
-    const absolute = resolve(path);
-
-    const listed = await run(
-      sandbox.fs.listFiles({ path: absolute, depth: 1 }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<ReadonlyArray<SandboxEntry>>(cause, absolute),
-          onSuccess: (entries) => fileOk<ReadonlyArray<SandboxEntry>>(entries),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) =>
-      fileFailedWith<ReadonlyArray<SandboxEntry>>(cause, context, absolute),
-    );
-
-    if (!listed.ok) {
-      const info = await statFile(absolute, context);
-
-      return info.ok && info.value.kind !== "directory"
-        ? err(new FileError("not_directory", "ENOTDIR: not a directory", absolute))
-        : listed;
-    }
-
-    return ok(
-      Arr.map(listed.value, (entry) =>
-        toFileInfo(
-          entry,
-          entry.path === undefined ? joinPath([absolute, entry.name]) : resolve(entry.path),
-        ),
-      ),
-    );
-  };
-
-  const writeBytes = async (
-    path: string,
-    content: Uint8Array,
-    context: Context,
-  ): Promise<Result<void, FileError>> => {
-    const absolute = resolve(path);
-    const parent = dirnameOf(absolute);
-
-    const made = await run(
-      sandbox.fs.createFolder({ path: parent, mode: "755" }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<void>(cause, parent),
-          onSuccess: () => fileOk<void>(undefined),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, parent));
-
-    if (!made.ok) {
-      const info = await statFile(parent, context);
-
-      if (!(info.ok && info.value.kind === "directory")) return made;
-    }
-
-    return await run(
-      sandbox.fs.uploadFile({ path: absolute, body: content }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<void>(cause, absolute),
-          onSuccess: () => fileOk<void>(undefined),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, absolute));
-  };
-
-  const createDirAt = async (
-    path: string,
-    context: Context,
-    recursive?: boolean,
-  ): Promise<Result<void, FileError>> => {
-    const absolute = resolve(path);
-
-    if (recursive === false) {
-      const existing = await statFile(absolute, context);
-
-      if (existing.ok)
-        return err(new FileError("invalid", "EEXIST: file already exists", absolute));
-      const parent = dirnameOf(absolute);
-      const parentInfo = await statFile(parent, context);
-
-      if (!parentInfo.ok) return parentInfo;
-
-      if (parentInfo.value.kind !== "directory") {
-        return err(new FileError("not_directory", "ENOTDIR: not a directory", parent));
-      }
-    }
-
-    return await run(
-      sandbox.fs.createFolder({ path: absolute, mode: "755" }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<void>(cause, absolute),
-          onSuccess: () => fileOk<void>(undefined),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, absolute));
-  };
-
-  const removeAt = async (
-    path: string,
-    context: Context,
-    options?: { readonly recursive?: boolean; readonly force?: boolean },
-  ): Promise<Result<void, FileError>> => {
-    const absolute = resolve(path);
-    const recursive = options?.recursive === true;
-
-    if (!recursive) {
-      const info = await statFile(absolute, context);
-
-      if (info.ok && info.value.kind === "directory") {
-        return directoryError("rm", absolute);
-      }
-
-      if (!info.ok && info.error.code !== "not_found") return info;
-    }
-
-    const removed = await run(
-      sandbox.fs.deleteFile({ path: absolute, recursive }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<void>(cause, absolute),
-          onSuccess: () => fileOk<void>(undefined),
-        }),
-      ),
-      context,
-    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, absolute));
-
-    if (options?.force === true && !removed.ok && removed.error.code === "not_found")
-      return ok(undefined);
-
-    return removed;
-  };
-
   const realpath = async (path: string, context: Context): Promise<Result<string, FileError>> => {
-    const absolute = resolve(path);
-    const result = await shell(`realpath -- ${quote(absolute)}`, context);
-    const resolved = fileOfShell(result, "realpath", absolute);
+    const result = await shell(`realpath -- ${quote(path)}`, context);
+    const resolved = fileOfShell(result, "realpath", path);
 
     if (result.ok && !resolved.ok) {
       // A non-zero exit may only mean the path is gone, so stat once before
       // answering for the command's stderr.
-      const info = await statFile(absolute, context);
+      const info = await statFile(path, context);
 
       if (!info.ok) return info;
     }
@@ -984,30 +792,19 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
 
     if (!created.ok) return created;
 
-    tempPaths.add(created.value);
-
     if (suffix === "") return created;
 
     // mktemp requires the X run at the end of its template; the suffix is
     // applied by renaming the fresh file, which can race only with ourselves.
     const named = `${created.value}${suffix}`;
 
-    const moved = await run(
-      sandbox.fs.moveFile({ source: created.value, destination: named }).pipe(
-        Effect.match({
-          onFailure: (cause) => fileFailed<void>(cause, created.value),
-          onSuccess: () => fileOk<void>(undefined),
-        }),
-      ),
+    const moved = await file(
+      named,
       context,
-    ).catch((cause: unknown) => fileFailedWith<void>(cause, context, created.value));
+      sandbox.fs.moveFile({ source: created.value, destination: named }),
+    );
 
-    if (!moved.ok) return moved;
-
-    tempPaths.delete(created.value);
-    tempPaths.add(named);
-
-    return ok(named);
+    return moved.ok ? ok(named) : moved;
   };
 
   const tempDirPath = async (
@@ -1024,411 +821,86 @@ const makeEnvironment = ({ sandbox, cwd, home, run }: EnvironmentTools): Executi
     }
 
     const result = await shell(`mktemp -d /tmp/${quote(prefix)}XXXXXX`, context);
-    const created = fileOfShell(result, "mktemp -d");
 
-    if (!created.ok) return created;
-
-    tempPaths.add(created.value);
-
-    return created;
+    return fileOfShell(result, "mktemp -d");
   };
 
-  const writeFileBytes = async (
-    path: string,
-    content: Uint8Array,
+  const runCommand = async (
+    command: SandboxCommand,
+    settings: {
+      readonly cwd: string;
+      // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
+      readonly env?: Readonly<Record<string, string>> | undefined;
+      // oxlint-disable-next-line enfect/prefer-option-over-null -- mirrors the optional fields of pi-durable's `ShellExecOptions`, which the adapter passes through unchanged.
+      readonly timeout?: number | undefined;
+      readonly onChunk: (chunk: SandboxEnvOutput) => void;
+    },
     context: Context,
-  ): Promise<Result<void, FileError>> => {
-    const aborted = abortedResult<void>(context, path);
+  ): Promise<Result<{ readonly exitCode: number }, ExecutionError>> => {
+    if (isAborted(context)) return err(new ExecutionError("aborted", "aborted"));
 
-    return aborted ?? (await writeBytes(path, content, context));
+    try {
+      const child = await run(
+        Effect.scoped(
+          sandbox.start(
+            command,
+            settings.env === undefined
+              ? { cwd: settings.cwd }
+              : { cwd: settings.cwd, env: settings.env },
+          ),
+        ),
+        context,
+      );
+
+      return await driveChild(run, child, {
+        callContext: context,
+        timeout: settings.timeout,
+        onChunk: settings.onChunk,
+      });
+    } catch (cause) {
+      if (isAborted(context)) {
+        return err(new ExecutionError("aborted", "aborted"));
+      }
+
+      return err(
+        new ExecutionError(
+          "spawn_error",
+          `The sandbox could not start the command: ${faultMessage(cause)}`,
+        ),
+      );
+    }
   };
 
-  const fileSystem: FileSystem = {
+  return {
     id: sandbox.sandboxId,
-    cwd: cwdState.value,
+    platform: "Daytona",
+    unsupportedInheritEnv:
+      "A Daytona sandbox always starts a command from its image's environment, so `inheritEnv: false` cannot be honored. Fix: pass `inheritEnv: true` (the default) and set the variables you need with `env`.",
+    resolve: (path, cwd) => resolvePath(path, { home, cwd, mode: "relative", fileUrls: true }),
+    readBytes,
+    writeBytes,
+    statFile,
+    list,
+    remove: async (path, recursive, context) => {
+      const removed = await file(path, context, sandbox.fs.deleteFile({ path, recursive }));
 
-    absolutePath: (path, context) => {
-      const aborted = abortedResult<string>(context, path);
-
-      return Promise.resolve(aborted ?? ok(resolve(path)));
+      return removed.ok ? ok(undefined) : removed;
     },
+    makeDir,
+    move: async (source, destination, context) => {
+      const moved = await file(destination, context, sandbox.fs.moveFile({ source, destination }));
 
-    joinPath: (parts, context) => {
-      const aborted = abortedResult<string>(context);
-
-      return Promise.resolve(aborted ?? ok(joinPath(parts)));
+      return moved.ok ? ok(undefined) : moved;
     },
-
-    readTextFile: async (path, context) => {
-      const aborted = abortedResult<string>(context, path);
-
-      return aborted ?? (await readText(path, context));
-    },
-
-    openTextLineReader: async (path, context) => {
-      const aborted = abortedResult<TextLineReader>(context, path);
-
-      if (aborted !== undefined) return aborted;
-      const text = await readText(path, context);
-
-      return text.ok ? ok(textLineReaderOf(text.value, resolve(path))) : text;
-    },
-
-    readTextLines: (path, options, context) =>
-      readLines(() => fileSystem.openTextLineReader(path, context), options?.maxLines, context),
-
-    readBinaryFile: async (path, context) => {
-      const aborted = abortedResult<Uint8Array>(context, path);
-
-      return aborted ?? (await readBytes(path, context));
-    },
-
-    openBinaryReader: async (path, options, context) => {
-      const absolute = resolve(path);
-      const aborted = abortedResult<BinaryReader>(context, absolute);
-
-      if (aborted !== undefined) return aborted;
-      const info = await statFile(absolute, context);
-
-      if (!info.ok) return info;
-
-      if (info.value.kind === "directory") {
-        return directoryError("read", absolute);
-      }
-
-      if (options?.noFollow === true && info.value.kind === "symlink") {
-        return err(new FileError("invalid", "Refusing to follow a symbolic link", absolute));
-      }
-
-      const bytes = await readBytes(absolute, context);
-
-      return bytes.ok ? ok(binaryReaderOf(bytes.value, info.value)) : bytes;
-    },
-
-    writeFile: async (path, content, context) =>
-      await writeFileBytes(path, bytesOf(content), context),
-
-    appendFile: async (path, content, context) => {
-      const aborted = abortedResult<void>(context, path);
-
-      if (aborted !== undefined) return aborted;
-      const existing = await readBytes(path, context);
-
-      if (existing.ok)
-        return await writeBytes(path, concatBytes([existing.value, bytesOf(content)]), context);
-
-      return existing.error.code === "not_found"
-        ? await writeBytes(path, bytesOf(content), context)
-        : existing;
-    },
-
-    truncateFile: async (path, size, context) => {
-      const absolute = resolve(path);
-      const aborted = abortedResult<void>(context, absolute);
-
-      if (aborted !== undefined) return aborted;
-
-      if (!Number.isSafeInteger(size) || size < 0) {
-        return err(
-          new FileError("invalid", "File size must be a non-negative safe integer", absolute),
-        );
-      }
-
-      const info = await statFile(absolute, context);
-
-      if (!info.ok) return info;
-
-      if (info.value.kind === "directory") {
-        return directoryError("truncate", absolute);
-      }
-
-      const result = await shell(`truncate -s ${String(size)} -- ${quote(absolute)}`, context);
-      const truncated = fileOfShell(result, "truncate", absolute);
-
-      return truncated.ok ? ok(undefined) : truncated;
-    },
-
-    flushFile: async (path, context) => {
-      const absolute = resolve(path);
-      const aborted = abortedResult<void>(context, absolute);
-
-      if (aborted !== undefined) return aborted;
-      const info = await statFile(absolute, context);
-
-      if (!info.ok) return info;
-
-      if (info.value.kind === "directory") {
-        return directoryError("flush", absolute);
-      }
-
-      // The daemon owns the handle, so flush the sandbox's filesystem: the
-      // closest honest equivalent of syncing the file the caller wrote.
-      const result = await shell("sync", context);
-      const flushed = fileOfShell(result, "sync", absolute);
-
-      return flushed.ok ? ok(undefined) : flushed;
-    },
-
-    renameFile: async (sourcePath, destinationPath, context) => {
-      const source = resolve(sourcePath);
-      const destination = resolve(destinationPath);
-      const aborted = abortedResult<void>(context, source);
-
-      if (aborted !== undefined) return aborted;
-
-      return await run(
-        sandbox.fs.moveFile({ source, destination }).pipe(
-          Effect.match({
-            onFailure: (cause) => fileFailed<void>(cause, source),
-            onSuccess: () => fileOk<void>(undefined),
-          }),
-        ),
-        context,
-      ).catch((cause: unknown) => fileFailedWith<void>(cause, context, source));
-    },
-
-    fileInfo: async (path, context) => {
-      const aborted = abortedResult<FileInfo>(context, path);
-
-      return aborted ?? (await statFile(path, context));
-    },
-
-    listDir: async (path, context) => {
-      const aborted = abortedResult<FileInfo[]>(context, path);
-
-      if (aborted !== undefined) return aborted;
-      const listed = await list(path, context);
-
-      if (!listed.ok) return listed;
-      const entries: FileInfo[] = [];
-
-      for (const entry of listed.value) {
-        const info = await statFile(entry.path, context);
-
-        // Removed between enumeration and stat: no longer part of the listing.
-        if (!info.ok) {
-          if (info.error.code === "not_found") continue;
-
-          return info;
-        }
-
-        entries.push(info.value);
-      }
-
-      return ok(entries);
-    },
-
-    listFiles: (path, options, context) =>
-      listFilesOf(
-        {
-          list,
-          readText,
-          stat: statFile,
-          exists: async (target, callContext) => {
-            const info = await statFile(target, callContext);
-
-            return info.ok
-              ? ok(true)
-              : info.error.code === "not_found"
-                ? ok(false)
-                : err(info.error);
-          },
-        },
-        resolve(path),
-        options,
-        context,
-      ),
-
-    openDirReader: async (path, context) => {
-      const absolute = resolve(path);
-      const aborted = abortedResult<DirReader>(context, absolute);
-
-      if (aborted !== undefined) return aborted;
-      const listed = await list(path, context);
-
-      if (!listed.ok) return listed;
-
-      return ok(
-        dirReaderOf(listed.value, absolute, (entry, callContext) =>
-          statFile(entry.path, callContext),
-        ),
-      );
-    },
-
-    canonicalPath: async (path, context) => {
-      const aborted = abortedResult<string>(context, path);
-
-      return aborted ?? (await realpath(path, context));
-    },
-
-    exists: async (path, context) => {
-      const aborted = abortedResult<boolean>(context, path);
-
-      if (aborted !== undefined) return aborted;
-      const info = await statFile(path, context);
-
-      return info.ok ? ok(true) : info.error.code === "not_found" ? ok(false) : err(info.error);
-    },
-
-    createDir: async (path, options, context) => {
-      const aborted = abortedResult<void>(context, path);
-
-      return aborted ?? (await createDirAt(path, context, options?.recursive));
-    },
-
-    remove: async (path, options, context) => {
-      const aborted = abortedResult<void>(context, path);
-
-      return aborted ?? (await removeAt(path, context, options));
-    },
-
-    createTempDir: async (prefix, context) => {
-      const aborted = abortedResult<string>(context);
-
-      return aborted ?? (await tempDirPath(prefix ?? "tmp-", context));
-    },
-
-    createTempFile: async (options, context) => {
-      const aborted = abortedResult<string>(context);
-
-      return aborted ?? (await tempPath(options?.prefix ?? "tmp-", options?.suffix ?? "", context));
-    },
-
-    watch: (targets, onChange, context) => {
-      const aborted = abortedResult<FileWatcher>(
-        context,
-        targets[0] === undefined ? undefined : resolve(targets[0].path),
-      );
-
-      if (aborted !== undefined) return Promise.resolve(aborted);
-
-      return pollWatcherOf(
+    tempDir: tempDirPath,
+    tempFile: tempPath,
+    watch: (targets, onChange, context) =>
+      pollWatcherOf(
         { stat: statFile, list, read: readBytes, canonicalPath: realpath },
-        Arr.map(targets, (target) => ({ ...target, path: resolve(target.path) })),
+        targets,
         onChange,
         context,
-      );
-    },
-
-    cleanup: async (context) => {
-      for (const path of tempPaths) {
-        await removeAt(path, context, { recursive: true, force: true });
-      }
-
-      tempPaths.clear();
-    },
+      ),
+    runCommand,
   };
-
-  const shellService: Shell = {
-    exec: async (
-      command: string | ReadonlyArray<string>,
-      // oxlint-disable-next-line enfect/prefer-option-over-null -- the `Shell` contract passes `undefined` explicitly; an optional parameter cannot precede the required `context`.
-      options: ShellExecOptions | undefined,
-      context: Context,
-    ): Promise<Result<ShellExecResult, ExecutionError>> => {
-      if (options?.inheritEnv === false) {
-        return err(
-          new ExecutionError(
-            "spawn_error",
-            "A Daytona sandbox always starts a command from its image's environment, so `inheritEnv: false` cannot be honored. Fix: pass `inheritEnv: true` (the default) and set the variables you need with `env`.",
-          ),
-        );
-      }
-
-      const timeout = timeoutSecondsOf(options?.timeout);
-
-      if (!timeout.ok) return timeout;
-
-      const tap = outputTapOf(context, options);
-      const program = commandOf(command);
-
-      if (!program.ok) return program;
-
-      const result = await runCommand(program.value, {
-        cwd: options?.cwd,
-        env: options?.env,
-        timeout: timeout.value,
-        callContext: context,
-        onChunk: tap.push,
-      });
-
-      const output = tap.finish();
-
-      if (output.callback.failed) {
-        return err(
-          output.callback.error ?? new ExecutionError("callback_error", "onOutput failed"),
-        );
-      }
-
-      const spillFiles = {
-        create: (spillContext: Context) => tempPath("pi-output-", ".log", spillContext),
-        write: (path: string, content: string | Uint8Array, spillContext: Context) =>
-          writeBytes(path, bytesOf(content), spillContext),
-      };
-
-      if (!result.ok) {
-        if (
-          !output.spilled ||
-          (result.error.code !== "timeout" && result.error.code !== "aborted")
-        ) {
-          return result;
-        }
-
-        const spilled = await spillOf({
-          files: spillFiles,
-          output: output.raw,
-          bytes: output.bytes,
-          lines: output.lines,
-          spill: options?.spill,
-          context: withoutAbortSignal(context),
-        });
-
-        if (spilled.ok && Option.isSome(spilled.value)) {
-          result.error.spillPath = spilled.value.value;
-        }
-
-        return result;
-      }
-
-      if (!output.spilled || options?.spill === undefined) return result;
-
-      const spilled = await spillOf({
-        files: spillFiles,
-        output: output.raw,
-        bytes: output.bytes,
-        lines: output.lines,
-        spill: options.spill,
-        context,
-      });
-
-      if (!spilled.ok) return spilled;
-
-      return Option.isNone(spilled.value)
-        ? result
-        : ok({ exitCode: result.value.exitCode, spillPath: spilled.value.value });
-    },
-
-    cleanup: async () => {
-      // The sandbox belongs to the conversation, not to one environment use:
-      // killing every process would kill the agent's own workspace.
-    },
-  };
-
-  const environment: ExecutionEnv = {
-    ...fileSystem,
-    ...shellService,
-    cleanup: async (context) => {
-      await fileSystem.cleanup(withoutAbortSignal(context));
-      await shellService.cleanup(context);
-    },
-  };
-
-  return Object.defineProperty(environment, "cwd", {
-    configurable: true,
-    enumerable: true,
-    get: () => cwdState.value,
-    set: (value: string) => {
-      cwdState.value = value;
-    },
-  });
 };

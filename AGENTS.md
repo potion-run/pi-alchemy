@@ -89,6 +89,9 @@ has not run: `pnpm install`.
   exports (`PiDurable.ts`, `Agent.ts`, `AgentHost.ts`, `AgentApi.ts`).
   `Protocol.ts` holds the wire schemas `AgentApi` publishes, and
   `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it applies.
+  The sandbox execution kernel is `SandboxEnv.ts` (paths, readers, spill) plus
+  `SandboxEnvironment.ts` (the one `ExecutionEnv` builder over a provider),
+  `SandboxListing.ts` (the listing walk), and `SandboxWatch.ts` (polling).
   Platform surfaces stay out of the barrel and ship from subpaths:
   `Cloudflare.ts`, `CloudflareAgent.ts` (the inline declaration, the
   `agentDurableObject` tag helper, `CloudflareAgentBinding`, and the typed

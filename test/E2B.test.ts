@@ -566,9 +566,9 @@ describe("E2B envOf", () => {
 
       // oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literals; importing the peer's event classes would pull the platform package into the fake.
       watch.emit({ _tag: "Start" });
-      watch.emit({ _tag: "Filesystem", name: "a.txt", type: "EVENT_TYPE_CREATE" });
-      watch.emit({ _tag: "Filesystem", name: ".draft", type: "EVENT_TYPE_WRITE" });
-      watch.emit({ _tag: "Filesystem", name: "node_modules/dep.js", type: "EVENT_TYPE_CREATE" });
+      watch.emit({ _tag: "Filesystem", name: "a.txt" });
+      watch.emit({ _tag: "Filesystem", name: ".draft" });
+      watch.emit({ _tag: "Filesystem", name: "node_modules/dep.js" });
       watch.emit({ _tag: "KeepAlive" });
       // oxlint-enable anti-slop-effect/no-manual-tagged-construction
 
@@ -580,7 +580,7 @@ describe("E2B envOf", () => {
       yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
 
       // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal after the watcher stops.
-      watch.emit({ _tag: "Filesystem", name: "b.txt", type: "EVENT_TYPE_CREATE" });
+      watch.emit({ _tag: "Filesystem", name: "b.txt" });
 
       yield* Effect.sleep("10 millis");
 
@@ -631,7 +631,7 @@ describe("E2B envOf", () => {
       expect(failed.error.code).toBe("not_found");
 
       // oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literals after the group has failed.
-      second.emit({ _tag: "Filesystem", name: "late.txt", type: "EVENT_TYPE_CREATE" });
+      second.emit({ _tag: "Filesystem", name: "late.txt" });
       // oxlint-enable anti-slop-effect/no-manual-tagged-construction
       second.fail(sandboxFailure("/home/user/other"));
 
@@ -643,7 +643,7 @@ describe("E2B envOf", () => {
       yield* Effect.promise(() => watched.value.stop(BACKGROUND_CONTEXT));
 
       // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal after stop.
-      second.emit({ _tag: "Filesystem", name: "after-stop.txt", type: "EVENT_TYPE_CREATE" });
+      second.emit({ _tag: "Filesystem", name: "after-stop.txt" });
 
       yield* Effect.sleep("10 millis");
 
@@ -823,7 +823,7 @@ describe("E2B envOf", () => {
       if (watch === undefined) throw new Error("expected a files.watch call");
 
       // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- the fake emits E2B's structural watch event literal; importing the peer's event classes would pull the platform package into the fake.
-      watch.emit({ _tag: "Filesystem", name: "a.txt", type: "EVENT_TYPE_CREATE" });
+      watch.emit({ _tag: "Filesystem", name: "a.txt" });
 
       yield* Effect.sleep("20 millis");
 

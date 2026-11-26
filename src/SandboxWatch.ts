@@ -2,7 +2,6 @@
 // oxlint-disable effecttsgo/global-timers -- a polling FileWatcher needs a host timer, and this module owns stopping it.
 // oxlint-disable effecttsgo/missing-pipeable-signature -- pollWatcherOf is a Promise API consumed directly by adapters; a data-last overload would add a second shape with no pipeable consumer.
 // oxlint-disable effecttsgo/prefer-effect-array -- snapshot and exclusion checks are plain array work; Effect Array helpers add indirection here.
-// oxlint-disable effecttsgo/prefer-effect-string -- path arithmetic is plain string work; Effect String helpers add indirection here.
 // oxlint-disable enfect/prefer-option-over-null -- the FileSystem/Watch contract and a host timer use undefined for absence; Option would move unwrapping into every internal step.
 import type { Context as PiContext } from "@earendil-works/chord/context";
 import {
@@ -16,7 +15,14 @@ import {
   type Result,
   type WatchTarget,
 } from "@earendil-works/pi-durable/env";
-import { abortedResult, normalizePath } from "./SandboxEnv.ts";
+import {
+  abortedResult,
+  isExcluded,
+  nameOf,
+  normalizePath,
+  pathUnder,
+  relativeTo,
+} from "./SandboxEnv.ts";
 
 /** The file calls a polling watcher needs; both sandbox adapters can supply these. */
 export interface SandboxWatchSource {
@@ -65,38 +71,6 @@ const sameEntry = (left: SnapshotEntry, right: SnapshotEntry): boolean =>
   left.mtimeMs === right.mtimeMs &&
   left.fingerprint === right.fingerprint;
 
-const nameOf = (path: string): string => {
-  const normalized = normalizePath(path, "rooted");
-  const index = normalized.lastIndexOf("/");
-
-  return index === -1 ? normalized : normalized.slice(index + 1);
-};
-
-const under = (root: string, relative: string): string =>
-  relative === "" ? root : normalizePath(`${root}/${relative}`, "rooted");
-
-const relativeOf = (root: string, path: string): string | undefined => {
-  const normalized = normalizePath(path, "rooted");
-
-  if (normalized === root) return "";
-
-  if (root === "/") return normalized === "/" ? "" : normalized.slice(1);
-
-  return normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : undefined;
-};
-
-const excluded = (relative: string, exclude: WatchTarget["exclude"]): boolean => {
-  if (exclude === undefined || relative === "") return false;
-
-  return relative
-    .split("/")
-    .some(
-      (segment) =>
-        (exclude.hidden === true && segment.startsWith(".")) ||
-        (exclude.names?.includes(segment) ?? false),
-    );
-};
-
 const directorySnapshot = async (
   source: SandboxWatchSource,
   scanRoot: string,
@@ -113,12 +87,12 @@ const directorySnapshot = async (
   }
 
   for (const info of listed.value) {
-    const relative = relativeOf(scanRoot, info.path);
+    const relative = relativeTo(scanRoot, info.path);
     const reportRelative = relative ?? (info.name === "" ? nameOf(info.path) : info.name);
 
-    if (excluded(reportRelative, exclude)) continue;
+    if (isExcluded(reportRelative, exclude)) continue;
 
-    const reportPath = under(reportRoot, reportRelative);
+    const reportPath = pathUnder(reportRoot, reportRelative);
 
     if (reportPath === reportRoot) continue;
 

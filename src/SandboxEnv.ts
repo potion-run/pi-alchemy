@@ -22,11 +22,14 @@ import {
 } from "@earendil-works/pi-durable/env";
 import type * as Sandbox from "alchemy/Sandbox";
 import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import type * as Effect from "effect/Effect";
+import type * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import type * as Stream from "effect/Stream";
 import * as S from "effect/String";
+import { SandboxEnvError } from "./Errors.ts";
 
 /**
  * The pieces E2B and Daytona genuinely share, so a fix to path arithmetic,
@@ -77,6 +80,53 @@ export const dirnameOf = (path: string): string =>
     onNone: () => ".",
     onSome: (index) => (index === 0 ? "/" : S.slice(0, index)(path)),
   });
+
+/** The last path segment, without normalizing the rest. */
+export const nameOf = (path: string): string => {
+  const normalized = normalizePath(path, "rooted");
+
+  return Option.match(S.lastIndexOf("/")(normalized), {
+    onNone: () => normalized,
+    onSome: (index) => S.slice(index + 1)(normalized),
+  });
+};
+
+/** The path `relative` names under `root`, normalized. */
+export const pathUnder = (root: string, relative: string): string =>
+  relative === "" ? root : normalizePath(`${root}/${relative}`, "rooted");
+
+/** `path` relative to `root`, or `undefined` when it is not below it. */
+export const relativeTo = (root: string, path: string): string | undefined => {
+  const normalizedRoot = normalizePath(root, "rooted");
+  const normalized = normalizePath(path, "rooted");
+
+  if (normalized === normalizedRoot) return "";
+
+  if (normalizedRoot === "/") return normalized === "/" ? "" : S.slice(1)(normalized);
+
+  return S.startsWith(`${normalizedRoot}/`)(normalized)
+    ? S.slice(normalizedRoot.length + 1)(normalized)
+    : undefined;
+};
+
+/** Whether one relative path falls under a watch target's hidden/name exclusions. */
+export const isExcluded = (
+  relative: string,
+  exclude: { readonly hidden?: boolean; readonly names?: ReadonlyArray<string> } | undefined,
+): boolean => {
+  if (exclude === undefined || relative === "") return false;
+
+  return Arr.some(
+    S.split("/")(relative),
+    (segment) =>
+      (exclude.hidden === true && S.startsWith(".")(segment)) ||
+      (exclude.names?.includes(segment) ?? false),
+  );
+};
+
+/** The typed failure a cause carries, if it is a typed failure rather than a defect or interruption. */
+export const failureOf = <E>(cause: Cause.Cause<E>): Option.Option<E> =>
+  Cause.findErrorOption(cause);
 
 /** Join path parts and normalize them, keeping the result rooted when the joined path is. */
 export const joinPath = (parts: ReadonlyArray<string>): string => {
@@ -160,8 +210,11 @@ export const concatBytes = (chunks: readonly Uint8Array[]): Uint8Array => {
   return joined;
 };
 
+/** Whether the caller's signal has already fired. */
+export const isAborted = (context: PiContext): boolean => context.abortSignal?.aborted === true;
+
 export const abortedFailure = (context: PiContext, path?: string): FileError | undefined =>
-  context.abortSignal?.aborted === true ? new FileError("aborted", "aborted", path) : undefined;
+  isAborted(context) ? new FileError("aborted", "aborted", path) : undefined;
 
 /** The abort result every adapter method returns before touching the sandbox. */
 export const abortedResult = <A>(
@@ -538,4 +591,53 @@ export const spillOf = async ({
   }
 
   return ok(Option.some(created.value));
+};
+
+/** Run an Effect against a captured service context, handing back its whole Exit. */
+export type SandboxRunExit<R = never> = <A, E>(
+  effect: Effect.Effect<A, E, R>,
+  options?: Effect.RunOptions,
+) => Promise<Exit.Exit<A, E>>;
+
+/**
+ * Memoize one opened value per conversation. A failed open is forgotten, so a
+ * later use retries instead of inheriting the failure.
+ */
+/**
+ * A sandbox lifecycle failure, worded by the platform: `subject` names the
+ * sandbox and `detail` carries the platform's own message.
+ */
+export const sandboxEnvError = (
+  subject: string,
+  detail: string,
+  fix: string,
+  cause?: unknown,
+): SandboxEnvError =>
+  SandboxEnvError.make({
+    message: `${subject}. ${detail} Fix: ${fix}`,
+    cause,
+  });
+
+export const memoizeOpen = <Key, Value>(
+  open: (key: Key, context: PiContext) => Promise<Value>,
+): ((key: Key, context: PiContext) => Promise<Value>) => {
+  const opened = new Map<Key, Promise<Value>>();
+
+  return (key, context) => {
+    const pending = opened.get(key);
+
+    if (pending !== undefined) return pending;
+
+    const opening = open(key, context).then(
+      (value) => value,
+      (cause: unknown) => {
+        opened.delete(key);
+        throw cause;
+      },
+    );
+
+    opened.set(key, opening);
+
+    return opening;
+  };
 };

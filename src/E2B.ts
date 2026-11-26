@@ -1,8 +1,8 @@
 // oxlint-disable effecttsgo/async-function -- `ExecutionEnv` is pi-durable's Promise contract for files and processes, so this module exists to enter and leave Effect at that boundary; every `async` here is that boundary, not un-Effect control flow.
 // oxlint-disable enfect/prefer-option-over-null -- these types are structural views of E2B's and pi-durable's own interfaces, which model absence with `undefined`; `Option` here would break assignability with the peer and change no behaviour.
 import type { CreateSandboxOptions, ListSandboxesOptions } from "@alchemy.run/e2b";
-import { withoutAbortSignal, type Context as PiContext } from "@earendil-works/chord/context";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type { Context as PiContext } from "@earendil-works/chord/context";
+import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
 import {
   err,
   ExecutionError,
@@ -16,9 +16,6 @@ import {
   type FileKind,
   type FileWatcher,
   type Result,
-  type ShellExecOptions,
-  type ShellExecResult,
-  type TextLineReader,
   type WatchTarget,
 } from "@earendil-works/pi-durable/env";
 import { RuntimeContext } from "alchemy/RuntimeContext";
@@ -31,7 +28,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
-import * as Order from "effect/Order";
 import * as Predicate from "effect/Predicate";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -39,26 +35,21 @@ import * as S from "effect/String";
 import { SandboxEnvError } from "./Errors.ts";
 import {
   abortedResult,
-  binaryReaderOf,
-  bytesOf,
-  commandOf,
-  concatBytes,
-  decodeText,
-  directoryError,
-  dirReaderOf,
   dirnameOf,
+  failureOf,
+  isAborted,
+  isExcluded,
   joinPath,
-  outputTapOf,
-  readLines,
+  pathUnder,
+  relativeTo,
   resolvePath,
-  spillOf,
-  textLineReaderOf,
-  timeoutSecondsOf,
-  type OutputTap,
+  sandboxEnvError,
+  memoizeOpen,
   type SandboxChild as SandboxEnvChild,
   type SandboxOutput as SandboxEnvOutput,
+  type SandboxRunExit,
 } from "./SandboxEnv.ts";
-import { listFilesOf } from "./SandboxListing.ts";
+import { sandboxEnvironmentOf, type SandboxEnvironmentProvider } from "./SandboxEnvironment.ts";
 import { pollWatcherOf } from "./SandboxWatch.ts";
 
 /**
@@ -93,7 +84,6 @@ export interface SandboxWatchEvent {
   // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-type -- E2B's watch events are read structurally so this module never imports the peer's event classes; a Schema here would pull their schemas in.
   readonly _tag: string;
   readonly name?: string | undefined;
-  readonly type?: string | undefined;
 }
 
 /** The sandbox file calls this adapter uses; E2B's `files` handle satisfies it. */
@@ -114,6 +104,11 @@ export interface SandboxFiles {
     source: string,
     destination: string,
   ): Effect.Effect<SandboxEntry, SandboxFailure, RuntimeContext>;
+  /**
+   * One call when the peer exposes it; the shared builder otherwise asks
+   * `stat` and maps `not_found`.
+   */
+  exists?(path: string): Effect.Effect<boolean, SandboxFailure, RuntimeContext>;
   watch(
     path: string,
     options?: { readonly recursive?: boolean; readonly includeEntry?: boolean },
@@ -178,17 +173,15 @@ export interface SandboxClient {
  */
 export const CONVERSATION_METADATA_KEY = "pi.conversation";
 
-/** What the Harness tells an environment about the conversation it serves. */
-export interface SandboxEnvTarget {
-  readonly conversationId: ConversationId;
-  /** The conversation's agent `cwd`, which wins over `SandboxEnvOptions.cwd`. */
-  readonly cwd?: string | undefined;
-  /**
-   * The Harness's committed-document reader. The sandbox environment reads
-   * files from E2B instead, so it is accepted and unused.
-   */
-  readonly read?: unknown;
-}
+/**
+ * What the Harness tells an environment about the conversation it serves.
+ * `read` is optional here because this adapter is also called directly by
+ * tests; the Harness always passes it, and E2B reads files from the sandbox
+ * instead.
+ */
+export type SandboxEnvTarget = Omit<EnvTarget, "read"> & {
+  readonly read?: EnvTarget["read"];
+};
 
 /** What `envOf` accepts: the sandbox's create options and where relative paths resolve. */
 export interface SandboxEnvOptions {
@@ -224,9 +217,6 @@ const fileKindOf = (type: string): FileKind | undefined => {
   return undefined;
 };
 
-const failureOf = <E>(cause: Cause.Cause<E>): E | undefined =>
-  cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
-
 const messageOf = (failure: SandboxFailure): string =>
   failure.message === undefined || failure.message === ""
     ? `E2B reported ${failure._tag ?? "a failed call"}`
@@ -247,7 +237,7 @@ const fileErrorOf = (
   path: string,
   aborted: boolean,
 ): FileError => {
-  const failure = failureOf(cause);
+  const failure = Option.getOrUndefined(cause.pipe(failureOf));
 
   if (failure === undefined) {
     return aborted
@@ -264,9 +254,9 @@ const executionErrorOf = (
   cause: Cause.Cause<SandboxFailure>,
   context: PiContext,
 ): ExecutionError => {
-  if (context.abortSignal?.aborted === true) return new ExecutionError("aborted", "aborted");
+  if (isAborted(context)) return new ExecutionError("aborted", "aborted");
 
-  const failure = failureOf(cause);
+  const failure = Option.getOrUndefined(cause.pipe(failureOf));
 
   if (failure === undefined) {
     return new ExecutionError("unknown", "The E2B sandbox call was interrupted before it answered");
@@ -289,14 +279,6 @@ const executionErrorOf = (
 // oxlint-disable-next-line effecttsgo/crypto-random-uuid -- a temp name inside the sandbox only needs uniqueness, and `effect/crypto` is an unstable module this Worker-safe adapter does not pull in.
 const uniqueName = (): string => globalThis.crypto.randomUUID();
 
-const resizeBytes = (bytes: Uint8Array, size: number): Uint8Array => {
-  const resized = new Uint8Array(size);
-
-  resized.set(bytes.subarray(0, Math.min(size, bytes.length)), 0);
-
-  return resized;
-};
-
 const fileInfoOf = (entry: SandboxEntry, path: string): Result<FileInfo, FileError> => {
   const kind = entry.isSymlink ? "symlink" : fileKindOf(entry.type);
 
@@ -314,6 +296,11 @@ const fileInfoOf = (entry: SandboxEntry, path: string): Result<FileInfo, FileErr
   });
 };
 
+const startOptionsOf = (
+  cwd: string,
+  env: Readonly<Record<string, string>> | undefined,
+): SandboxStartOptions => (env === undefined ? { cwd } : { cwd, env });
+
 type WatchMatch = "direct" | "exact" | "subtree";
 
 interface WatchPlan {
@@ -324,29 +311,12 @@ interface WatchPlan {
   readonly exclude?: WatchTarget["exclude"];
 }
 
-const watchExcluded = (relative: string, exclude: WatchTarget["exclude"]): boolean => {
-  if (exclude === undefined || relative === "") return false;
-
-  return Arr.some(
-    S.split("/")(relative),
-    (segment) =>
-      (exclude.hidden === true && S.startsWith(".")(segment)) ||
-      (exclude.names?.includes(segment) ?? false),
-  );
-};
-
 /** The absolute path a watch event reports, or `undefined` when its target does not cover it. */
 const watchPathOf = (plan: WatchPlan, event: SandboxWatchEvent): string | undefined => {
   if (event.name === undefined) return undefined;
 
-  const changed = event.name === "" ? plan.root : joinPath([plan.root, event.name]);
-
-  const relative =
-    changed === plan.base
-      ? ""
-      : S.startsWith(`${plan.base}/`)(changed)
-        ? S.slice(plan.base.length + 1)(changed)
-        : undefined;
+  const changed = event.name === "" ? plan.root : pathUnder(plan.root, event.name);
+  const relative = relativeTo(plan.base, changed);
 
   if (relative === undefined) return undefined;
 
@@ -354,23 +324,19 @@ const watchPathOf = (plan: WatchPlan, event: SandboxWatchEvent): string | undefi
 
   if (plan.match === "direct" && S.includes("/")(relative)) return undefined;
 
-  return watchExcluded(relative, plan.exclude) ? undefined : changed;
+  return isExcluded(relative, plan.exclude) ? undefined : changed;
 };
 
 const watchPlanFor = async (
   target: WatchTarget,
   base: string,
-  statEntry: (path: string, context: PiContext) => Promise<Result<SandboxEntry, FileError>>,
+  statFile: (path: string, context: PiContext) => Promise<Result<FileInfo, FileError>>,
   context: PiContext,
 ): Promise<Result<WatchPlan, FileError>> => {
-  const stat = await statEntry(base, context);
+  const stat = await statFile(base, context);
 
   if (stat.ok) {
-    const info = fileInfoOf(stat.value, base);
-
-    if (!info.ok) return info;
-
-    if (info.value.kind === "directory" || fileKindOf(stat.value.type) === "directory") {
+    if (stat.value.kind === "directory") {
       return ok({
         base,
         root: base,
@@ -396,15 +362,10 @@ const watchPlanFor = async (
   let ancestor = dirnameOf(base);
 
   for (;;) {
-    const parentStat = await statEntry(ancestor, context);
+    const parentStat = await statFile(ancestor, context);
 
     if (parentStat.ok) {
-      const info = fileInfoOf(parentStat.value, ancestor);
-
-      if (!info.ok) return info;
-
-      if (info.value.kind === "directory" || fileKindOf(parentStat.value.type) === "directory")
-        break;
+      if (parentStat.value.kind === "directory") break;
     } else if (parentStat.error.code !== "not_found") {
       return parentStat;
     }
@@ -425,31 +386,20 @@ const watchPlanFor = async (
   });
 };
 
-const startOptionsOf = (cwd: string, options: ShellExecOptions | undefined): SandboxStartOptions =>
-  options?.env === undefined ? { cwd } : { cwd, env: options.env };
-
-type RunExit = <A, E>(
-  effect: Effect.Effect<A, E, RuntimeContext>,
-  options?: Effect.RunOptions,
-) => Promise<Exit.Exit<A, E>>;
-
-type RunFork = <A, E>(effect: Effect.Effect<A, E, RuntimeContext>) => Fiber.Fiber<A, E>;
+/** The open E2B handles a sandbox environment's provider uses. */
+type SandboxFork = <A, E>(effect: Effect.Effect<A, E, RuntimeContext>) => Fiber.Fiber<A, E>;
 
 /**
- * Build the conversation's `ExecutionEnv` on an open sandbox.
- *
- * `cwd` stays a mutable property, as `ExecutionEnv` allows, so a tool that
- * changes it is seen by every later path in this environment.
+ * The E2B provider for the shared `ExecutionEnv`: file primitives over
+ * `sandbox.files`, the native watch stream with its polling fallback, and one
+ * process start.
  */
-const makeEnv = (
+const providerOf = (
   sandbox: SandboxHandle,
-  settings: { readonly home: string; readonly cwd: string },
-  run: RunExit,
-  fork: RunFork,
-): ExecutionEnv => {
-  const home = settings.home;
-  const tempPaths = new Set<string>();
-
+  home: string,
+  run: SandboxRunExit<RuntimeContext>,
+  fork: SandboxFork,
+): SandboxEnvironmentProvider => {
   const file = async <A>(
     effect: Effect.Effect<A, SandboxFailure, RuntimeContext>,
     path: string,
@@ -463,47 +413,28 @@ const makeEnv = (
 
     return Exit.isSuccess(exit)
       ? ok(exit.value)
-      : err(fileErrorOf(exit.cause, path, context.abortSignal?.aborted === true));
-  };
-
-  const statEntry = (path: string, context: PiContext) =>
-    file(sandbox.files.stat(path), path, context);
-
-  const resolve = (path: string): string =>
-    resolvePath(path, { home, cwd: env.cwd, mode: "rooted" });
-
-  const readText = async (path: string, context: PiContext): Promise<Result<string, FileError>> => {
-    const resolved = resolve(path);
-    const bytes = await file(sandbox.files.read(resolved), resolved, context);
-
-    return bytes.ok ? ok(decodeText(bytes.value)) : bytes;
-  };
-
-  const readBytes = (path: string, context: PiContext): Promise<Result<Uint8Array, FileError>> => {
-    const resolved = resolve(path);
-
-    return file(sandbox.files.read(resolved), resolved, context);
+      : err(fileErrorOf(exit.cause, path, isAborted(context)));
   };
 
   const statFile = async (
     path: string,
     context: PiContext,
   ): Promise<Result<FileInfo, FileError>> => {
-    const resolved = resolve(path);
-    const stat = await statEntry(resolved, context);
+    const stat = await file(sandbox.files.stat(path), path, context);
 
-    return stat.ok ? fileInfoOf(stat.value, resolved) : stat;
+    return stat.ok ? fileInfoOf(stat.value, path) : stat;
   };
 
   const list = async (
     path: string,
     context: PiContext,
   ): Promise<Result<ReadonlyArray<FileInfo>, FileError>> => {
-    const resolved = resolve(path);
-    const listed = await file(sandbox.files.list(resolved, { depth: 1 }), resolved, context);
+    const listed = await file(sandbox.files.list(path, { depth: 1 }), path, context);
 
     if (!listed.ok) return listed;
 
+    // An entry kind pi-durable cannot represent is skipped rather than failing
+    // the whole listing; E2B's `FILE_TYPE_*` can name kinds beyond file/dir/link.
     return ok(
       Arr.flatMap(listed.value, (entry) => {
         const info = fileInfoOf(entry, entry.path);
@@ -513,669 +444,275 @@ const makeEnv = (
     );
   };
 
-  const writeContent = (
-    path: string,
-    content: string | Uint8Array,
-    context: PiContext,
-  ): Promise<Result<void, FileError>> => {
-    const resolved = resolve(path);
+  const readBytes = (path: string, context: PiContext) =>
+    file(sandbox.files.read(path), path, context);
 
-    return file(sandbox.files.write(resolved, content), resolved, context);
-  };
+  const writeBytes = (path: string, content: Uint8Array, context: PiContext) =>
+    file(sandbox.files.write(path, content), path, context);
 
-  const createTempDir = async (
-    prefix: string | undefined,
+  const filesExists = sandbox.files.exists;
+
+  const exists =
+    filesExists === undefined
+      ? undefined
+      : (path: string, context: PiContext) => file(filesExists(path), path, context);
+
+  const tempDir = async (
+    prefix: string,
     context: PiContext,
   ): Promise<Result<string, FileError>> => {
-    if (prefix !== undefined && S.includes("/")(prefix)) {
-      return err(
-        new FileError(
-          "invalid",
-          "A sandbox temp name cannot contain a path separator; files live under /tmp",
-          TEMP_ROOT,
+    const path = joinPath([TEMP_ROOT, `${prefix}${uniqueName()}`]);
+    const made = await file(sandbox.files.makeDir(path), path, context);
+
+    return made.ok ? ok(path) : err(made.error);
+  };
+
+  const tempFile = async (
+    prefix: string,
+    suffix: string,
+    context: PiContext,
+  ): Promise<Result<string, FileError>> => {
+    const path = joinPath([TEMP_ROOT, `${prefix}${uniqueName()}${suffix}`]);
+    const written = await file(sandbox.files.write(path, ""), path, context);
+
+    return written.ok ? ok(path) : err(written.error);
+  };
+
+  const watch = async (
+    targets: ReadonlyArray<WatchTarget>,
+    onChange: (change: FileChange) => void,
+    context: PiContext,
+  ): Promise<Result<FileWatcher, FileError>> => {
+    const stats = await Promise.all(Arr.map(targets, (target) => statFile(target.path, context)));
+
+    for (const stat of stats) {
+      if (!stat.ok && stat.error.code !== "not_found") return stat;
+    }
+
+    if (Arr.some(stats, (stat) => stat.ok && stat.value.kind === "symlink")) {
+      return pollWatcherOf({ stat: statFile, list, read: readBytes }, targets, onChange, context);
+    }
+
+    const plans: WatchPlan[] = [];
+
+    for (const target of targets) {
+      const plan = await watchPlanFor(target, target.path, statFile, context);
+
+      if (!plan.ok) return plan;
+
+      plans.push(plan.value);
+    }
+
+    const base = plans[0]?.base ?? "/";
+    const started = Arr.map(plans, () => Deferred.makeUnsafe<void, FileError>());
+    let active = true;
+    let ready = false;
+    let stopped: FileError | undefined;
+    let fibers: ReadonlyArray<Fiber.Fiber<void, never>> = [];
+
+    const halt = async () => {
+      active = false;
+
+      await run(Fiber.interruptAll(fibers));
+    };
+
+    const reach = (index: number, outcome: Effect.Effect<void, FileError>) => {
+      const deferred = started[index];
+
+      if (deferred !== undefined) Deferred.doneUnsafe(deferred, outcome);
+    };
+
+    const stop = (error: FileError) => {
+      if (!active) return;
+
+      active = false;
+      stopped = error;
+
+      if (ready) {
+        try {
+          onChange({ kind: "failed", error });
+        } catch {
+          // A callback that threw on a path cannot be handed the failure that stopped it.
+        }
+      }
+
+      void halt();
+    };
+
+    const notify = (change: FileChange, plan: WatchPlan) => {
+      if (!active) return;
+
+      try {
+        onChange(change);
+      } catch (error) {
+        stop(new FileError("unknown", toError(error).message, plan.base));
+      }
+    };
+
+    fibers = Arr.map(plans, (plan, index) =>
+      fork(
+        sandbox.files.watch(plan.root, { recursive: plan.recursive }).pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              reach(index, Effect.void);
+
+              if (!active || !Predicate.isTagged(event, "Filesystem")) return;
+
+              const changed = watchPathOf(plan, event);
+
+              if (changed === undefined) return;
+
+              notify({ kind: "paths", paths: [changed] }, plan);
+            }),
+          ),
+          Effect.match({
+            onFailure: (failure) => {
+              const error = new FileError(fileCodeOf(failure), messageOf(failure), plan.base);
+
+              reach(index, Effect.fail(error));
+              stop(error);
+            },
+            onSuccess: () => {
+              const error = new FileError(
+                "unknown",
+                "The E2B watch stream ended; the sandbox no longer reports file changes",
+                plan.base,
+              );
+
+              reach(index, Effect.fail(error));
+              stop(error);
+            },
+          }),
         ),
+      ),
+    );
+
+    if (!active) void halt();
+
+    const startup = await run(
+      Effect.forEach(started, (deferred) => Deferred.await(deferred), {
+        concurrency: Math.max(plans.length, 1),
+      }),
+      { signal: context.abortSignal },
+    );
+
+    if (Exit.isFailure(startup)) {
+      void halt();
+
+      const failure = Option.getOrUndefined(startup.cause.pipe(failureOf<FileError>));
+
+      if (failure !== undefined) return err(failure);
+
+      return err(
+        isAborted(context)
+          ? new FileError("aborted", "aborted", base)
+          : new FileError("unknown", "The watch stream failed before it started", base),
       );
     }
 
-    const path = joinPath([TEMP_ROOT, `${prefix ?? "tmp-"}${uniqueName()}`]);
-    const created = await file(sandbox.files.makeDir(path), path, context);
-
-    if (created.ok) tempPaths.add(path);
-
-    return created.ok ? ok(path) : err(created.error);
-  };
-
-  const createOutputFile = (context: PiContext): Promise<Result<string, FileError>> =>
-    createTempDir("pi-output-", context).then((dir) => {
-      if (!dir.ok) return dir;
-
-      const path = joinPath([dir.value, uniqueName()]);
-
-      return file(sandbox.files.write(path, ""), path, context).then((written) => {
-        if (written.ok) tempPaths.add(path);
-
-        return written.ok ? ok(path) : err(written.error);
-      });
-    });
-
-  const openTextLineReader = async (
-    path: string,
-    context: PiContext,
-  ): Promise<Result<TextLineReader, FileError>> => {
-    const read = await readText(path, context);
-
-    return read.ok ? ok(textLineReaderOf(read.value, resolve(path))) : err(read.error);
-  };
-
-  type FinishedOutput = ReturnType<OutputTap["finish"]>;
-
-  const spillOutput = (
-    output: FinishedOutput,
-    options: ShellExecOptions | undefined,
-    context: PiContext,
-  ): Promise<Result<Option.Option<string>, ExecutionError>> =>
-    spillOf({
-      files: { create: createOutputFile, write: writeContent },
-      output: output.raw,
-      bytes: output.bytes,
-      lines: output.lines,
-      spill: options?.spill,
-      context,
-    });
-
-  const completed = async (
-    result: SandboxExecResult,
-    output: FinishedOutput,
-    options: ShellExecOptions | undefined,
-    context: PiContext,
-  ): Promise<Result<ShellExecResult, ExecutionError>> => {
-    if (output.callback.failed) {
-      return err(output.callback.error ?? new ExecutionError("callback_error", "onOutput failed"));
+    if (!active) {
+      return err(
+        stopped ?? new FileError("unknown", "The watch stream failed before it started", base),
+      );
     }
+
+    ready = true;
+
+    return ok({ mode: "native", stop: halt });
+  };
+
+  const runCommand = async (
+    command: SandboxCommand,
+    settings: {
+      readonly cwd: string;
+      readonly env?: Readonly<Record<string, string>> | undefined;
+      readonly timeout?: number | undefined;
+      readonly onChunk: (chunk: SandboxEnvOutput) => void;
+    },
+    context: PiContext,
+  ): Promise<Result<{ readonly exitCode: number }, ExecutionError>> => {
+    const duration =
+      settings.timeout === undefined ? undefined : Duration.seconds(settings.timeout);
+
+    const exit = await run(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const child = yield* sandbox.start(command, startOptionsOf(settings.cwd, settings.env));
+          let exited = false;
+
+          yield* Effect.addFinalizer(() =>
+            exited ? Effect.void : child.kill("SIGKILL").pipe(Effect.ignore),
+          );
+
+          const body = Effect.gen(function* () {
+            yield* child.output.pipe(
+              Stream.runForEach((chunk) => Effect.sync(() => settings.onChunk(chunk))),
+            );
+
+            const settled = yield* child.wait;
+            exited = true;
+
+            return settled;
+          });
+
+          return yield* duration === undefined
+            ? Effect.asSome(body)
+            : body.pipe(Effect.timeoutOption(duration));
+        }),
+      ),
+      { signal: context.abortSignal },
+    );
+
+    if (Exit.isFailure(exit)) return err(executionErrorOf(exit.cause, context));
+
+    if (Option.isNone(exit.value)) {
+      return err(new ExecutionError("timeout", `timeout:${String(settings.timeout)}`));
+    }
+
+    const result = exit.value.value;
 
     if (result.error !== undefined && result.error !== "") {
       return err(new ExecutionError("spawn_error", result.error));
     }
 
-    if (options?.spill === undefined || !output.spilled) {
-      return ok({ exitCode: result.exitCode });
-    }
-
-    const spilled = await spillOutput(output, options, context);
-
-    if (!spilled.ok) return spilled;
-
-    return ok(
-      Option.isNone(spilled.value)
-        ? { exitCode: result.exitCode }
-        : { exitCode: result.exitCode, spillPath: spilled.value.value },
-    );
+    return ok({ exitCode: result.exitCode });
   };
 
-  const preserve = async (
-    failure: ExecutionError,
-    output: FinishedOutput,
-    options: ShellExecOptions | undefined,
-    context: PiContext,
-  ): Promise<Result<never, ExecutionError>> => {
-    if (options?.spill === undefined || !output.spilled) return err(failure);
-
-    const spilled = await spillOutput(output, options, withoutAbortSignal(context));
-
-    if (spilled.ok && Option.isSome(spilled.value)) failure.spillPath = spilled.value.value;
-
-    return err(failure);
-  };
-
-  const env: ExecutionEnv = {
+  const provider: SandboxEnvironmentProvider = {
     id: `e2b:${sandbox.sandboxId}`,
-    cwd: settings.cwd,
-
-    absolutePath: async (path, context) => {
-      const aborted = abortedResult<string>(context, path);
-
-      return aborted ?? ok(resolve(path));
-    },
-
-    joinPath: async (parts, context) => {
-      const aborted = abortedResult<string>(context, Arr.join("/")(parts));
-
-      return aborted ?? ok(joinPath(parts));
-    },
-
-    readTextFile: readText,
-
-    openTextLineReader,
-
-    readTextLines: (path, options, context) =>
-      readLines(() => openTextLineReader(path, context), options?.maxLines, context),
-
-    readBinaryFile: async (path, context) => {
-      const resolved = resolve(path);
-
-      return file(sandbox.files.read(resolved), resolved, context);
-    },
-
-    openBinaryReader: async (path, options, context) => {
-      const resolved = resolve(path);
-      const stat = await file(sandbox.files.stat(resolved), resolved, context);
-
-      if (!stat.ok) return stat;
-
-      if (options?.noFollow === true && stat.value.isSymlink) {
-        return err(new FileError("invalid", "Refusing to follow a symbolic link", resolved));
-      }
-
-      const info = fileInfoOf(stat.value, resolved);
-
-      if (!info.ok) return info;
-
-      if (fileKindOf(stat.value.type) === "directory") {
-        return directoryError("read", resolved);
-      }
-
-      if (fileKindOf(stat.value.type) !== "file" && stat.value.isSymlink !== true) {
-        return err(new FileError("invalid", "Not a regular file", resolved));
-      }
-
-      const bytes = await file(sandbox.files.read(resolved), resolved, context);
-
-      return bytes.ok ? ok(binaryReaderOf(bytes.value, { ...info.value, kind: "file" })) : bytes;
-    },
-
-    writeFile: writeContent,
-
-    appendFile: async (path, content, context) => {
-      const resolved = resolve(path);
-      const existing = await file(sandbox.files.read(resolved), resolved, context);
-
-      if (!existing.ok && existing.error.code !== "not_found") return existing;
-
-      const prefix = existing.ok ? existing.value : new Uint8Array();
-
-      return file(
-        sandbox.files.write(resolved, concatBytes([prefix, bytesOf(content)])),
-        resolved,
-        context,
-      );
-    },
-
-    truncateFile: async (path, size, context) => {
-      const resolved = resolve(path);
-
-      if (!Number.isSafeInteger(size) || size < 0) {
-        return err(
-          new FileError("invalid", "File size must be a non-negative safe integer", resolved),
-        );
-      }
-
-      const existing = await file(sandbox.files.read(resolved), resolved, context);
-
-      if (!existing.ok) return existing;
-
-      return file(
-        sandbox.files.write(resolved, resizeBytes(existing.value, size)),
-        resolved,
-        context,
-      );
-    },
-
-    flushFile: async (path, context) => {
-      const resolved = resolve(path);
-      const stat = await file(sandbox.files.stat(resolved), resolved, context);
-
-      if (!stat.ok) return stat;
-
-      return err(
-        new FileError(
-          "not_supported",
-          "E2B commits each write through envd and exposes no fsync, so a flush has nothing to wait for",
-          resolved,
-        ),
-      );
-    },
-
-    renameFile: async (sourcePath, destinationPath, context) => {
-      const source = resolve(sourcePath);
-      const destination = resolve(destinationPath);
+    platform: "E2B",
+    unsupportedInheritEnv:
+      "E2B runs every command in the sandbox's own environment and cannot drop it; pass the complete `env` with `inheritEnv` unset",
+    resolve: (path, cwd) => resolvePath(path, { home, cwd, mode: "rooted" }),
+    readBytes,
+    writeBytes,
+    statFile,
+    list,
+    remove: (path, _recursive, context) => file(sandbox.files.remove(path), path, context),
+    makeDir: (path, context) => file(sandbox.files.makeDir(path), path, context),
+    move: async (source, destination, context) => {
       const moved = await file(sandbox.files.move(source, destination), destination, context);
 
-      return moved.ok ? ok(undefined) : err(moved.error);
+      return moved.ok ? ok(undefined) : moved;
     },
-
-    fileInfo: async (path, context) => {
-      const resolved = resolve(path);
-      const stat = await file(sandbox.files.stat(resolved), resolved, context);
-
-      return stat.ok ? fileInfoOf(stat.value, resolved) : stat;
-    },
-
-    listDir: async (path, context) => {
-      const listed = await list(path, context);
-
-      return listed.ok ? ok([...listed.value]) : listed;
-    },
-
-    listFiles: (path, options, context) =>
-      listFilesOf(
-        {
-          list,
-          readText,
-          stat: statFile,
-          exists: async (target, callContext) => {
-            const info = await statFile(target, callContext);
-
-            return info.ok
-              ? ok(true)
-              : info.error.code === "not_found"
-                ? ok(false)
-                : err(info.error);
-          },
-        },
-        resolve(path),
-        options,
-        context,
-      ),
-
-    openDirReader: async (path, context) => {
-      const resolved = resolve(path);
-      const stat = await file(sandbox.files.stat(resolved), resolved, context);
-
-      if (!stat.ok) return stat;
-
-      const info = fileInfoOf(stat.value, resolved);
-
-      if (!info.ok) return info;
-
-      if (fileKindOf(stat.value.type) !== "directory") {
-        return err(new FileError("not_directory", "Not a directory", resolved));
-      }
-
-      const listed = await list(resolved, context);
-
-      if (!listed.ok) return listed;
-
-      return ok(
-        dirReaderOf(listed.value, resolved, async (entry, callContext) => {
-          const updated = await file(sandbox.files.stat(entry.path), entry.path, callContext);
-
-          return updated.ok ? fileInfoOf(updated.value, entry.path) : updated;
-        }),
-      );
-    },
-
-    watch: async (targets, onChange, context) => {
-      const aborted = abortedResult<FileWatcher>(
-        context,
-        targets[0] === undefined ? undefined : resolve(targets[0].path),
-      );
-
-      if (aborted !== undefined) return aborted;
-
-      const resolvedTargets = Arr.map(targets, (target) => ({
-        ...target,
-        path: resolve(target.path),
-      }));
-
-      const stats = await Promise.all(
-        Arr.map(resolvedTargets, (target) => statEntry(target.path, context)),
-      );
-
-      for (const stat of stats) {
-        if (!stat.ok && stat.error.code !== "not_found") return stat;
-      }
-
-      if (Arr.some(stats, (stat) => stat.ok && stat.value.isSymlink)) {
-        return pollWatcherOf(
-          { stat: statFile, list, read: readBytes },
-          resolvedTargets,
-          onChange,
-          context,
-        );
-      }
-
-      const plans: WatchPlan[] = [];
-
-      for (const target of targets) {
-        const plan = await watchPlanFor(target, resolve(target.path), statEntry, context);
-
-        if (!plan.ok) return plan;
-
-        plans.push(plan.value);
-      }
-
-      const base = plans[0]?.base ?? "/";
-      const started = Arr.map(plans, () => Deferred.makeUnsafe<void, FileError>());
-      let active = true;
-      let ready = false;
-      let stopped: FileError | undefined;
-      let fibers: ReadonlyArray<Fiber.Fiber<void, never>> = [];
-
-      const halt = async () => {
-        active = false;
-
-        await run(Fiber.interruptAll(fibers));
-      };
-
-      const reach = (index: number, outcome: Effect.Effect<void, FileError>) => {
-        const deferred = started[index];
-
-        if (deferred !== undefined) Deferred.doneUnsafe(deferred, outcome);
-      };
-
-      const stop = (error: FileError) => {
-        if (!active) return;
-
-        active = false;
-        stopped = error;
-
-        if (ready) {
-          try {
-            onChange({ kind: "failed", error });
-          } catch {
-            // A callback that threw on a path cannot be handed the failure that stopped it.
-          }
-        }
-
-        void halt();
-      };
-
-      const notify = (change: FileChange, plan: WatchPlan) => {
-        if (!active) return;
-
-        try {
-          onChange(change);
-        } catch (error) {
-          stop(new FileError("unknown", toError(error).message, plan.base));
-        }
-      };
-
-      fibers = Arr.map(plans, (plan, index) =>
-        fork(
-          sandbox.files.watch(plan.root, { recursive: plan.recursive }).pipe(
-            Stream.runForEach((event) =>
-              Effect.sync(() => {
-                reach(index, Effect.void);
-
-                if (!active || !Predicate.isTagged(event, "Filesystem")) return;
-
-                const changed = watchPathOf(plan, event);
-
-                if (changed === undefined) return;
-
-                notify({ kind: "paths", paths: [changed] }, plan);
-              }),
-            ),
-            Effect.match({
-              onFailure: (failure) => {
-                const error = new FileError(fileCodeOf(failure), messageOf(failure), plan.base);
-
-                reach(index, Effect.fail(error));
-                stop(error);
-              },
-              onSuccess: () => {
-                const error = new FileError(
-                  "unknown",
-                  "The E2B watch stream ended; the sandbox no longer reports file changes",
-                  plan.base,
-                );
-
-                reach(index, Effect.fail(error));
-                stop(error);
-              },
-            }),
-          ),
-        ),
-      );
-
-      if (!active) void halt();
-
-      const startup = await run(
-        Effect.forEach(started, (deferred) => Deferred.await(deferred), {
-          concurrency: Math.max(plans.length, 1),
-        }),
-        { signal: context.abortSignal },
-      );
-
-      if (Exit.isFailure(startup)) {
-        void halt();
-
-        const failure = failureOf<FileError>(startup.cause);
-
-        if (failure !== undefined) return err(failure);
-
-        return err(
-          context.abortSignal?.aborted === true
-            ? new FileError("aborted", "aborted", base)
-            : new FileError("unknown", "The watch stream failed before it started", base),
-        );
-      }
-
-      if (!active) {
-        return err(
-          stopped ?? new FileError("unknown", "The watch stream failed before it started", base),
-        );
-      }
-
-      ready = true;
-
-      return ok({ mode: "native", stop: halt });
-    },
-
-    canonicalPath: async (path, context) => {
-      const aborted = abortedResult<string>(context, path);
-
-      if (aborted !== undefined) return aborted;
-
-      return err(
-        new FileError(
-          "not_supported",
-          "E2B resolves symbolic links inside the sandbox and exposes no realpath call",
-          resolve(path),
-        ),
-      );
-    },
-
-    exists: async (path, context) => {
-      const resolved = resolve(path);
-      const stat = await file(sandbox.files.stat(resolved), resolved, context);
-
-      if (stat.ok) return ok(true);
-
-      return stat.error.code === "not_found" ? ok(false) : err(stat.error);
-    },
-
-    createDir: async (path, options, context) => {
-      const resolved = resolve(path);
-
-      if (options?.recursive === false) {
-        const existing = await file(sandbox.files.stat(resolved), resolved, context);
-
-        if (existing.ok) {
-          return err(new FileError("invalid", "EEXIST: file already exists", resolved));
-        }
-
-        if (existing.error.code !== "not_found") return existing;
-
-        const parent = dirnameOf(resolved);
-        const stat = await file(sandbox.files.stat(parent), parent, context);
-
-        if (!stat.ok) {
-          return stat.error.code === "not_found"
-            ? err(
-                new FileError("not_found", `Parent directory does not exist: ${parent}`, resolved),
-              )
-            : err(stat.error);
-        }
-
-        const parentInfo = fileInfoOf(stat.value, parent);
-
-        if (!parentInfo.ok) return parentInfo;
-
-        if (fileKindOf(stat.value.type) !== "directory") {
-          return err(new FileError("not_directory", "ENOTDIR: not a directory", parent));
-        }
-      }
-
-      return file(sandbox.files.makeDir(resolved), resolved, context);
-    },
-
-    remove: async (path, options, context) => {
-      const resolved = resolve(path);
-      const stat = await file(sandbox.files.stat(resolved), resolved, context);
-
-      if (!stat.ok) {
-        return options?.force === true && stat.error.code === "not_found"
-          ? ok(undefined)
-          : err(stat.error);
-      }
-
-      const info = fileInfoOf(stat.value, resolved);
-
-      if (!info.ok) return info;
-
-      if (info.value.kind === "directory" && options?.recursive !== true) {
-        return err(
-          new FileError("is_directory", "Cannot remove a directory without `recursive`", resolved),
-        );
-      }
-
-      return file(sandbox.files.remove(resolved), resolved, context);
-    },
-
-    createTempDir,
-
-    createTempFile: async (options, context) => {
-      const suffix = options?.suffix;
-
-      if (suffix !== undefined && S.includes("/")(suffix)) {
-        return err(
-          new FileError(
-            "invalid",
-            "A sandbox temp suffix cannot contain a path separator",
-            TEMP_ROOT,
-          ),
-        );
-      }
-
-      const dir = await createTempDir(options?.prefix ?? "tmp-", context);
-
-      if (!dir.ok) return dir;
-
-      const path = joinPath([
-        dir.value,
-        `${options?.prefix ?? ""}${uniqueName()}${options?.suffix ?? ""}`,
-      ]);
-
-      const written = await file(sandbox.files.write(path, ""), path, context);
-
-      if (written.ok) tempPaths.add(path);
-
-      return written.ok ? ok(path) : err(written.error);
-    },
-
-    cleanup: async (context) => {
-      const cleanupContext = withoutAbortSignal(context);
-
-      const paths = Arr.sortWith(
-        Arr.fromIterable(tempPaths),
-        (path: string) => -path.length,
-        Order.Number,
-      );
-
-      for (const path of paths) {
-        await file(sandbox.files.remove(path), path, cleanupContext);
-      }
-
-      tempPaths.clear();
-    },
-
-    exec: async (command, options, context) => {
-      if (context.abortSignal?.aborted === true) {
-        return err(new ExecutionError("aborted", "aborted"));
-      }
-
-      if (options?.inheritEnv === false) {
-        return err(
-          new ExecutionError(
-            "spawn_error",
-            "E2B runs every command in the sandbox's own environment and cannot drop it; pass the complete `env` with `inheritEnv` unset",
-          ),
-        );
-      }
-
-      const timeout = timeoutSecondsOf(options?.timeout);
-
-      if (!timeout.ok) return timeout;
-
-      const duration = timeout.value === undefined ? undefined : Duration.seconds(timeout.value);
-
-      const runnable = commandOf(command);
-
-      if (!runnable.ok) return runnable;
-
-      const cwd = options?.cwd === undefined ? env.cwd : resolve(options.cwd);
-      const tap = outputTapOf(context, options);
-
-      const exit = await run(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const child = yield* sandbox.start(runnable.value, startOptionsOf(cwd, options));
-            let exited = false;
-
-            yield* Effect.addFinalizer(() =>
-              exited ? Effect.void : child.kill("SIGKILL").pipe(Effect.ignore),
-            );
-
-            const body = Effect.gen(function* () {
-              yield* child.output.pipe(
-                Stream.runForEach((chunk) => Effect.sync(() => tap.push(chunk))),
-              );
-
-              const settled = yield* child.wait;
-              exited = true;
-
-              return settled;
-            });
-
-            return yield* duration === undefined
-              ? Effect.asSome(body)
-              : body.pipe(Effect.timeoutOption(duration));
-          }),
-        ),
-        { signal: context.abortSignal },
-      );
-
-      const output = tap.finish();
-
-      if (Exit.isFailure(exit)) {
-        return await preserve(executionErrorOf(exit.cause, context), output, options, context);
-      }
-
-      if (Option.isNone(exit.value)) {
-        return await preserve(
-          new ExecutionError("timeout", `timeout:${String(options?.timeout)}`),
-          output,
-          options,
-          context,
-        );
-      }
-
-      return completed(exit.value.value, output, options, context);
-    },
+    tempDir,
+    tempFile,
+    watch,
+    runCommand,
   };
 
-  return env;
+  return exists === undefined ? provider : { ...provider, exists };
 };
 
 const sandboxError = (what: string, fix: string, failure?: SandboxFailure): SandboxEnvError =>
-  SandboxEnvError.make({
-    message:
-      failure === undefined
-        ? `The conversation's E2B sandbox ${what}. The call was interrupted before E2B answered. Fix: ${fix}`
-        : `The conversation's E2B sandbox ${what}. E2B reported: ${messageOf(failure)}. Fix: ${fix}`,
-    cause: failure,
-  });
+  sandboxEnvError(
+    `The conversation's E2B sandbox ${what}`,
+    failure === undefined
+      ? "The call was interrupted before E2B answered."
+      : `E2B reported: ${messageOf(failure)}.`,
+    fix,
+    failure,
+  );
 
 /**
  * The conversation's environment, built on one E2B sandbox per conversation.
@@ -1196,8 +733,8 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
   options: SandboxEnvOptions = {},
 ): Effect.fn.Return<SandboxEnv, SandboxEnvError, RuntimeContext> {
   const services = yield* Effect.context<RuntimeContext>();
-  const run: RunExit = Effect.runPromiseExitWith(services);
-  const fork: RunFork = Effect.runForkWith(services);
+  const run: SandboxRunExit<RuntimeContext> = Effect.runPromiseExitWith(services);
+  const fork: SandboxFork = Effect.runForkWith(services);
   const home = options.home ?? DEFAULT_HOME;
   const create = options.create ?? {};
 
@@ -1218,7 +755,7 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
 
     if (Exit.isSuccess(exit)) return exit.value;
 
-    throw sandboxError(what, fix, failureOf(exit.cause));
+    throw sandboxError(what, fix, Option.getOrUndefined(exit.cause.pipe(failureOf)));
   };
 
   const open = async (
@@ -1253,29 +790,7 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
     );
   };
 
-  const opened = new Map<ConversationId, Promise<SandboxHandle>>();
-
-  const sandboxFor = (
-    conversationId: ConversationId,
-    context: PiContext,
-  ): Promise<SandboxHandle> => {
-    const pending = opened.get(conversationId);
-
-    if (pending !== undefined) return pending;
-
-    const opening = open(conversationId, context).then(
-      (sandbox) => sandbox,
-      (error: Error) => {
-        // A failed lookup must not poison the conversation's memo: the next use retries.
-        opened.delete(conversationId);
-        throw error;
-      },
-    );
-
-    opened.set(conversationId, opening);
-
-    return opening;
-  };
+  const sandboxFor = memoizeOpen(open);
 
   return async (target, context) => {
     const sandbox = await sandboxFor(target.conversationId, context);
@@ -1286,6 +801,6 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
       mode: "rooted",
     });
 
-    return makeEnv(sandbox, { home, cwd }, run, fork);
+    return sandboxEnvironmentOf(providerOf(sandbox, home, run, fork), { cwd });
   };
 });

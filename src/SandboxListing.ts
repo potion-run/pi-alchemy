@@ -16,7 +16,7 @@ import {
   type Result,
 } from "@earendil-works/pi-durable/env";
 import { parseIgnoreRules, type IgnoreRules } from "alchemy/Util/Ignore";
-import { abortedResult, dirnameOf, normalizePath } from "./SandboxEnv.ts";
+import { abortedResult, dirnameOf, nameOf, pathUnder } from "./SandboxEnv.ts";
 
 /**
  * `ExecutionEnv.listFiles` over the one-level directory listing a sandbox
@@ -99,15 +99,6 @@ const childOf = (parent: string, name: string): string => {
   if (parent.endsWith("/")) return `${parent}${name}`;
 
   return `${parent}/${name}`;
-};
-
-const under = (root: string, relative: string): string =>
-  relative === "" ? root : normalizePath(`${root}/${relative}`, "rooted");
-
-const nameOf = (path: string): string => {
-  const index = path.lastIndexOf("/");
-
-  return index === -1 ? path : path.slice(index + 1);
 };
 
 const bounded = (
@@ -318,7 +309,7 @@ const scopesOf = async (
   }
 
   for (let index = 0; index < segments.length; index++) {
-    const directory = under(repo, segments.slice(0, index).join("/"));
+    const directory = pathUnder(repo, segments.slice(0, index).join("/"));
 
     const content = await ignoreFileOf(source, childOf(directory, IGNORE_FILE), context);
 
