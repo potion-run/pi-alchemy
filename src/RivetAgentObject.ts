@@ -9,7 +9,6 @@ import type { SessionEnd } from "@earendil-works/pi-durable";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
-import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Layer from "effect/Layer";
 import { configForDefinition, type AgentDefinition } from "./Agent.ts";
 import type { AgentConfig } from "./AgentHost.ts";
@@ -94,13 +93,9 @@ type RivetSocketFailure = Parameters<NonNullable<RivetActorHandlers["webSocketEr
  * server answers pings.
  */
 export const rivetAgentSockets = (state: DurableObjectState["Service"]): AgentLiveSockets => ({
-  accept: (tags) =>
-    Effect.gen(function* () {
-      const [response, socket] = yield* upgrade({ tags });
-      const context = yield* Effect.context<never>();
-
-      return [HttpServerResponse.toWeb(response, { context }), socket] as const;
-    }),
+  // The gateway's upgrade is alchemy's `HttpServerResponse`, the same type the
+  // object core returns, so it reaches the actor's fetch without a conversion.
+  accept: (tags) => upgrade({ tags }),
   all: (tag) => state.getWebSockets(tag),
   waitUntil: (effect) => state.waitUntil(effect),
 });
@@ -159,7 +154,7 @@ export const RivetAgentObject = <Methods extends Record<string, unknown> = {}>(
           // runtime answers with a 500; it is not an agent failure.
           const web = yield* Effect.orDie(HttpServerRequest.toWeb(request));
 
-          return yield* Effect.map(core.fetch(web), HttpServerResponse.fromWeb);
+          return yield* core.fetch(web);
         }),
         alarm: () => Effect.orDie(core.alarm),
         webSocketMessage: (socket: WebSocket, message: string | Uint8Array) =>

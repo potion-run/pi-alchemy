@@ -8,12 +8,14 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as Agent from "../src/Agent.ts";
 import { AgentApi } from "../src/AgentApi.ts";
+import type { AgentObjectCore } from "../src/AgentObject.ts";
 import { agentWebSocketClient } from "../src/AgentWebSocket.ts";
 import { MemoryAgentObject, memoryAgentSockets } from "../src/MemoryAgentObject.ts";
 
@@ -27,16 +29,20 @@ const LIVE_PATH = "/api/agent/live";
 
 /** Routes the typed client's requests into the object's own fetch, so the object's route is what runs. */
 const objectClient = (
-  fetch: (request: Request) => Effect.Effect<Response>,
+  fetch: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>,
 ): HttpClient.HttpClient =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
       const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
       const response = yield* fetch(web);
 
-      return HttpClientResponse.fromWeb(request, response);
+      return HttpClientResponse.fromWeb(request, HttpServerResponse.toWeb(response));
     }),
   );
+
+/** The core returns `HttpServerResponse`; read it as the web response a platform edge returns. */
+const fetchWeb = (core: AgentObjectCore, request: Request) =>
+  Effect.map(core.fetch(request), HttpServerResponse.toWeb);
 
 const upgradeRequest = () =>
   new Request(`https://agent.test${LIVE_PATH}`, { headers: { Upgrade: "websocket" } });
@@ -60,13 +66,13 @@ describe("MemoryAgentObject", () => {
 
           expect(listed.items).toStrictEqual([]);
 
-          const app = yield* core.fetch(new Request("https://agent.test/health"));
+          const app = yield* fetchWeb(core, new Request("https://agent.test/health"));
           const body = yield* Effect.promise(() => app.json());
 
           expect(body).toStrictEqual({ path: "/health" });
 
           const bare = yield* MemoryAgentObject(Assistant, { api: { path: API_PATH } });
-          const missing = yield* bare.fetch(new Request("https://agent.test/nowhere"));
+          const missing = yield* fetchWeb(bare, new Request("https://agent.test/nowhere"));
 
           expect(missing.status).toBe(404);
         }),
@@ -83,7 +89,7 @@ describe("MemoryAgentObject", () => {
           live: { path: LIVE_PATH },
         });
 
-        const response = yield* core.fetch(upgradeRequest());
+        const response = yield* fetchWeb(core, upgradeRequest());
 
         expect(response.status).toBe(200);
 

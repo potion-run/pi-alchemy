@@ -10,7 +10,6 @@ import type {
 import { toHttpClient } from "@alchemy.run/cloudflare/Fetcher";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
-import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
 import { define as defineAgent, isAgentDefinition, type AgentDefinition } from "./Agent.ts";
@@ -222,36 +221,19 @@ const liveSocket = (socket: CloudflareAgentSocket): AgentLiveSocket =>
   socket.ws as unknown as AgentLiveSocket;
 
 /**
- * A web `Response` as alchemy's handler returns it. An upgrade is re-wrapped
- * around its `webSocket` field, because `HttpServerResponse.fromWeb` keeps the
- * status and headers but not the socket a runtime needs to switch protocols.
- */
-const responseOf = (response: Response): HttpServerResponse.HttpServerResponse => {
-  // SAFETY: workerd's `ResponseInit` and `Response` carry the `webSocket` field an upgrade needs; the DOM declarations this package compiles against do not.
-  const webSocket = (response as Response & { readonly webSocket: unknown }).webSocket;
-
-  if (webSocket === undefined || webSocket === null) {
-    return HttpServerResponse.fromWeb(response);
-  }
-
-  // SAFETY: a 101 response has no body, and `webSocket` is the accepted socket the runtime switches protocols on.
-  const upgrade = new Response(null, { status: 101, webSocket } as ResponseInit);
-
-  return HttpServerResponse.raw(upgrade, { status: 101 });
-};
-
-/**
  * The platform's view of the core, one handler per Durable Object event. The
  * app's socket hooks are not re-applied here: {@link agentObject} is their
- * single owner, so each app hook runs once per event.
+ * single owner, so each app hook runs once per event. The fetch handler is an
+ * `HttpEffect`, and the core returns `HttpServerResponse`, so a live upgrade's
+ * `101` reaches alchemy's bridge with its socket intact; the bridge converts it
+ * to a web `Response` once at the platform edge.
  */
 const handlersOf = (core: AgentObjectCore): CloudflareAgentHandlers => ({
   fetch: Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
-    const response = yield* core.fetch(web);
 
-    return responseOf(response);
+    return yield* core.fetch(web);
   }),
   alarm: () => core.alarm.pipe(Effect.orDie),
   webSocketMessage: (socket, message) => core.webSocketMessage(liveSocket(socket), message),

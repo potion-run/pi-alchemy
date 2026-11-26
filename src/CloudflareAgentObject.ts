@@ -4,6 +4,7 @@ import { reifyBoundConfigProvider } from "alchemy/Runtime";
 import type * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import { configForDefinition, type AgentDefinition } from "./Agent.ts";
@@ -248,8 +249,8 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
 
     fetch(request: Request): Promise<Response> {
       return this.#core.then((core) =>
-        // oxlint-disable-next-line enfect/effect-run-in-body -- a Durable Object's `fetch` is the platform boundary; workerd calls a promise handler.
-        Effect.runPromise(core.fetch(request)),
+        // oxlint-disable-next-line enfect/effect-run-in-body -- a Durable Object's `fetch` is the platform boundary; workerd calls a promise handler, and this is where the core's `HttpServerResponse` becomes the web `Response` workerd returns.
+        Effect.runPromise(Effect.map(core.fetch(request), HttpServerResponse.toWeb)),
       );
     }
 

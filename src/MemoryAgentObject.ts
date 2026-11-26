@@ -1,6 +1,7 @@
 /* oxlint-disable effecttsgo/unstable-api-usage -- the client end of an in-memory pair is a `Socket.WebSocketLike`, the exact structural socket `agentWebSocketClient` dials; effect is pinned exactly, so the adapter moves with it. */
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -160,7 +161,7 @@ interface Mailbox {
 
 /** One accepted pair: the response's client end, and the object's server end. */
 interface MemoryAgentPair {
-  readonly response: Response;
+  readonly response: HttpServerResponse.HttpServerResponse;
   readonly client: Socket.WebSocketLike;
   readonly socket: AgentLiveSocket;
 }
@@ -187,9 +188,10 @@ const makePair = (onFrame: (frame: MemoryAgentFrame) => void): MemoryAgentPair =
     },
   );
 
-  // A Node `Response` cannot carry the `101` workerd answers an upgrade with;
-  // the client end travels on the pair instead, where only a test reads it.
-  return { response: new Response(null, { status: 200 }), client, socket };
+  // Node cannot answer a `101` with a `webSocket`, so the pair carries the
+  // client end where only a test reads it; the object's own fetch answers a
+  // plain `200` so the route is reachable in-process.
+  return { response: HttpServerResponse.empty({ status: 200 }), client, socket };
 };
 
 /**

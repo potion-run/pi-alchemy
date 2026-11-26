@@ -1,6 +1,7 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import type * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
@@ -115,7 +116,13 @@ export interface AgentObjectOptions {
 export interface AgentObjectCore<R = never> {
   readonly session: AgentSession;
   readonly alarm: Effect.Effect<void, AgentObjectError, R>;
-  readonly fetch: (request: Request) => Effect.Effect<Response>;
+  /**
+   * The object's HTTP entry as an Effect response, the way alchemy's Durable
+   * Object handlers are: the platform converts it to a web `Response` once at
+   * its edge, so a live upgrade keeps the `101` and its socket across the
+   * boundary.
+   */
+  readonly fetch: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>;
   readonly webSocketMessage: (
     socket: AgentLiveSocket,
     message: string | ArrayBuffer | Uint8Array,
@@ -307,15 +314,21 @@ export const agentObject = <R = never>(
 
           if (route !== undefined && servesPath(route, pathname)) {
             // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the Api handler is the platform boundary: a throw is a defect the platform reports, not a typed agent failure.
-            return yield* Effect.promise(() => route.handler(request));
+            const response = yield* Effect.promise(() => route.handler(request));
+
+            return HttpServerResponse.fromWeb(response);
           }
 
           const handler = options.fetch;
 
-          if (handler === undefined) return new Response("Not found", { status: 404 });
+          if (handler === undefined) {
+            return HttpServerResponse.text("Not found", { status: 404 });
+          }
 
           // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the app's handler is a platform boundary: a throw is a defect the platform reports, not a typed agent failure.
-          return yield* Effect.promise(() => Promise.resolve(handler(request, session)));
+          const response = yield* Effect.promise(() => Promise.resolve(handler(request, session)));
+
+          return HttpServerResponse.fromWeb(response);
         }),
       webSocketMessage: (socket, message) =>
         Effect.gen(function* () {

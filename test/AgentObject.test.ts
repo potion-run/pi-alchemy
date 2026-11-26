@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -24,7 +25,7 @@ import * as Agent from "../src/Agent.ts";
 import { AgentApi, AgentApiError } from "../src/AgentApi.ts";
 import type { AgentHostPlatform } from "../src/AgentHost.ts";
 import type { AgentLiveSocket, AgentLiveSockets } from "../src/AgentLive.ts";
-import { agentObject, type AgentObjectRuntime } from "../src/AgentObject.ts";
+import { agentObject, type AgentObjectCore, type AgentObjectRuntime } from "../src/AgentObject.ts";
 import { agentSession } from "../src/AgentSession.ts";
 import { AgentLiveError, AgentRequestError, AgentStartError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
@@ -74,7 +75,7 @@ const makeSockets = () => {
       const socket = makeSocket();
       held.push(socket);
 
-      return Effect.succeed([new Response(null, { status: 200 }), socket] as const);
+      return Effect.succeed([HttpServerResponse.empty({ status: 200 }), socket] as const);
     },
     all: () => {
       allCalls += 1;
@@ -108,6 +109,10 @@ const runtime = (sockets?: AgentLiveSockets): AgentObjectRuntime => {
 
 const liveRequest = () =>
   new Request("https://agent.test/live", { headers: { Upgrade: "websocket" } });
+
+/** The core returns `HttpServerResponse`; read it as the web response a platform edge returns. */
+const fetchWeb = (core: AgentObjectCore, request: Request) =>
+  Effect.map(core.fetch(request), HttpServerResponse.toWeb);
 
 /** A memory storage that refuses its next commit once, which fails the Session as a broken disk does. */
 class RefusingStorage extends MemoryStorage {
@@ -202,14 +207,14 @@ const breakingRuntime = (storage: RefusingStorage, aborted?: Array<string>): Age
 
 /** Routes the typed client's requests into the object's own fetch, so the object's route is what runs. */
 const objectClient = (
-  fetch: (request: Request) => Effect.Effect<Response>,
+  fetch: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>,
 ): HttpClient.HttpClient =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
       const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
       const response = yield* fetch(web);
 
-      return HttpClientResponse.fromWeb(request, response);
+      return HttpClientResponse.fromWeb(request, HttpServerResponse.toWeb(response));
     }),
   );
 
@@ -223,7 +228,7 @@ describe("agentObject", () => {
           runtime(),
         );
 
-        const response = yield* core.fetch(new Request("https://agent.test/health"));
+        const response = yield* fetchWeb(core, new Request("https://agent.test/health"));
 
         const body = yield* Effect.promise(() => response.json());
 
@@ -249,7 +254,7 @@ describe("agentObject", () => {
           runtime(fake.sockets),
         );
 
-        const response = yield* core.fetch(liveRequest());
+        const response = yield* fetchWeb(core, liveRequest());
 
         expect(response.status).toBe(200);
         expect(fake.accepted).toStrictEqual([["pi-alchemy:agent-live"]]);
@@ -308,7 +313,7 @@ describe("agentObject", () => {
           runtime(fake.sockets),
         );
 
-        yield* core.fetch(liveRequest());
+        yield* fetchWeb(core, liveRequest());
         yield* core.webSocketMessage(socket, "ping");
         yield* core.webSocketClose(socket, 1000, "bye");
         yield* core.webSocketError(socket, new Error("boom"));
@@ -349,14 +354,15 @@ describe("agentObject", () => {
           runtime(fake.sockets),
         );
 
-        const anonymous = yield* core.fetch(liveRequest());
+        const anonymous = yield* fetchWeb(core, liveRequest());
 
         const anonymousBody = yield* Effect.promise(() => anonymous.text());
 
         expect(anonymous.status).toBe(401);
         expect(anonymousBody).toBe("Unauthorized");
 
-        const forbidden = yield* core.fetch(
+        const forbidden = yield* fetchWeb(
+          core,
           new Request("https://agent.test/live", {
             headers: { Upgrade: "websocket", "x-live-token": "forbidden" },
           }),
@@ -368,7 +374,8 @@ describe("agentObject", () => {
         expect(forbiddenBody).toBe("Forbidden");
         expect(fake.held).toHaveLength(0);
 
-        const allowed = yield* core.fetch(
+        const allowed = yield* fetchWeb(
+          core,
           new Request("https://agent.test/live", {
             headers: { Upgrade: "websocket", "x-live-token": "ok" },
           }),
@@ -460,7 +467,7 @@ describe("agentObject", () => {
           runtime(fake.sockets),
         );
 
-        yield* core.fetch(liveRequest());
+        yield* fetchWeb(core, liveRequest());
 
         const socket = fake.held[0];
 
@@ -574,7 +581,7 @@ describe("agentObject", () => {
 
         expect(listed.items).toStrictEqual([]);
 
-        const app = yield* core.fetch(new Request("https://agent.test/health"));
+        const app = yield* fetchWeb(core, new Request("https://agent.test/health"));
         const body = yield* Effect.promise(() => app.json());
 
         expect(body).toStrictEqual({ path: "/health" });

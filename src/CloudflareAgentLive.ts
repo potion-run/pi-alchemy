@@ -8,7 +8,6 @@
  */
 import { acceptWebSocketPair } from "alchemy/Workers/Workerd/WebSocket";
 import * as Effect from "effect/Effect";
-import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Schema from "effect/Schema";
 import {
   hibernatingAgentLive as agentLive,
@@ -60,26 +59,18 @@ export const cloudflareAgentSockets = (state: CloudflareAgentLiveState): AgentLi
 
   const sockets: AgentLiveSockets = {
     accept: (tags) =>
-      Effect.gen(function* () {
-        const context = yield* Effect.context<never>();
-
-        const [response, socket] = yield* acceptWebSocketPair(
+      Effect.map(
+        acceptWebSocketPair(
           {
             acceptWebSocket: (peer, acceptTags) =>
               // SAFETY: the pair wraps the same native server socket the runtime later hands to `webSocketMessage`, and that native identity is what the transport keys `bySocket` on.
               Effect.sync(() => state.acceptWebSocket(peer.ws as RawWebSocket, acceptTags)),
           },
           tags,
-        );
-
-        // The pair's `101` carries the client half and no headers, so `toWeb`
-        // returns the accepted `Response` as it is, socket included.
+        ),
         // SAFETY: the wrapper's `ws` is the native server socket `acceptWebSocketPair` just accepted, and it is the identity the runtime hands back to `webSocketMessage`.
-        return [
-          HttpServerResponse.toWeb(response, { context }),
-          socket.ws as RawWebSocket,
-        ] as const;
-      }),
+        ([response, socket]) => [response, socket.ws as RawWebSocket] as const,
+      ),
     all: (tag) => Effect.sync(() => state.getWebSockets(tag)),
     waitUntil: (effect) =>
       Effect.gen(function* () {

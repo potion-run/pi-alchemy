@@ -15,6 +15,7 @@
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -65,13 +66,16 @@ export interface AgentLiveSocket {
 }
 
 /**
- * The platform's WebSocket surface. `accept` returns the upgrade response the
- * platform's `fetch` returns, and the server-side socket the runtime will pass
- * to `webSocketMessage`; the socket identity must be stable.
+ * The platform's WebSocket surface. `accept` returns the upgrade as an
+ * `HttpServerResponse` (alchemy's shape, so the `101` and its socket stay one
+ * value) and the server-side socket the runtime will pass to
+ * `webSocketMessage`; the socket identity must be stable.
  */
 export interface AgentLiveSockets {
   /** Accept the current request's upgrade with these hibernation tags. */
-  accept(tags: ReadonlyArray<string>): Effect.Effect<readonly [Response, AgentLiveSocket]>;
+  accept(
+    tags: ReadonlyArray<string>,
+  ): Effect.Effect<readonly [HttpServerResponse.HttpServerResponse, AgentLiveSocket]>;
   /** Every socket this instance holds, with `tag` when given. */
   all(tag?: string): Effect.Effect<ReadonlyArray<AgentLiveSocket>>;
   /**
@@ -104,7 +108,7 @@ export interface HibernatingAgentLiveOptions extends Omit<AgentApiOptions, "path
 export interface HibernatingAgentLive {
   readonly path: string;
   /** Accept a WebSocket upgrade; a non-upgrade request gets 426. */
-  readonly accept: (request: Request) => Effect.Effect<Response>;
+  readonly accept: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>;
   readonly message: (
     socket: AgentLiveSocket,
     message: string | ArrayBuffer | Uint8Array,
@@ -124,7 +128,7 @@ interface Connection {
 
 interface Transport {
   readonly protocol: RpcServer.Protocol["Service"];
-  readonly accept: (request: Request) => Effect.Effect<Response>;
+  readonly accept: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>;
   readonly message: (
     socket: AgentLiveSocket,
     message: string | ArrayBuffer | Uint8Array,
@@ -397,13 +401,13 @@ const makeTransport = (
       codecFor: serialization.codecFor,
     });
 
-    const accept = (request: Request): Effect.Effect<Response> =>
+    const accept = (request: Request): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
       Effect.gen(function* () {
         if (
           request.method !== "GET" ||
           S.toLowerCase(request.headers.get("Upgrade") ?? "") !== "websocket"
         ) {
-          return new Response(
+          return HttpServerResponse.text(
             "This route serves agent live reads over a WebSocket. Fix: call it with `agentWebSocketClient(url)`.",
             { status: 426, headers: { Upgrade: "websocket" } },
           );
@@ -411,7 +415,9 @@ const makeTransport = (
 
         yield* ready.await;
 
-        if (stopped.value) return new Response("The agent socket is closed.", { status: 503 });
+        if (stopped.value) {
+          return HttpServerResponse.text("The agent socket is closed.", { status: 503 });
+        }
 
         let accepted: Option.Option<AgentLiveSocket> = Option.none();
 
@@ -428,7 +434,11 @@ const makeTransport = (
         }).pipe(
           Effect.catchCause(() =>
             (Option.isSome(accepted) ? close(accepted.value) : Effect.void).pipe(
-              Effect.as(new Response("The agent socket could not be accepted.", { status: 503 })),
+              Effect.as(
+                HttpServerResponse.text("The agent socket could not be accepted.", {
+                  status: 503,
+                }),
+              ),
             ),
           ),
           Effect.uninterruptible,
@@ -527,7 +537,7 @@ export const hibernatingAgentLive = (
       yield* Effect.forkScoped(Effect.provide(server, context));
     }
 
-    const accept = (request: Request): Effect.Effect<Response> =>
+    const accept = (request: Request): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
       Effect.flatMap(
         authorizeUpgrade === undefined ? Effect.undefined : authorizeUpgrade(request),
         () => transport.accept(request),
@@ -535,9 +545,10 @@ export const hibernatingAgentLive = (
         Effect.catch((error: AgentApiError) =>
           Effect.succeed(
             // oxlint-disable-next-line enfect/no-cause-in-http-response -- the failure is a typed AgentApiError, not a raw cause; only its fixed reason selects the status, and the body is generic.
-            new Response(error.reason === "Unauthorized" ? "Unauthorized" : "Forbidden", {
-              status: error.reason === "Unauthorized" ? 401 : 403,
-            }),
+            HttpServerResponse.text(
+              error.reason === "Unauthorized" ? "Unauthorized" : "Forbidden",
+              { status: error.reason === "Unauthorized" ? 401 : 403 },
+            ),
           ),
         ),
       );
