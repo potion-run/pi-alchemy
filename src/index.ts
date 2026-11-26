@@ -4,7 +4,14 @@ export {
   AgentApiDescriptions,
   AgentOneShotTags,
   agentApiFetch,
+  agentApiForward,
   agentApiHandler,
+  agentApiServe,
+  agentRemoteOf,
+  agentRemoteOfClient,
+  agentRemoteOfRpc,
+  agentRootConversation,
+  remoteHandlersOf,
   agentApiLayer,
   agentProtocolFetcher,
   agentProtocolHttp,
@@ -19,6 +26,7 @@ export {
   type AgentApiMakeOptions,
   type AgentApiOptions,
   type AgentApiServed,
+  type AgentApiSubject,
   type AgentApiSubsetOptions,
   type AgentApiTag,
   type AgentAtoms,
@@ -27,7 +35,14 @@ export {
   type AgentClient,
   type AgentClientFailure,
   type AgentConversation,
+  // oxlint-disable-next-line anti-slop-effect/no-test-code-in-src -- "Stub" is alchemy's name for a platform handle, not a test double.
+  type AgentConversationStub,
+  type AgentConversationNamespace,
+  type AgentForwardOptions,
   type AgentOneShotTag,
+  type AgentRemote,
+  type AgentRemoteRpc,
+  type AgentServeOptions,
   type AgentSubmitOptions,
   type Accepted,
   type ClientKey,
@@ -109,6 +124,7 @@ export {
   AgentHostConflict,
   AgentLiveError,
   AgentModelError,
+  AgentPlatformError,
   AgentRequestError,
   AgentStartError,
   AgentToolkitError,
@@ -138,8 +154,11 @@ export { agentSession, type AgentSession } from "./AgentSession.ts";
 
 export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
 
+export { AgentConversations } from "./AgentConversations.ts";
+
 export {
   MemoryAgentObject,
+  MemoryAgentPlatform,
   memoryAgentSockets,
   type MemoryAgentObjectOptions,
   type MemoryAgentSocketHandlers,

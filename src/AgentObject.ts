@@ -13,7 +13,9 @@ import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
 import {
   agentApiHandler,
+  agentRemoteOf,
   type AgentApiOptions,
+  type AgentRemote,
   type HttpEffect as AgentHttpEffect,
 } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
@@ -140,6 +142,8 @@ export interface AgentObjectOptions {
 /** The handlers a platform constructor forwards to. */
 export interface AgentObjectCore<R = never> {
   readonly session: AgentSession;
+  /** The conversation operations a Worker's Api server calls. */
+  readonly remote: AgentRemote;
   readonly alarm: Effect.Effect<void, AgentObjectError, R>;
   /**
    * The object's HTTP entry as an Effect response, the way alchemy's Durable
@@ -381,6 +385,7 @@ export const agentObject = <R = never>(
 
     return {
       session,
+      remote: agentRemoteOf(session.agent),
       alarm,
       fetch: (request) =>
         Effect.gen(function* () {

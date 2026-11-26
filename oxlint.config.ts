@@ -157,7 +157,14 @@ export default defineConfig({
       // runtime runs two, and the platform adapters narrow the native Durable
       // Object state and socket to the members they call. Every cast is
       // documented with a `SAFETY:` and changes no runtime value.
-      files: ["src/AgentApi.ts", "src/AgentCli.ts", "src/AgentMcp.ts", "src/CloudflareAgent.ts"],
+      files: [
+        "src/AgentApi.ts",
+        "src/AgentCli.ts",
+        "src/AgentMcp.ts",
+        "src/CloudflareAgent.ts",
+        "src/RivetAgentObject.ts",
+        "src/RivetAgentWorker.ts",
+      ],
       rules: {
         "anti-slop/no-chained-type-assertions": "off",
         "anti-slop/require-safety-comment-for-type-assertion": "off",

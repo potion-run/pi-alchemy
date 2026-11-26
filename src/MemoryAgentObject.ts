@@ -1,6 +1,9 @@
 /* oxlint-disable effecttsgo/unstable-api-usage -- the client end of an in-memory pair is a `Socket.WebSocketLike`, the exact structural socket `agentWebSocketClient` dials; effect is pinned exactly, so the adapter moves with it. */
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -9,6 +12,14 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import type * as Socket from "effect/socket/Socket";
 import type { AgentDefinition } from "./Agent.ts";
+import {
+  AgentApi,
+  agentRemoteOf,
+  agentRootConversation,
+  type AgentConversationNamespace,
+  type AgentConversationStub,
+  type FetcherLike,
+} from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import type { AgentLiveSocket, AgentLiveSockets } from "./AgentLive.ts";
 import {
@@ -306,3 +317,85 @@ export const MemoryAgentObject = (
 
     return core;
   });
+
+/** The route an in-memory object serves its Api at. */
+const memoryPath = (options: MemoryAgentObjectOptions): string => {
+  const path = options.api?.path;
+
+  return path === undefined || path === "*" ? "/api/agent" : path;
+};
+
+/** The route an in-memory object serves live reads at, when it serves them. */
+const memoryLivePath = (options: MemoryAgentObjectOptions): Option.Option<string> => {
+  if (options.live === undefined) return Option.none();
+
+  const path = options.live.path;
+
+  return Option.some(path === undefined || path === "*" ? "/api/agent/live" : path);
+};
+
+/** A server request as a web request, honoring a forwarded route and its body. */
+const memoryWebRequest = (request: HttpServerRequest.HttpServerRequest): Effect.Effect<Request> =>
+  Effect.gen(function* () {
+    const client = HttpServerRequest.toClientRequest(request);
+    const absolute = new URL(client.url, "http://agent.local");
+
+    return yield* HttpClientRequest.toWeb(HttpClientRequest.setUrl(client, absolute.href));
+  }).pipe(Effect.orDie);
+
+/** The object's `fetch` as the typed client's `FetcherLike`. */
+const memoryFetcher = (core: AgentObjectCore): FetcherLike => ({
+  fetch: (request) =>
+    Effect.gen(function* () {
+      const web = yield* HttpClientRequest.toWeb(request).pipe(Effect.orDie);
+      const response = yield* core.fetch(web);
+
+      return HttpClientResponse.fromWeb(request, HttpServerResponse.toWeb(response));
+    }),
+});
+
+const memoryConversation = (
+  core: AgentObjectCore,
+  options: MemoryAgentObjectOptions,
+): AgentConversationStub => {
+  const path = memoryPath(options);
+  const livePath = memoryLivePath(options);
+  const fetcher = memoryFetcher(core);
+  const client = AgentApi.clientFetcher(fetcher, { path });
+
+  const conversation: AgentConversationStub = {
+    path,
+    remote: agentRemoteOf(core.session.agent),
+    fetch: (request) =>
+      Effect.gen(function* () {
+        const web = yield* memoryWebRequest(request);
+
+        return yield* core.fetch(web);
+      }),
+    fetcher,
+    client,
+    root: agentRootConversation(client),
+  };
+
+  return Option.match(livePath, {
+    onNone: () => conversation,
+    onSome: (live) => ({ ...conversation, livePath: live }),
+  });
+};
+
+/**
+ * Host one agent conversation in the current process as a platform Layer, so
+ * the same Worker code that forwards to a Cloudflare Durable Object or a Rivet
+ * actor runs over `MemoryHost` in a test.
+ *
+ * The platform hosts exactly one conversation, like every host: `getByName`
+ * answers the same object for any name. Build one platform per conversation.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the resource the Layer closes over, like `MemoryAgentObject(definition, options)`.
+export const MemoryAgentPlatform = (
+  definition: AgentDefinition,
+  options: MemoryAgentObjectOptions = {},
+): Effect.Effect<AgentConversationNamespace, AgentObjectError, Scope.Scope> =>
+  Effect.map(MemoryAgentObject(definition, options), (core) => ({
+    getByName: () => memoryConversation(core, options),
+  }));

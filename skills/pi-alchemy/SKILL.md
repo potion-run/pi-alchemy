@@ -243,16 +243,64 @@ An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so
 - `Agent.define("Assistant", { ... })` is platform-free: models, registry, extensions, prompt sections. It imports pi-durable and effect, not Cloudflare.
 - One definition, one host. Give a second definition its own host context, Durable Object, or actor; do not merge two `AgentHost` layers in one context.
 - `AgentApi.api.ts` publishes the surface. The web imports this, never the Harness.
-- `Session.ts` owns the process: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm.
+- The platform module owns the host: `CloudflareAgentPlatform` on Cloudflare, `RivetAgentPlatform` on Rivet, `MemoryAgentPlatform` in tests. It returns the conversation namespace; the Worker serves with `AgentApi.serve` and never names the class, binding, pool, or migration.
+- `Session.ts` owns an app-owned object surface: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm. Prefer the platform form unless the app needs its own Durable Object class.
 - `web/Agent.ts` owns the client: `makeAgentChat` for live views and writes
   (or `makeAgentAtoms`/`ChatApi.clientHttp` for the lower-level tag form), a
   transcript store for paging, and typed `AgentFailure` rendering.
 - One alarm owner. A Durable Object that hosts a domain model (`makeCallback`) must not also host the agent's `CloudflareHost`.
 - Tests drive a real Harness with `MemoryHost()`; do not mock pi-durable.
 
+## Choose the platform
+
+Keep the Worker platform-free. `CloudflareAgentPlatform` and `RivetAgentPlatform` both yield the same conversation namespace in the Worker init, so only the platform module changes:
+
+```ts
+// src/worker.ts — the same handler on both platforms
+export default class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
+  "ChatWorker",
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
+    const Chat = Agent.define("Chat", chatOptions(models));
+    const conversations = yield* ChatPlatform(Chat);
+
+    return {
+      fetch: AgentApi.serve(conversations, {
+        conversationOf: conversationOf,
+        path: "/api/agent",
+      }),
+    };
+  }),
+) {}
+```
+
+```ts
+// platform.ts — the one line that changes
+export const ChatPlatform = (Chat: AgentDefinition) =>
+  CloudflareAgentPlatform(Chat, { api: {}, live: {} });
+
+// or, on Rivet:
+export class ChatActor extends Rivet.DurableObject<ChatActor>()("Chat") {}
+export const ChatActorLive = ChatActor.make(
+  { main: import.meta.url, handler: "ChatActorLive" },
+  RivetAgentObject(Chat, chatOptions).pipe(Effect.provide(DefaultPool)),
+);
+export const ChatPlatform = (_definition: AgentDefinition) =>
+  RivetAgentPlatform(ChatActor, ChatActorLive, {
+    path: "/api/agent",
+    livePath: "/api/agent/live",
+  });
+```
+
+The Rivet actor module owns its config (`RivetAgentObject(Chat, { config: ... })`);
+the Worker's definition is not forwarded into the actor.
+
+`AgentApi.serve` runs the Api and its middleware in the Worker, rewrites the public session path to the Api's route, and forwards the live upgrade to the object. In tests, `MemoryAgentPlatform(Chat, options)` returns the same namespace over `MemoryHost`. `AgentApi.forward` is the raw proxy form when the object serves the Api.
+
 ## Deploy on Cloudflare
 
-Declare the agent inside the Worker's init and let alchemy derive the rest:
+The platform form is the default. The lower-level declaration form remains for an app that wants the namespace directly:
 
 ```ts
 // src/worker.ts — the whole deployment

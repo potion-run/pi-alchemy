@@ -2,11 +2,101 @@
 
 One definition, two hosts. Pick the one that matches what you own.
 
-| You own                      | Host                                                           | Use when                                                                                                 |
-| ---------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init            | the default: alchemy derives the class, the binding, and the migration                                   |
-| a class another Worker binds | `Cloudflare.DurableObject` tag built with `agentDurableObject` | a second Worker needs `ChatAgent.from(Host)`, or the class identity must be importable by another script |
-| the Durable Object class     | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test      |
+| You own                      | Host                                                            | Use when                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| only the platform choice     | `CloudflareAgentPlatform` yielded in a `Cloudflare.Worker` init | the same Worker must also run on Rivet: swap the platform module, not the Worker                         |
+| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init             | the default: alchemy derives the class, the binding, and the migration                                   |
+| a class another Worker binds | `Cloudflare.DurableObject` tag built with `agentDurableObject`  | a second Worker needs `ChatAgent.from(Host)`, or the class identity must be importable by another script |
+| the Durable Object class     | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding  | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test      |
+
+## The platform form
+
+When the same Worker must run on more than one infrastructure, yield the
+platform instead of the declaration. A platform declares the host class (or
+binds the actor), and returns the neutral conversation namespace:
+
+```typescript docs/snippets/agent-platform.ts#worker
+export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
+  "ChatWorker",
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    // The only platform-specific line is where `ChatPlatform` comes from.
+    const conversations = yield* ChatPlatform(Chat);
+
+    return {
+      fetch: AgentApi.serve(conversations, {
+        conversationOf: () => "demo",
+        path: "/api/agent",
+      }),
+    };
+  }),
+) {}
+```
+
+The platform module is the one line that changes per deployment. On
+Cloudflare it declares the Durable Object class:
+
+```typescript docs/snippets/agent-platform.ts#cloudflare
+export const ChatPlatform: ChatPlatformOf = (definition) =>
+  CloudflareAgentPlatform(definition, options);
+```
+
+On Rivet it exports the actor class and its live Layer, exactly as alchemy's
+"declared and implemented separately" form does. The Layer is the `handler` the
+pool loads on its nodes; the platform builds it and yields the tag's gateway
+namespace. The actor implementation is the same definition and object options.
+The actor resolves its models from the pool's environment in its `config`; the
+Worker's definition is not forwarded into the actor, so secrets stay on the
+pool.
+
+```typescript docs/snippets/agent-platform.ts#rivet-actor
+export class ChatActor extends Rivet.DurableObject<ChatActor>()("Chat") {}
+
+export const ChatActorLive = ChatActor.make(
+  { main: import.meta.url, handler: "ChatActorLive" },
+  // The actor resolves its own models from the pool's environment; the
+  // Worker's definition is not forwarded into the actor.
+  RivetAgentObject(Chat, options).pipe(Effect.provide(DefaultPool)),
+);
+```
+
+```typescript docs/snippets/agent-platform.ts#rivet
+// The actor module owns its config; the Worker's definition is not forwarded.
+// The parameter keeps the Worker's platform call identical on both hosts.
+export const RivetChatPlatform: ChatPlatformOf = (_definition) =>
+  RivetAgentPlatform(ChatActor, ChatActorLive, {
+    path: "/api/agent",
+    livePath: options.live.path,
+  });
+```
+
+`AgentApi.serve` runs the Api and its middleware in the Worker, resolves the
+conversation (`conversationOf`), and reaches it through the platform's remote
+client. Live upgrades still forward to the object's live route. The Api server
+rewrites a session-prefixed public path to its own route before the router sees
+it. `AgentApi.forward` is the raw proxy form for an app that lets the object
+serve the Api; both share the same conversation lookup.
+
+The object needs no Api route: `AgentApi.serve` reaches its flat remote methods
+through the platform stub, and only the live route is forwarded. An app that
+uses `AgentApi.forward` instead is proxying the whole request, so that form
+still mounts the object's `api`. The remote surface is guarded by the Worker's
+middleware; the object only exposes the internal RPC methods. A live upgrade
+can be refused in the Worker with `AgentApi.serve(..., { authorizeUpgrade })`,
+before the forward; the object's `live.authorizeUpgrade` still runs after it.
+
+In tests, `MemoryAgentPlatform(definition, options)` returns the same namespace
+over `MemoryHost`, so the same Worker handler runs without credentials:
+
+```typescript docs/snippets/agent-platform.ts#memory
+export const MemoryChatPlatform = (definition: AgentDefinition) =>
+  MemoryAgentPlatform(definition, options);
+```
+
+The stack still differs, exactly as it does for `@alchemy.run/domain`: on
+Cloudflare it registers `Cloudflare.providers()`; on Rivet it registers the
+pool's providers beside `Rivet.providers()`. The Worker, the definition, the
+Api, and the client do not.
 
 ## The alchemy declaration
 
@@ -156,15 +246,63 @@ export const typedConversation = (conversations: CloudflareAgentNamespace, name:
 
 This is alchemy's documented cross-worker Durable Object binding. The host's
 `Deps` entry is what makes `.from` type-check, the implementation Layer stays
-out of the consumer's bundle, and no `env` namespace or `Cloudflare.InferEnv`
-is written. The inline `CloudflareAgent` remains the one-file form when nothing
-else needs the class identity.
+out of the consumer's bundle, no `env` namespace or `Cloudflare.InferEnv` is
+written, and alchemy deploys the host before the consumer. The inline
+`CloudflareAgent` remains the one-file form when nothing else needs the class
+identity.
 
 ## When you own the class
 
-An app that must extend the platform's `DurableObject` base, run under
-`wrangler`, or hand the class to a Workerd test keeps it and binds it like any
-alchemy async Worker:
+The Durable Object ceremony is one class factory; the app writes only the HTTP
+surface and, optionally, a `Config` effect. `CloudflareAgentObject` builds a
+`ConfigProvider` over the object's `env`, so `Models.fromConfig` reads the
+secret without the app touching `env.OPENAI_API_KEY`:
+
+```typescript docs/snippets/cloudflare-object.ts#object
+export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, {
+  config: Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+    Effect.map((models) => ({ ...Assistant.config, models })),
+  ),
+  api: { path: "/api/agent" },
+  // The app's own routes are alchemy's object handler: an `HttpEffect` that
+  // returns an `HttpServerResponse`, with `HttpServerRequest` in context.
+  fetch: () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+
+      return HttpServerResponse.text(`The app served ${request.url}`);
+    }),
+  // Optional: hibernating live reads, authorized before the socket is accepted.
+  live: {
+    path: "/api/agent/live",
+    authorizeUpgrade: verifyOriginOrCookie,
+  },
+}) {}
+```
+
+The Worker still declares that key in its `env` (for example
+`OPENAI_API_KEY: Config.Redacted(...)`); the object's resolver reads the binding
+the Worker already deployed. Resolving `Models.fromConfig` in the Worker's
+Construction phase is what creates the binding automatically. A function
+`config: (env) => ...` is still accepted when the app needs a binding that is
+not a `Config` key. `CloudflareAgentObject` imports `alchemy/Runtime` for the
+provider reifier, so install the `alchemy` optional peer next to
+`@alchemy.run/cloudflare`.
+
+The constructor opens the host and arms the object's single alarm; `alarm()`
+delegates to the session, and a failed Harness calls `ctx.abort` unless
+`onHarnessClosed` replaces it.
+
+`fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
+`HttpEffect` that returns an `HttpServerResponse`, with `HttpServerRequest` and
+the request scope in context, so a route can `yield*` the session's Harness
+calls directly (the `#object` fence above shows one). The core answers a failed
+handler the way alchemy's bridge does — an `HttpServerError`/`HttpBodyError`
+becomes its response, a defect an empty 500 — and a streamed body keeps the
+request scope until the body ends. The handler also receives the platform's web
+`request` and the open `session` as arguments.
+
+The class is then bound like any alchemy async Worker:
 
 ```typescript docs/snippets/cloudflare-owned-class.ts#owned-class
 export const Chat = Cloudflare.Website.Vite("Chat", {
@@ -178,29 +316,22 @@ export const Chat = Cloudflare.Website.Vite("Chat", {
 export type AgentEnv = Cloudflare.InferEnv<typeof Chat>;
 ```
 
-`CloudflareAgentSession(ctx, config)` opens the host, the Harness, and the
-object's single alarm; `CloudflareAgentObject` wraps that ceremony in a class.
-`CloudflareAgentObject`'s `config` can be `Models.fromConfig(...)` directly: the
-factory builds a `ConfigProvider` over the object's `env`, so the app does not
-read `env.OPENAI_API_KEY`. The Worker still declares the key in its `env` (as
-the example above does); the object's resolver reads that binding. A function
-`config: (env) => ...` remains for bindings that are not `Config` keys.
-`CloudflareAgentObject` imports `alchemy/Runtime` for the provider reifier, so
-install the `alchemy` optional peer next to `@alchemy.run/cloudflare`.
+`CloudflareAgentSession(ctx, config)` is the same ceremony without the factory,
+for a class the app writes itself:
 
-`fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
-`HttpEffect` that returns an `HttpServerResponse`, with `HttpServerRequest` and
-the request scope in context, so a route can `yield*` the session's Harness
-calls directly (the fence above shows one). The core answers a failed handler
-the way alchemy's bridge does — an `HttpServerError`/`HttpBodyError` becomes its
-response, a defect an empty 500 — and a streamed body keeps the request scope
-until the body ends. The handler also receives the platform's web `request` and
-the open `session` as arguments.
+```typescript no-check extends the cloudflare:workers DurableObject base, which this Node project cannot typecheck
+export class Session extends DurableObject<Env> {
+  readonly #session = this.ctx.blockConcurrencyWhile(() =>
+    Effect.runPromise(
+      CloudflareAgentSession(this.ctx, Assistant).pipe(Scope.provide(Scope.makeUnsafe())),
+    ),
+  );
 
-Resolving `Models.fromConfig` in a Worker's Construction phase is what makes
-alchemy bind the key while the stack plans. Resolving it inside an object
-constructor only reads the binding the Worker already declared, so the two
-forms are not interchangeable: the constructor form still needs the `env` entry.
+  async alarm() {
+    await Effect.runPromise((await this.#session).alarm);
+  }
+}
+```
 
 ### An app-owned socket
 

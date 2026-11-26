@@ -26,7 +26,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import type * as Headers from "effect/http/Headers";
+import * as Headers from "effect/http/Headers";
 import type * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import type * as HttpClientError from "effect/http/HttpClientError";
@@ -34,8 +34,8 @@ import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpRouter from "effect/http/HttpRouter";
 import type * as HttpServerError from "effect/http/HttpServerError";
-import type * as HttpServerRequest from "effect/http/HttpServerRequest";
-import type * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -57,7 +57,12 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
-import { AgentApiConfigError, AgentRequestError, AgentStartError } from "./Errors.ts";
+import {
+  AgentApiConfigError,
+  AgentPlatformError,
+  AgentRequestError,
+  AgentStartError,
+} from "./Errors.ts";
 import { messageOf } from "./Message.ts";
 import * as Middleware from "./Middleware.ts";
 import { agentRequestOf, type AgentHandle } from "./PiDurable.ts";
@@ -498,6 +503,152 @@ export interface FetcherLike {
   ): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>;
 }
 
+/**
+ * One conversation object as a platform routes to it. This is the neutral
+ * shape every platform Layer exposes, so a Worker names the conversation and
+ * forwards the request without knowing whether the object is a Durable Object,
+ * a Rivet actor, or an in-process host.
+ */
+// oxlint-disable-next-line anti-slop-effect/no-test-code-in-src -- "Stub" is alchemy's name for a platform handle, not a test double.
+export interface AgentConversationStub {
+  /** The route the object serves `AgentApi` at. */
+  readonly path: string;
+  /** The route the object serves live reads at, when it has one. */
+  readonly livePath?: string;
+  /** Forward one HTTP or WebSocket request to the object. */
+  readonly fetch: (
+    request: HttpServerRequest.HttpServerRequest,
+  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, AgentPlatformError>;
+  /** The object as an `AgentApi` `FetcherLike`, for any `AgentApiClass`. */
+  readonly fetcher: FetcherLike;
+  /** The default `AgentApi` client for this object; it lives in the caller's `Scope`. */
+  readonly client: Effect.Effect<AgentClient, never, Scope.Scope>;
+  /** The object's root conversation, resolved through `Conversations.list`. */
+  readonly root: Effect.Effect<AgentConversation, AgentClientFailure, Scope.Scope>;
+  /** The object's operation surface, for a Worker that serves the Api itself. */
+  readonly remote: AgentRemote;
+}
+
+/** A platform's placement hint for a new conversation object. */
+export type AgentConversationLocationHint =
+  | "wnam"
+  | "enam"
+  | "sam"
+  | "weur"
+  | "eeur"
+  | "apac"
+  | "oc"
+  | "afr"
+  | "me";
+
+/** What `getByName` accepts from a platform that places new objects. */
+export interface AgentConversationGetOptions {
+  /** Create a new object near this region. Existing objects do not move. */
+  readonly locationHint?: AgentConversationLocationHint;
+}
+
+/** Every conversation object a platform exposes, by name. */
+export interface AgentConversationNamespace {
+  readonly getByName: (
+    name: string,
+    options?: AgentConversationGetOptions,
+  ) => AgentConversationStub;
+}
+
+/** How a Worker maps a public conversation request onto the object's route. */
+export interface AgentForwardOptions {
+  /** The conversation object a request belongs to. */
+  readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
+  /**
+   * The object-local route a public request maps to. Default: the stub's
+   * `livePath` when the public path already equals it, otherwise its `path`.
+   */
+  readonly pathOf?: (
+    request: HttpServerRequest.HttpServerRequest,
+    stub: AgentConversationStub,
+  ) => string;
+}
+
+/** A server request carries a path, not an absolute URL; this is the base for parsing it. */
+const requestBase = "http://agent.local";
+
+/** The route an unrewritten public request maps to. */
+const forwardPathOf = (
+  request: HttpServerRequest.HttpServerRequest,
+  stub: AgentConversationStub,
+): string => {
+  const pathname = new URL(request.url, requestBase).pathname;
+
+  if (stub.livePath === undefined) return stub.path;
+
+  return pathname === stub.livePath || Str.endsWith(stub.livePath)(pathname)
+    ? stub.livePath
+    : stub.path;
+};
+
+/**
+ * Forward one public conversation request to the object the platform named.
+ *
+ * The Worker names the conversation; the platform supplies the namespace. The object keeps its own route, so a public session path is
+ * rewritten to the route the object serves before forwarding. The same
+ * function carries an HTTP call and a live WebSocket upgrade.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the namespace and its route mapping are the whole input; a pipeable form would pick one arbitrarily.
+export const agentApiForward = (
+  conversations: AgentConversationNamespace,
+  options: AgentForwardOptions,
+): HttpEffect =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const stub = conversations.getByName(options.conversationOf(request));
+    const path = (options.pathOf ?? forwardPathOf)(request, stub);
+    const current = new URL(request.url, requestBase);
+
+    if (current.pathname === path) return yield* stub.fetch(request);
+
+    // Rebuild the native request the transport will actually use. A
+    // `modify({ url })` override is dropped by a fetch that forwards
+    // `HttpServerRequest.toWeb`'s source request unchanged.
+    const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+    const rewritten = new Request(new URL(path, current), web);
+
+    return yield* stub.fetch(HttpServerRequest.fromWeb(rewritten));
+  }).pipe(
+    Effect.catchTag("AgentPlatformError", () =>
+      Effect.logError("The agent host could not answer the forwarded request").pipe(
+        Effect.as(
+          HttpServerResponse.text("The agent host could not answer the request.", {
+            status: 502,
+          }),
+        ),
+      ),
+    ),
+  );
+
+/**
+ * Resolve the first conversation a host opened, the one its object serves.
+ * A platform stub exposes this as `root`; every adapter shares the same
+ * lookup so a reopen does not lose the conversation.
+ */
+export const agentRootConversation = (
+  client: Effect.Effect<AgentClient, never, Scope.Scope>,
+): Effect.Effect<AgentConversation, AgentClientFailure, Scope.Scope> =>
+  Effect.gen(function* () {
+    const running = yield* client;
+    const conversations = yield* running.Conversations.list();
+    const conversation = conversations[0];
+
+    if (conversation === undefined) {
+      return yield* AgentApiError.make({
+        reason: "AgentApiDefect",
+        message:
+          "The agent object listed no conversations. The host has not opened its root conversation yet. Fix: read `Conversations.list` after the host's first request, or call `Agent.get` with the id the host returned.",
+      });
+    }
+
+    return running.conversation(conversation.id);
+  });
+
 /** Every middleware refusal the Api's calls can answer with; `never` when it declares none. */
 type MiddlewareErrorsOf<Rpcs extends Rpc.Any> =
   Rpcs extends Rpc.Rpc<string, any, any, any, infer Middleware, any>
@@ -735,21 +886,34 @@ export interface AgentApiClass<Name extends string, Rpcs extends Rpc.Any = Agent
   ) => Layer.Layer<ClientKey<Name>, never, Rpc.MiddlewareClient<Rpcs>>;
   /** {@link client} over {@link agentProtocolInProcess}: the same calls, no network. */
   readonly clientInProcess: (
-    agent: AgentHandle,
+    agent: AgentApiSubject,
     options?: AgentApiOptions,
   ) => Effect.Effect<AgentClient<Rpcs>, never, Scope.Scope | Rpc.MiddlewareClient<Rpcs>>;
   /** {@link layerClient} over {@link agentProtocolInProcess}. */
   readonly layerClientInProcess: (
-    agent: AgentHandle,
+    agent: AgentApiSubject,
     options?: AgentApiOptions,
   ) => Layer.Layer<ClientKey<Name>, never, Rpc.MiddlewareClient<Rpcs>>;
   /** The server side: the Api served for one open agent, at one path. */
-  readonly handler: (agent: AgentHandle, options?: Omit<AgentApiOptions, "group">) => WebHandler;
+  readonly handler: (
+    agent: AgentApiSubject,
+    options?: Omit<AgentApiOptions, "group">,
+  ) => WebHandler;
   /** {@link handler}, as an `HttpEffect` an alchemy host returns as its `fetch`. */
   readonly fetch: (
-    agent: AgentHandle,
+    agent: AgentApiSubject,
     options?: Omit<AgentApiOptions, "group">,
   ) => Effect.Effect<HttpEffect, never, Scope.Scope>;
+  /** {@link agentApiForward}: route a public conversation request to its object. */
+  readonly forward: (
+    conversations: AgentConversationNamespace,
+    options: AgentForwardOptions,
+  ) => HttpEffect;
+  /** {@link agentApiServe}: serve this Api in the Worker, over the platform's remote client. */
+  readonly serve: (
+    conversations: AgentConversationNamespace,
+    options: AgentServeOptions,
+  ) => HttpEffect;
   /** Publish only the named calls; an unknown tag fails at construction. */
   readonly subset: <const Expose extends ReadonlyArray<string>>(
     options: AgentApiSubsetOptions<Expose>,
@@ -965,6 +1129,8 @@ const buildAgentApi = <Name extends string, Rpcs extends Rpc.Any>(
       agentApiHandler(agent, { ...options, group: group as unknown as RpcGroup.RpcGroup<Rpc.Any> }),
     fetch: (agent, options) =>
       agentApiFetch(agent, { ...options, group: group as unknown as RpcGroup.RpcGroup<Rpc.Any> }),
+    forward: (conversations, options) => agentApiForward(conversations, options),
+    serve: (conversations, options) => agentApiServe(conversations, options),
     subset: (options) =>
       buildAgentApi<Name, AgentApiRpc<typeof options.expose>>(
         name,
@@ -1676,75 +1842,330 @@ export interface AgentApiOptions<R = never> {
   readonly tracing?: Layer.Layer<never, never, never>;
 }
 
-const handlers = (agent: AgentHandle): RpcGroup.HandlersFrom<AgentRpcs> => {
+/** How a Worker serves the published Api over a platform's remote conversation. */
+export interface AgentServeOptions extends AgentApiOptions {
+  /** The conversation object a request belongs to. */
+  readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
+  /**
+   * Refuse a live WebSocket upgrade before the Worker forwards it. The object's
+   * own `live.authorizeUpgrade` still runs after the forward; use one of them.
+   */
+  readonly authorizeUpgrade?: (
+    request: HttpServerRequest.HttpServerRequest,
+  ) => Effect.Effect<void, AgentApiError>;
+}
+
+/**
+ * The conversation operations an Api server needs. It is the server-side
+ * boundary: an in-process `AgentHandle` and a Worker's remote client both
+ * implement it, so the published Api runs where its middleware runs.
+ */
+export type AgentApiSubject = AgentHandle | AgentRemote;
+
+export interface AgentRemote {
+  readonly kind: "AgentRemote";
+  readonly submit: (
+    payload: SubmitPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<Accepted, AgentApiError>;
+  readonly createConversation: (
+    payload: CreateConversationPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentApiError>;
+  readonly forkConversation: (
+    payload: ForkConversationPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentApiError>;
+  readonly submissionStatus: (
+    payload: SubmissionPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<SubmissionSnapshot, AgentApiError>;
+  readonly submissionWait: (
+    payload: SubmissionPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<SubmissionSnapshot, AgentApiError>;
+  readonly get: (
+    payload: GetAgentPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<AgentInfo, AgentApiError>;
+  readonly configure: (
+    payload: ConfigureConversationPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<AgentInfo, AgentApiError>;
+  readonly entries: (
+    payload: EntriesPayload,
+    headers: Headers.Headers,
+  ) => Effect.Effect<Page<EntryRecord, Cursor>, AgentApiError>;
+  readonly conversations: (
+    headers: Headers.Headers,
+  ) => Effect.Effect<ReadonlyArray<ConversationRecord>, AgentApiError>;
+  readonly watchConversation: (
+    payload: ConversationWatchPayload,
+    headers: Headers.Headers,
+  ) => Stream.Stream<ConversationFrame, AgentApiError>;
+  readonly watchActivity: (headers: Headers.Headers) => Stream.Stream<TaskGraph, AgentApiError>;
+  readonly watchConversations: (
+    headers: Headers.Headers,
+  ) => Stream.Stream<ConversationListFrame, AgentApiError>;
+}
+
+/** The flat RPC surface an object exposes for a Worker's Api server. */
+export interface AgentRemoteRpc {
+  readonly agentSubmit: (payload: SubmitPayload) => Effect.Effect<Accepted, AgentApiError>;
+  readonly agentCreateConversation: (
+    payload: CreateConversationPayload,
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentApiError>;
+  readonly agentForkConversation: (
+    payload: ForkConversationPayload,
+  ) => Effect.Effect<{ readonly conversationId: number }, AgentApiError>;
+  readonly agentSubmissionStatus: (
+    payload: SubmissionPayload,
+  ) => Effect.Effect<SubmissionSnapshot, AgentApiError>;
+  readonly agentSubmissionWait: (
+    payload: SubmissionPayload,
+  ) => Effect.Effect<SubmissionSnapshot, AgentApiError>;
+  readonly agentGet: (payload: GetAgentPayload) => Effect.Effect<AgentInfo, AgentApiError>;
+  readonly agentConfigure: (
+    payload: ConfigureConversationPayload,
+  ) => Effect.Effect<AgentInfo, AgentApiError>;
+  readonly agentEntries: (
+    payload: EntriesPayload,
+  ) => Effect.Effect<Page<EntryRecord, Cursor>, AgentApiError>;
+  readonly agentConversations: () => Effect.Effect<
+    ReadonlyArray<ConversationRecord>,
+    AgentApiError
+  >;
+  readonly agentWatchConversation: (
+    payload: ConversationWatchPayload,
+  ) => Stream.Stream<ConversationFrame, AgentApiError>;
+  readonly agentWatchActivity: () => Stream.Stream<TaskGraph, AgentApiError>;
+  readonly agentWatchConversations: () => Stream.Stream<ConversationListFrame, AgentApiError>;
+}
+
+/** The object-side record of the flat RPC surface, over an `AgentRemote`. */
+export const remoteHandlersOf = (remote: AgentRemote): AgentRemoteRpc => ({
+  agentSubmit: (payload) => remote.submit(payload, Headers.empty),
+  agentCreateConversation: (payload) => remote.createConversation(payload, Headers.empty),
+  agentForkConversation: (payload) => remote.forkConversation(payload, Headers.empty),
+  agentSubmissionStatus: (payload) => remote.submissionStatus(payload, Headers.empty),
+  agentSubmissionWait: (payload) => remote.submissionWait(payload, Headers.empty),
+  agentGet: (payload) => remote.get(payload, Headers.empty),
+  agentConfigure: (payload) => remote.configure(payload, Headers.empty),
+  agentEntries: (payload) => remote.entries(payload, Headers.empty),
+  agentConversations: () => remote.conversations(Headers.empty),
+  agentWatchConversation: (payload) => remote.watchConversation(payload, Headers.empty),
+  agentWatchActivity: () => remote.watchActivity(Headers.empty),
+  agentWatchConversations: () => remote.watchConversations(Headers.empty),
+});
+
+/** The wire shape a plain RPC failure carries; the class itself does not cross a JSON boundary. */
+const RemoteFailure = Schema.TaggedStruct("AgentApiError", {
+  reason: Schema.String,
+  message: Schema.String,
+});
+
+/** Rivet and Cloudflare wrap a stream failure in their shared RPC envelope. */
+const RemoteStreamFailure = Schema.TaggedStruct("RpcRemoteStreamError", {
+  error: Schema.Unknown,
+});
+
+const unwrapRemoteStreamError = (failure: unknown): unknown => {
+  const decoded = Schema.decodeUnknownOption(RemoteStreamFailure)(failure);
+
+  return Option.isSome(decoded) ? decoded.value.error : failure;
+};
+
+const remoteFailure = (failure: unknown): AgentApiError => {
+  if (Schema.is(AgentApiError)(failure)) return failure;
+
+  const decoded = Schema.decodeUnknownOption(RemoteFailure)(failure);
+
+  return Option.isSome(decoded)
+    ? AgentApiError.make({ reason: decoded.value.reason, message: decoded.value.message })
+    : AgentApiError.make({
+        reason: "AgentApiDefect",
+        message: `The object's remote call failed. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
+      });
+};
+
+const remoteStreamFailure = (failure: unknown): AgentApiError =>
+  remoteFailure(unwrapRemoteStreamError(failure));
+
+/** The Worker-side implementation over an object's flat RPC surface. */
+export const agentRemoteOfRpc = (rpc: AgentRemoteRpc): AgentRemote => ({
+  kind: "AgentRemote",
+  submit: (payload) => rpc.agentSubmit(payload).pipe(Effect.mapError(remoteFailure)),
+  createConversation: (payload) =>
+    rpc.agentCreateConversation(payload).pipe(Effect.mapError(remoteFailure)),
+  forkConversation: (payload) =>
+    rpc.agentForkConversation(payload).pipe(Effect.mapError(remoteFailure)),
+  submissionStatus: (payload) =>
+    rpc.agentSubmissionStatus(payload).pipe(Effect.mapError(remoteFailure)),
+  submissionWait: (payload) =>
+    rpc.agentSubmissionWait(payload).pipe(Effect.mapError(remoteFailure)),
+  get: (payload) => rpc.agentGet(payload).pipe(Effect.mapError(remoteFailure)),
+  configure: (payload) => rpc.agentConfigure(payload).pipe(Effect.mapError(remoteFailure)),
+  entries: (payload) => rpc.agentEntries(payload).pipe(Effect.mapError(remoteFailure)),
+  conversations: () => rpc.agentConversations().pipe(Effect.mapError(remoteFailure)),
+  watchConversation: (payload) =>
+    rpc.agentWatchConversation(payload).pipe(Stream.mapError(remoteStreamFailure)),
+  watchActivity: () => rpc.agentWatchActivity().pipe(Stream.mapError(remoteStreamFailure)),
+  watchConversations: () =>
+    rpc.agentWatchConversations().pipe(Stream.mapError(remoteStreamFailure)),
+});
+
+/** Whether a server subject is a remote, rather than an in-process handle. */
+const isAgentRemote = (subject: AgentApiSubject): subject is AgentRemote =>
+  "kind" in subject && subject.kind === "AgentRemote";
+
+/** The in-process implementation: today's handlers, moved behind one interface. */
+export const agentRemoteOf = (agent: AgentHandle): AgentRemote => ({
+  kind: "AgentRemote",
+  submit: (payload) =>
+    mapErrors(
+      agent
+        .submitTo(
+          conversationIdOf(payload.conversationId),
+          payload.commandId === undefined
+            ? payload.draft
+            : { ...payload.draft, requestId: payload.commandId },
+        )
+        .pipe(
+          Effect.map((submission) => ({
+            submissionId: submission.id,
+            conversationId: payload.conversationId,
+          })),
+        ),
+    ),
+  createConversation: (payload) => createConversationOf(agent, payload),
+  forkConversation: (payload) => forkConversationOf(agent, payload),
+  submissionStatus: (payload) => submissionStatus(agent, payload),
+  submissionWait: (payload) => submissionWait(agent, payload),
+  get: (payload) => readAgent(agent, payload.conversationId),
+  configure: (payload) => configureConversationOf(agent, payload),
+  entries: (payload) =>
+    mapErrors(
+      agent.entriesPage(
+        conversationIdOf(payload.conversationId),
+        entryQueryOf(payload),
+        takeOf(Option.fromNullishOr(payload.take)),
+        payload.after,
+      ),
+    ),
+  conversations: () => mapErrors(agent.conversations),
+  watchConversation: (payload) => frameStream(agent, payload),
+  watchActivity: () => activityStream(agent),
+  watchConversations: () => conversationListStream(agent),
+});
+
+/** A client failure is the Api's error when it is one; anything else is a transport defect. */
+const remoteError = (failure: AgentClientFailure): AgentApiError =>
+  Schema.is(AgentApiError)(failure)
+    ? failure
+    : AgentApiError.make({
+        reason: "AgentApiDefect",
+        message: `The worker's agent call failed. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
+      });
+
+/** The remote implementation: the same server, over the object's published Api. */
+export const agentRemoteOfClient = (client: AgentClient): AgentRemote => ({
+  kind: "AgentRemote",
+  submit: (payload, headers) => {
+    const options =
+      payload.commandId === undefined ? { headers } : { headers, commandId: payload.commandId };
+
+    return client
+      .conversation(payload.conversationId)
+      .submit(payload.draft, options)
+      .pipe(Effect.mapError(remoteError));
+  },
+  createConversation: (payload, headers) =>
+    client.CreateConversation(payload, { headers }).pipe(Effect.mapError(remoteError)),
+  forkConversation: (payload, headers) =>
+    client.ForkConversation(payload, { headers }).pipe(Effect.mapError(remoteError)),
+  submissionStatus: (payload, headers) =>
+    client
+      .conversation(payload.conversationId)
+      .status(payload.submissionId, { headers })
+      .pipe(Effect.mapError(remoteError)),
+  submissionWait: (payload, headers) =>
+    client
+      .conversation(payload.conversationId)
+      .wait(payload.submissionId, { headers })
+      .pipe(Effect.mapError(remoteError)),
+  get: (payload, headers) =>
+    client.conversation(payload.conversationId).get({ headers }).pipe(Effect.mapError(remoteError)),
+  configure: (payload, headers) => {
+    const { conversationId, ...change } = payload;
+
+    return client
+      .conversation(conversationId)
+      .configure(change, { headers })
+      .pipe(Effect.mapError(remoteError));
+  },
+  entries: (payload, headers) => {
+    const { conversationId, ...query } = payload;
+
+    return client
+      .conversation(conversationId)
+      .entries(query, { headers })
+      .pipe(Effect.mapError(remoteError));
+  },
+  conversations: (headers) =>
+    client.Conversations.list({ headers }).pipe(Effect.mapError(remoteError)),
+  watchConversation: (payload, headers) => {
+    const { conversationId, ...window } = payload;
+
+    return client
+      .conversation(conversationId)
+      .watch(window, { headers })
+      .pipe(Stream.mapError(remoteError));
+  },
+  watchActivity: (headers) => client.Activity.watch({ headers }).pipe(Stream.mapError(remoteError)),
+  watchConversations: (headers) =>
+    client.Conversations.watch({ headers }).pipe(Stream.mapError(remoteError)),
+});
+
+/** The published handlers, over either implementation. */
+const handlersOfRemote = (remote: AgentRemote): RpcGroup.HandlersFrom<AgentRpcs> => {
   const serve = <A>(
     _tag: string,
-    _headers: Headers.Headers,
     run: Effect.Effect<A, AgentApiError>,
   ): Effect.Effect<A, AgentApiError> => guard(run);
 
   const serveStream = <A>(
     _tag: string,
-    _headers: Headers.Headers,
     stream: Stream.Stream<A, AgentApiError>,
   ): Stream.Stream<A, AgentApiError> => guardStream(stream);
 
   return {
-    Submit: (payload, { headers }) =>
-      serve(
-        "Submit",
-        headers,
-        mapErrors(
-          agent
-            .submitTo(
-              conversationIdOf(payload.conversationId),
-              payload.commandId === undefined
-                ? payload.draft
-                : { ...payload.draft, requestId: payload.commandId },
-            )
-            .pipe(
-              Effect.map((submission) => ({
-                submissionId: submission.id,
-                conversationId: payload.conversationId,
-              })),
-            ),
-        ),
-      ),
+    Submit: (payload, { headers }) => serve("Submit", remote.submit(payload, headers)),
     CreateConversation: (payload, { headers }) =>
-      serve("CreateConversation", headers, createConversationOf(agent, payload)),
+      serve("CreateConversation", remote.createConversation(payload, headers)),
     ForkConversation: (payload, { headers }) =>
-      serve("ForkConversation", headers, forkConversationOf(agent, payload)),
+      serve("ForkConversation", remote.forkConversation(payload, headers)),
     "Submission.status": (payload, { headers }) =>
-      serve("Submission.status", headers, submissionStatus(agent, payload)),
+      serve("Submission.status", remote.submissionStatus(payload, headers)),
     "Submission.wait": (payload, { headers }) =>
-      serve("Submission.wait", headers, submissionWait(agent, payload)),
-    "Agent.get": (payload, { headers }) =>
-      serve("Agent.get", headers, readAgent(agent, payload.conversationId)),
+      serve("Submission.wait", remote.submissionWait(payload, headers)),
+    "Agent.get": (payload, { headers }) => serve("Agent.get", remote.get(payload, headers)),
     "Conversation.watch": (payload, { headers }) =>
-      serveStream("Conversation.watch", headers, frameStream(agent, payload)),
+      serveStream("Conversation.watch", remote.watchConversation(payload, headers)),
     "Conversation.configure": (payload, { headers }) =>
-      serve("Conversation.configure", headers, configureConversationOf(agent, payload)),
+      serve("Conversation.configure", remote.configure(payload, headers)),
     "Activity.watch": (_payload, { headers }) =>
-      serveStream("Activity.watch", headers, activityStream(agent)),
+      serveStream("Activity.watch", remote.watchActivity(headers)),
     "Entries.list": (payload, { headers }) =>
-      serve(
-        "Entries.list",
-        headers,
-        mapErrors(
-          agent.entriesPage(
-            conversationIdOf(payload.conversationId),
-            entryQueryOf(payload),
-            takeOf(Option.fromNullishOr(payload.take)),
-            payload.after,
-          ),
-        ),
-      ),
+      serve("Entries.list", remote.entries(payload, headers)),
     "Conversations.list": (_payload, { headers }) =>
-      serve("Conversations.list", headers, mapErrors(agent.conversations)),
+      serve("Conversations.list", remote.conversations(headers)),
     "Conversations.watch": (_payload, { headers }) =>
-      serveStream("Conversations.watch", headers, conversationListStream(agent)),
+      serveStream("Conversations.watch", remote.watchConversations(headers)),
   };
 };
+
+const handlers = (subject: AgentApiSubject): RpcGroup.HandlersFrom<AgentRpcs> =>
+  handlersOfRemote(isAgentRemote(subject) ? subject : agentRemoteOf(subject));
 
 // ------------------------------------------------------------------ server
 
@@ -1757,7 +2178,7 @@ type HandlerRecord = Record<string, unknown>;
 
 const handlersOfGroup = <Rpcs extends Rpc.Any>(
   group: RpcGroup.RpcGroup<Rpcs>,
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions<never>,
 ): RpcGroup.HandlersFrom<Rpcs> => {
   const built = Object.assign({}, handlers(agent)) as HandlerRecord;
@@ -1781,7 +2202,7 @@ const handlersOfGroup = <Rpcs extends Rpc.Any>(
  */
 const apiLayerOf = <Rpcs extends Rpc.Any, R>(
   group: RpcGroup.RpcGroup<Rpcs>,
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions<R>,
 ): Layer.Layer<Rpc.ToHandler<Rpcs>, never, R> => {
   const implemented = handlersOfGroup(group, agent, options as unknown as AgentApiOptions<never>);
@@ -1793,7 +2214,7 @@ const apiLayerOf = <Rpcs extends Rpc.Any, R>(
 /** The RPC handlers of an agent Api for one open agent. */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the layer binds, as `CloudflareAgentSession(state, config)` does; a pipeable form would make the handle the `this`.
 export const agentApiLayer = <R = never>(
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions<R> = {},
 ): Layer.Layer<Rpc.ToHandler<AgentRpcs>, never, R> =>
   apiLayerOf((options.group ?? AgentApi.group) as RpcGroup.RpcGroup<AgentRpcs>, agent, options);
@@ -1805,7 +2226,7 @@ export const agentApiLayer = <R = never>(
  */
 const httpServerLayerOf = <R>(
   group: RpcGroup.RpcGroup<Rpc.Any>,
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions<R>,
 ): Layer.Layer<never, never, HttpRouter.HttpRouter> => {
   // SAFETY: `toWebHandler` and `toHttpEffect` need the router, which they provide; the server layer itself produces no service the caller reads.
@@ -1840,7 +2261,7 @@ const httpServerLayerOf = <R>(
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the handler binds; a pipeable form would make the handle the `this`.
 export const agentApiHandler = <R = never>(
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions<R> = {},
 ): WebHandler => {
   // SAFETY: the option is the structurally-read group; the server dispatches only its own tags.
@@ -1856,7 +2277,7 @@ export const agentApiHandler = <R = never>(
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the server binds; a pipeable form would make the handle the `this`.
 export const agentApiFetch = <R = never>(
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions<R> = {},
 ): Effect.Effect<HttpEffect, never, Scope.Scope> =>
   Effect.map(
@@ -1881,6 +2302,65 @@ export const agentProtocolHttp = (
   url: string,
 ): Layer.Layer<RpcClient.Protocol, never, HttpClient.HttpClient> =>
   RpcClient.layerProtocolHttp({ url }).pipe(Layer.provide(RpcSerialization.layerNdjson));
+
+/**
+ * Serve the published Api in the Worker, over the platform's remote client.
+ *
+ * The Worker's middleware runs here; the conversation object still holds the
+ * Harness and answers the remote client's calls. Live upgrades are forwarded
+ * to the object's live route unchanged. The caller provides this against an
+ * `AgentConversations` namespace (or the value a platform function yields).
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the namespace and serve options are the whole input; a pipeable form would pick one arbitrarily.
+export const agentApiServe = (
+  conversations: AgentConversationNamespace,
+  options: AgentServeOptions,
+): HttpEffect =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const stub = conversations.getByName(options.conversationOf(request));
+    const current = new URL(request.url, requestBase);
+    const pathname = current.pathname;
+    const livePath = stub.livePath;
+
+    if (livePath !== undefined && (pathname === livePath || Str.endsWith(livePath)(pathname))) {
+      if (options.authorizeUpgrade !== undefined) {
+        const refusal = yield* options.authorizeUpgrade(request).pipe(
+          Effect.match({
+            onFailure: (error) => Option.some(error),
+            onSuccess: () => Option.none(),
+          }),
+        );
+
+        if (Option.isSome(refusal)) {
+          return HttpServerResponse.text(refusal.value.message, { status: 403 });
+        }
+      }
+
+      return yield* agentApiForward(conversations, {
+        conversationOf: options.conversationOf,
+        pathOf: () => livePath,
+      });
+    }
+
+    const path = options.path ?? (stub.path as HttpRouter.PathInput);
+
+    const served = yield* agentApiFetch(stub.remote, {
+      ...options,
+      path,
+    });
+
+    if (path === "*" || pathname === path) return yield* served;
+
+    // The Worker's public path names the session; the Api server answers its
+    // own route. Rebuild the native request so the router and the body agree.
+    const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+    const rewritten = HttpServerRequest.fromWeb(new Request(new URL(path, current), web));
+
+    return yield* served.pipe(
+      Effect.provideService(HttpServerRequest.HttpServerRequest, rewritten),
+    );
+  });
 
 /**
  * The URL a service binding calls. The binding ignores the host, so only the
@@ -1930,7 +2410,7 @@ export const agentProtocolFetcher = (
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the agent is the resource the protocol serves; a pipeable form would make the handle the `this`.
 export const agentProtocolInProcess = (
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions = {},
 ): Layer.Layer<RpcClient.Protocol> =>
   makeProtocolInProcess(
@@ -1942,7 +2422,7 @@ export const agentProtocolInProcess = (
 
 const makeProtocolInProcess = (
   group: RpcGroup.RpcGroup<Rpc.Any>,
-  agent: AgentHandle,
+  agent: AgentApiSubject,
   options: AgentApiOptions,
 ): Layer.Layer<RpcClient.Protocol> =>
   Layer.effect(
