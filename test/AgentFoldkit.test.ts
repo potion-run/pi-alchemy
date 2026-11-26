@@ -2,6 +2,7 @@
 /* oxlint-disable anti-slop-effect/no-manual-tagged-construction -- the assertions read the message's public `_tag`, as an app's `Message.match` does; they do not construct a tagged value. */
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,6 +23,20 @@ import { ConversationViewSchema } from "../src/Protocol.ts";
 const models = createModels();
 
 const Agent = agentFoldkit(AgentApi);
+
+/** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => boolean,
+): void =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 200, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
 
 const ViewMessage = Schema.TaggedStruct("View", { view: ConversationViewSchema });
 
@@ -435,3 +450,85 @@ const refusedLayer = (agent: AgentHandle) =>
   RefusedApi.layerClientInProcess(agent, {
     provide: Layer.succeed(Session, () => Effect.fail(Unauthorized.make())),
   });
+
+/** A page-local counter stays in the range a loaded page reaches. */
+const counter = Schema.Int.pipe(
+  Schema.check(Schema.isBetween({ minimum: -1_000, maximum: 1_000 })),
+);
+
+const started = Arbitrary.all({
+  session: Arbitrary.schema(Schema.String),
+  sent: Arbitrary.schema(counter),
+});
+
+describe("next", () => {
+  property(
+    "names the current counter and advances the state by one",
+    started,
+    ({ session, sent }) => {
+      const ids = CommandIds.make({ session, sent });
+      const allocated = next(ids);
+
+      return (
+        allocated.commandId === `${session}:${sent}` &&
+        allocated.commandIds.session === session &&
+        allocated.commandIds.sent === sent + 1
+      );
+    },
+  );
+
+  property("leaves the supplied state unchanged", started, ({ session, sent }) => {
+    const ids = CommandIds.make({ session, sent });
+    const before = { ...ids };
+
+    next(ids);
+
+    return ids.session === before.session && ids.sent === before.sent;
+  });
+
+  property("answers the same id for the same state", started, ({ session, sent }) => {
+    const ids = CommandIds.make({ session, sent });
+
+    return next(ids).commandId === next(ids).commandId;
+  });
+
+  property(
+    "never repeats an id across a page's sequence",
+    Arbitrary.all({
+      session: Arbitrary.schema(Schema.String),
+      start: Arbitrary.schema(counter),
+      length: Arbitrary.schema(
+        Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 1, maximum: 10 }))),
+      ),
+    }),
+    ({ session, start, length }) => {
+      const ids: string[] = [];
+      let state = CommandIds.make({ session, sent: start });
+
+      for (let index = 0; index < length; index++) {
+        const allocated = next(state);
+
+        ids.push(allocated.commandId);
+        state = allocated.commandIds;
+      }
+
+      return (
+        new Set(ids).size === ids.length &&
+        Arr.every(ids, (id, index) => id === `${session}:${start + index}`)
+      );
+    },
+  );
+
+  property(
+    "keeps two sessions apart at the same counter",
+    Arbitrary.all({
+      left: Arbitrary.schema(Schema.String),
+      right: Arbitrary.schema(Schema.String),
+      sent: Arbitrary.schema(counter),
+    }),
+    ({ left, right, sent }) =>
+      left === right ||
+      next(CommandIds.make({ session: left, sent })).commandId !==
+        next(CommandIds.make({ session: right, sent })).commandId,
+  );
+});
