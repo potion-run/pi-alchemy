@@ -14,7 +14,8 @@ conversation -> env(target, context) -> ExecutionEnv -> the agent's tools
 
 `Agent.define({ env })` owns that function; the host calls it with the
 conversation id, the configured `cwd`, and the session's Harness as `read`. The
-open `AgentSession` exposes the same value as `session.environment`, so an
+open `AgentSession` exposes the same value as `session.environment` (an
+`Option<ExecutionEnv>`; `None` when the definition has no `env`), so an
 app-owned route reads the files through the environment the agent uses instead
 of deriving a second one.
 

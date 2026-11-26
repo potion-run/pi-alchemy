@@ -49,7 +49,7 @@ suite. A custom host supplies `AgentHostPlatform` and `AgentLiveSockets` to
 
 | Export                                     | What it does                                                                                                                     |
 | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `AgentSession` / `agentSession`            | One session per platform instance, its single alarm, and the conversation's `environment`.                                       |
+| `AgentSession` / `agentSession`            | One session per platform instance, its single alarm, and the conversation's `environment` as `Option<ExecutionEnv>`.             |
 | `agentObject`                              | The Durable Object handlers: the published Api, the live route, and the failed-Harness policy.                                   |
 | `hibernatingAgentLive`                     | The live transport. Keeps a schema-versioned attachment and rebuilds its sockets from `all()`.                                   |
 | `AgentLiveSockets`                         | What a host supplies to that transport: `accept`, `all`, and `attachments`.                                                      |
