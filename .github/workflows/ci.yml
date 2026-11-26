@@ -93,6 +93,10 @@ jobs:
     env:
       E2B_API_KEY: ${{ secrets.E2B_API_KEY }}
       DAYTONA_API_KEY: ${{ secrets.DAYTONA_API_KEY }}
+      # `E2B_TEMPLATE` is the alias the suite resolves; `E2B_TEMPLATE_ID` names
+      # the template directly for a key that may not read the alias.
+      E2B_TEMPLATE: ${{ vars.E2B_TEMPLATE }}
+      E2B_TEMPLATE_ID: ${{ vars.E2B_TEMPLATE_ID }}
     steps:
       - uses: actions/checkout@v4
 

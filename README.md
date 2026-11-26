@@ -203,10 +203,11 @@ E2B_API_KEY=... pnpm test:e2e
 DAYTONA_API_KEY=... pnpm test:e2e
 ```
 
-Optional knobs: `E2B_TEMPLATE` (template alias, default `base`) and
-`DAYTONA_E2E_NAME` (sandbox name prefix, default `pi-e2e`). Both sandboxes are
-deleted in `afterAll`; the E2B one also gets a 10-minute auto-pausing timeout as
-a leak backstop.
+Optional knobs: `E2B_TEMPLATE` (template alias, default `base`),
+`E2B_TEMPLATE_ID` (template id, skips the alias lookup a key may not be allowed
+to make), and `DAYTONA_E2E_NAME` (sandbox name prefix, default `pi-e2e`). Both
+sandboxes are deleted in `afterAll`; the E2B one also gets a 10-minute
+auto-pausing timeout as a leak backstop.
 
 ## Install
 

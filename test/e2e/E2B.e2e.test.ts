@@ -12,12 +12,31 @@ const apiKey = credentialsOf("E2B_API_KEY");
 
 const template = process.env.E2B_TEMPLATE ?? "base";
 
+// A key that does not own `base` cannot resolve its alias (`GET
+// /templates/aliases/base` answers 403) while `createSandbox` accepts the same
+// name in `templateID`; naming the template by id skips the lookup entirely.
+const templateId = process.env.E2B_TEMPLATE_ID;
+
 const conversationId = ROOT_CONVERSATION_ID;
 
 interface LiveOptions {
   create: { timeout: number; autoPause: boolean };
   cwd?: string;
 }
+
+interface ClientOptions {
+  apiKey: string;
+  template: string;
+  templateId?: string;
+}
+
+const clientOptionsOf = (): ClientOptions => {
+  const options: ClientOptions = { apiKey: Option.getOrElse(apiKey, () => ""), template };
+
+  if (templateId !== undefined) options.templateId = templateId;
+
+  return options;
+};
 
 const optionsOf = (create: LiveOptions["create"], cwd?: string): SandboxEnvOptions => {
   const options: LiveOptions = { create };
@@ -30,7 +49,7 @@ const optionsOf = (create: LiveOptions["create"], cwd?: string): SandboxEnvOptio
 const sandbox = { timeout: 600, autoPause: true };
 
 describe.skipIf(Option.isNone(apiKey))("E2B sandbox (live)", () => {
-  const real = makeRealE2B({ apiKey: Option.getOrElse(apiKey, () => ""), template });
+  const real = makeRealE2B(clientOptionsOf());
 
   const open: OpenLiveEnvironment = (cwd) =>
     Effect.runPromise(
