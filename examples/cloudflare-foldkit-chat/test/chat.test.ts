@@ -1,20 +1,20 @@
-/* oxlint-disable effecttsgo/unstable-api-usage -- the Workerd suite drives the published RPC surface, whose effect/http and effect/rpc types are pinned exactly. */
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import type { AgentClient } from "@potion.run/pi-alchemy";
 import { evictDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
-import * as Predicate from "effect/Predicate";
-import * as Queue from "effect/Queue";
-import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
-import { Chat, ChatApi } from "../src/client/api.ts";
-import { Message, init, subscriptions, update } from "../src/client/main.ts";
+import { ChatApi } from "../src/auth.ts";
+import { attributedPrompt } from "../src/identity.ts";
+import { sessionAgentPath, sessionPath } from "../src/routes.ts";
+
+const root = ROOT_CONVERSATION_ID;
+
+const auth = (username: string) => ({ headers: { "x-chat-user": username } });
 
 /** Routes the RPC client's HTTP requests through the Worker, as the browser does. */
 const workerHttpClient = (): Layer.Layer<HttpClient.HttpClient> =>
@@ -30,94 +30,118 @@ const workerHttpClient = (): Layer.Layer<HttpClient.HttpClient> =>
     ),
   );
 
-const clientOf = () =>
-  ChatApi.layerClientHttp("https://example.com/api/agent").pipe(Layer.provide(workerHttpClient()));
+const withAgent = <A, E>(
+  sessionId: string,
+  use: (client: AgentClient) => Effect.Effect<A, E>,
+): Promise<A> =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* ChatApi.clientHttp(
+          `https://example.com${sessionAgentPath(sessionId)}`,
+        ).pipe(Effect.provide(workerHttpClient()));
 
-const note = (text: string) =>
-  ({ type: "write", entry: { kind: "app.note", data: { text } } }) as const;
+        return yield* use(client);
+      }),
+    ),
+  );
+
+const entryText = (entry: {
+  readonly model?: readonly { readonly role: string; readonly content: unknown }[];
+}): string => {
+  const message = entry.model?.[0];
+
+  if (message === undefined) return "";
+
+  return typeof message.content === "string"
+    ? message.content
+    : Array.isArray(message.content)
+      ? message.content
+          .flatMap((part) =>
+            typeof part === "object" &&
+            part !== null &&
+            "type" in part &&
+            part.type === "text" &&
+            "text" in part
+              ? [String(part.text)]
+              : [],
+          )
+          .join("\n")
+      : "";
+};
 
 describe("Cloudflare Foldkit chat", () => {
-  it("serves the Foldkit command through the Worker and keeps the note across eviction", async () => {
-    const result = await Effect.runPromise(
-      Chat.Submit({
-        conversationId: ROOT_CONVERSATION_ID,
-        draft: note("through the Worker"),
-        commandId: "foldkit:0",
-      }).effect.pipe(Effect.provide(clientOf())),
-    );
-
-    expect(result).toMatchObject({ _tag: "SucceededSubmit" });
-
-    await evictDurableObject(env.SESSIONS.getByName("demo"));
-
-    const page = await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const client = yield* ChatApi.clientHttp("https://example.com/api/agent").pipe(
-            Effect.provide(workerHttpClient()),
-          );
-
-          return yield* client.conversation(ROOT_CONVERSATION_ID).entries();
-        }),
-      ),
-    );
-
-    expect(page.items[0]?.kind).toBe("app.note");
-    expect(page.items[0]?.data).toStrictEqual({ text: "through the Worker" });
-  });
-
-  it("folds the conversation subscription into the app's view", async () => {
-    const result = await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const layer = clientOf();
-          const queue = yield* Queue.unbounded<Message>();
-
-          const fiber = yield* subscriptions.conversation
-            .dependenciesToStream({ conversationId: ROOT_CONVERSATION_ID, isEnabled: true })
-            .pipe(
-              Stream.runForEach((message) => Queue.offer(queue, message).pipe(Effect.asVoid)),
-              Effect.provide(layer),
-              Effect.forkChild,
-            );
-
-          const first = yield* Queue.take(queue);
-
-          const submitted = yield* Chat.Submit({
-            conversationId: ROOT_CONVERSATION_ID,
-            draft: note("from the live view"),
-            commandId: "foldkit:1",
-          }).effect.pipe(Effect.provide(layer));
-
-          const second = yield* Queue.take(queue).pipe(Effect.timeout("5 seconds"));
-
-          yield* Fiber.interrupt(fiber);
-
-          return { first, submitted, second };
-        }),
-      ),
-    );
-
-    expect(Predicate.isTagged(result.first, "ReceivedConversation")).toBe(true);
-    expect(Predicate.isTagged(result.submitted, "SucceededSubmit")).toBe(true);
-    expect(Predicate.isTagged(result.second, "ReceivedConversation")).toBe(true);
-    expect(
-      Predicate.isTagged(result.second, "ReceivedConversation")
-        ? Arr.some(result.second.view.entries, (entry) => entry.kind === "app.note")
-        : false,
-    ).toBe(true);
-  });
-
-  it("allocates a command id and turns the draft into a write command", () => {
-    const model = init({ session: "test" }).model;
-    const typed = update(model, Message.UpdatedDraft({ value: "hello" }));
-    const sent = update(typed.model, Message.SubmittedDraft());
-    const command = sent.commands?.[0];
-
-    expect(command?.name).toBe("Submit");
-    expect(command?.args).toMatchObject({
-      commandId: "test:0",
-      draft: { type: "write", entry: { kind: "app.note", data: { text: "hello" } } },
+  it("creates an opaque session URL", async () => {
+    const response = await exports.default.fetch("https://example.com/api/sessions", {
+      method: "POST",
     });
+
+    expect(response.status).toBe(201);
+    const result = await response.json<{ sessionId: string; url: string }>();
+    expect(result.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(result.url).toBe(sessionPath(result.sessionId));
+  });
+
+  it("answers an attributed prompt with the emulate.dev OpenAI endpoint", async () => {
+    const sessionId = "foldkit-emulate-openai";
+    const text = attributedPrompt("Alice", "hello from the foldkit suite");
+
+    await withAgent(sessionId, (client) =>
+      Effect.gen(function* () {
+        const accepted = yield* client
+          .conversation(root)
+          .submit(
+            { type: "input", content: text, whenBusy: "followUp" },
+            { ...auth("Alice"), commandId: "foldkit-emulate-1" },
+          );
+        const settled = yield* client.conversation(root).wait(accepted.submissionId, auth("Alice"));
+
+        expect(settled.status).toBe("done");
+
+        const page = yield* client.conversation(root).entries({}, auth("Alice"));
+        const assistant = page.items.find((entry) => entry.model?.[0]?.role === "assistant");
+
+        expect(assistant).toBeDefined();
+        expect(entryText(assistant!)).toContain("hello from the foldkit suite");
+      }),
+    );
+  }, 30_000);
+
+  it("keeps a committed write across an object eviction", async () => {
+    const sessionId = "foldkit-eviction";
+    const note = {
+      type: "write",
+      entry: { kind: "app.note", data: { text: "survives" } },
+    } as const;
+
+    await withAgent(sessionId, (client) =>
+      client.conversation(root).submit(note, { ...auth("Alice"), commandId: "note-1" }),
+    );
+
+    await evictDurableObject(env.SESSIONS.getByName(sessionId));
+
+    await withAgent(sessionId, (client) =>
+      Effect.gen(function* () {
+        const page = yield* client.conversation(root).entries({}, auth("Alice"));
+
+        expect(page.items[0]?.kind).toBe("app.note");
+        expect(page.items[0]?.data).toStrictEqual({ text: "survives" });
+      }),
+    );
+  });
+
+  it("refuses a call without the demo's caller identity", async () => {
+    const sessionId = "foldkit-identity";
+
+    await withAgent(sessionId, (client) =>
+      Effect.gen(function* () {
+        const refused = yield* client.Conversations.list().pipe(Effect.flip);
+
+        expect(refused._tag).toBe("AgentApiError");
+        expect("message" in refused ? refused.message : "").toContain("Fix:");
+
+        yield* client.Conversations.list(auth("Alice"));
+      }),
+    );
   });
 });

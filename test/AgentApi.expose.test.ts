@@ -2,13 +2,18 @@
 /* oxlint-disable anti-slop/no-unknown-parameters -- this suite opens a subset Api through one helper; the erased slot is rebound to the subset's own client. */
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Order from "effect/Order";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as S from "effect/String";
 import { AgentApi, agentApiHandler, type AgentClient } from "../src/AgentApi.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
@@ -53,6 +58,35 @@ const BrowserApi = AgentApi.subset({
   expose: ["Conversation.watch", "Entries.list"],
 });
 
+/** The full group's tags, and a mask of the calls a generated subset keeps. */
+const tags = Arr.fromIterable(AgentApi.group.requests.keys());
+
+const masks = Arbitrary.all(Arr.map(tags, () => Arbitrary.schema(Schema.Boolean)));
+
+const exposedOf = (mask: ReadonlyArray<boolean>): ReadonlyArray<string> =>
+  Arr.filter(tags, (_tag, index) => mask[index] === true);
+
+const keysOf = (group: {
+  readonly requests: ReadonlyMap<string, unknown>;
+}): ReadonlyArray<string> => Arr.sort(Arr.fromIterable(group.requests.keys()), Order.String);
+
+const sameKeys = (left: ReadonlyArray<string>, right: ReadonlyArray<string>): boolean =>
+  left.length === right.length && Arr.every(left, (tag, index) => tag === right[index]);
+
+/** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => boolean,
+): void =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 100, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
 /** The exposed Api's client, presented as the common `AgentClient` this suite asserts on. */
 // SAFETY: the subset publishes the calls this suite reads; the connect effect is rebound to the common client shape.
 const browserConnect: Connect = BrowserApi.clientHttp as never;
@@ -70,6 +104,56 @@ describe("AgentApi.subset", () => {
       "Conversation.watch",
       "Entries.list",
     ]);
+  });
+
+  property("publishes exactly the calls it is given, as the group's own RPCs", masks, (mask) => {
+    const exposed = exposedOf(mask);
+    const subset = AgentApi.subset({ expose: exposed });
+
+    return (
+      sameKeys(keysOf(subset.group), Arr.sort(exposed, Order.String)) &&
+      Arr.every(
+        exposed,
+        (tag) => subset.group.requests.get(tag) === AgentApi.group.requests.get(tag),
+      )
+    );
+  });
+
+  property("publishes a repeated tag once", masks, (mask) => {
+    const exposed = exposedOf(mask);
+    const once = AgentApi.subset({ expose: exposed });
+    const twice = AgentApi.subset({ expose: [...exposed, ...exposed] });
+
+    return sameKeys(keysOf(once.group), keysOf(twice.group));
+  });
+
+  property("is idempotent on its own calls", masks, (mask) => {
+    const exposed = exposedOf(mask);
+    const once = AgentApi.subset({ expose: exposed });
+    const twice = once.subset({ expose: exposed });
+
+    return (
+      sameKeys(keysOf(once.group), keysOf(twice.group)) &&
+      Arr.every(exposed, (tag) => once.group.requests.get(tag) === twice.group.requests.get(tag))
+    );
+  });
+
+  const unknownTags = Arbitrary.schema(Schema.String).pipe(
+    Arbitrary.filter((tag) => !AgentApi.group.requests.has(tag)),
+  );
+
+  property("refuses a tag the group does not hold, and says how to fix it", unknownTags, (tag) => {
+    try {
+      AgentApi.subset({ expose: [tag] });
+
+      return false;
+    } catch (error) {
+      return (
+        Schema.is(AgentApiConfigError)(error) &&
+        S.includes(tag)(error.message) &&
+        S.includes("Fix:")(error.message)
+      );
+    }
   });
 
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {

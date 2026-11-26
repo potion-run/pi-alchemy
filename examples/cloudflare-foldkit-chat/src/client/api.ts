@@ -1,11 +1,12 @@
-import { AgentApi, type ClientKey } from "@potion.run/pi-alchemy";
+import type { ClientKey } from "@potion.run/pi-alchemy";
 import { agentFoldkit } from "@potion.run/pi-alchemy/AgentFoldkit";
+import { ChatApi } from "../auth.ts";
 
-/** The app's Api: the agent's published calls, no middleware in this example. */
-export const ChatApi = AgentApi.make("ChatApi");
+/** The session's published AgentApi, the same declaration the Worker serves. */
+export { ChatApi };
 
 /** Commands and Subscriptions for the app, over `ChatApi.Client`. */
 export const Chat = agentFoldkit(ChatApi);
 
-/** The client service the Foldkit runtime provides in `entry.ts`. */
+/** The client service the session runtime provides. */
 export type ChatClient = ClientKey<"ChatApi">;

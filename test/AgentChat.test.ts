@@ -140,6 +140,52 @@ describe("AgentChat", () => {
         }),
     );
 
+    it.effect("forks a conversation at a committed entry through the fork atom", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+        const { chat, registry } = yield* openChat(agent);
+
+        yield* agent.submit({
+          type: "write",
+          entry: { kind: "app.note", data: { text: "fork me" } },
+        });
+
+        const entries = yield* agent.entries();
+        const entryId = entries[0]?.id;
+
+        if (entryId === undefined) throw new Error("the note did not land");
+
+        yield* Effect.sync(() => registry.mount(chat.ForkConversation));
+        yield* Effect.sync(() =>
+          registry.set(chat.ForkConversation, {
+            conversationId: agent.conversationId,
+            entryId,
+            commandId: "chat-fork-1",
+          }),
+        );
+
+        const forked = yield* awaitSettled(
+          registry,
+          chat.ForkConversation,
+          AsyncResult.value,
+          "the ForkConversation result",
+        );
+
+        expect(forked.conversationId).toBeGreaterThan(agent.conversationId);
+
+        const copied = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* AgentApi.clientInProcess(agent);
+
+            return yield* client.conversation(forked.conversationId).entries();
+          }),
+        );
+
+        expect(copied.items[0]?.kind).toBe("app.note");
+        expect(copied.items[0]?.data).toStrictEqual({ text: "fork me" });
+      }),
+    );
+
     it.effect("folds a snapshot and a committed app.note into the live conversation view", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });

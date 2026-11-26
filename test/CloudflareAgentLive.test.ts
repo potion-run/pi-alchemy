@@ -30,6 +30,16 @@ const stateOf = (
   };
 };
 
+type AutoResponsePair = { readonly request: string; readonly response: string };
+
+type AutoResponseConstructor = new (request: string, response: string) => AutoResponsePair;
+
+/** The runtime's auto-response constructor, which workerd exposes and Node does not. */
+// SAFETY: Node's `globalThis` has no auto-response constructor; the adapter reads it only when a runtime provides one, and the test below installs it for its own case.
+const globalWithAutoResponse = globalThis as typeof globalThis & {
+  WebSocketRequestResponsePair?: AutoResponseConstructor;
+};
+
 describe("cloudflareAgentSockets", () => {
   it.effect("reads every socket the runtime holds, by tag", () => {
     const held = socket();
@@ -92,5 +102,68 @@ describe("cloudflareAgentSockets", () => {
 
       expect(reasons).toStrictEqual([Option.some("Agent activation reset")]);
     });
+  });
+
+  it.effect("wraps the auto-response pair in the runtime's own constructor", () => {
+    const created: Array<AutoResponsePair> = [];
+
+    class NativePair implements AutoResponsePair {
+      readonly request: string;
+      readonly response: string;
+
+      constructor(request: string, response: string) {
+        this.request = request;
+        this.response = response;
+        created.push(this);
+      }
+    }
+
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        globalWithAutoResponse.WebSocketRequestResponsePair = NativePair;
+      }),
+      () =>
+        Effect.gen(function* () {
+          let current: Option.Option<AutoResponsePair> = Option.none();
+          const written: Array<AutoResponsePair> = [];
+
+          const state = stateOf({
+            getWebSocketAutoResponse: () => Option.getOrNull(current),
+            setWebSocketAutoResponse: (pair) => {
+              current = Option.fromNullishOr(pair);
+
+              if (pair !== null) written.push(pair);
+            },
+          });
+
+          const heartbeat = cloudflareAgentSockets(state).heartbeat;
+
+          if (heartbeat === undefined) {
+            return yield* Effect.die(
+              new Error("The adapter served no heartbeat on a runtime with auto-response."),
+            );
+          }
+
+          expect(heartbeat.get()).toBeNull();
+
+          // The caller names the encoded RPC pair; the runtime needs its own object.
+          heartbeat.set({ request: "ping", response: "pong" });
+
+          expect(created).toHaveLength(1);
+          expect(created[0]?.request).toBe("ping");
+          expect(created[0]?.response).toBe("pong");
+          expect(written).toHaveLength(1);
+          expect(written[0]).toBe(created[0]);
+          expect(heartbeat.get()).toBe(created[0]);
+
+          heartbeat.set(null);
+
+          expect(Option.isNone(current)).toBe(true);
+        }),
+      () =>
+        Effect.sync(() => {
+          delete globalWithAutoResponse.WebSocketRequestResponsePair;
+        }),
+    );
   });
 });

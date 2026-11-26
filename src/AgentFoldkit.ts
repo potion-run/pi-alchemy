@@ -676,10 +676,9 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
                     return [view, [options.onFailed(frame.message)]];
                   },
                 ),
-                catchReadCause(options, denials),
               );
           }),
-        ),
+        ).pipe(catchReadCause(options, denials)),
     );
 
   const watchActivity = <Model, WatchMessage>(
@@ -696,10 +695,9 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
 
             return running.Activity.watch(callOptions(headers)).pipe(
               Stream.map((graph) => options.onGraph(graph)),
-              catchReadCause(options, denials),
             );
           }),
-        ),
+        ).pipe(catchReadCause(options, denials)),
     );
 
   const watchConversations = <Model, WatchMessage>(
@@ -720,10 +718,9 @@ export function agentFoldkit<Name extends string, Rpcs extends Rpc.Any>(
                   ? options.onSnapshot(frame.conversations)
                   : options.onChanged(frame.conversation),
               ),
-              catchReadCause(options, denials),
             );
           }),
-        ),
+        ).pipe(catchReadCause(options, denials)),
     );
 
   return {

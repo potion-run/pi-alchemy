@@ -21,6 +21,7 @@ import {
   type AgentObjectCore,
   type AgentObjectOptions,
   type AgentObjectRuntime,
+  type AgentObjectSocketHandlers,
 } from "./AgentObject.ts";
 import type { AgentSession } from "./AgentSession.ts";
 import type { AgentModelError } from "./Errors.ts";
@@ -64,6 +65,11 @@ export interface RivetAgentObjectOptions<Methods extends Record<string, unknown>
   readonly onHarnessClosed?: RivetAgentObjectHarnessClosedHandler;
   /** Serve the agent's live reads over a WebSocket at this path. */
   readonly live?: HibernatingAgentLiveOptions;
+  /**
+   * Sockets the app accepted for its own protocol, e.g. presence. The agent's
+   * live transport ignores them, so both share the actor's socket API.
+   */
+  readonly socketHandlers?: AgentObjectSocketHandlers;
   /**
    * Built once, inside the actor's scope, before the session opens. Compose
    * the graph yourself: `bridge.layer.pipe(Layer.provide(Handlers))`.

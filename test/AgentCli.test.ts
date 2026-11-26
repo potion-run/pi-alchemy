@@ -2,6 +2,7 @@
 import { createModels } from "@earendil-works/pi-ai/models";
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
@@ -13,14 +14,48 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
-import { AgentApi, agentApiHandler } from "../src/AgentApi.ts";
-import { agentCli } from "../src/AgentCli.ts";
+import { AgentApi, agentApiHandler, type AgentApiTag } from "../src/AgentApi.ts";
+import { agentCli, kebab } from "../src/AgentCli.ts";
 import { AgentApiConfigError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable, type AgentHandle } from "../src/PiDurable.ts";
 
 const models = createModels();
+
+/** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => boolean,
+): void =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 200, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+/** Every call the Api publishes, and the one-shot subset a CLI may expose. */
+// SAFETY: every key of `AgentApi.group.requests` is one of `AgentApiTag`; the map's key type erases the union.
+const allTags = Arr.fromIterable(AgentApi.group.requests.keys()) as ReadonlyArray<AgentApiTag>;
+
+const requests = Arr.fromIterable(AgentApi.group.requests.values());
+
+const oneShotTags = Arr.map(
+  Arr.filter(requests, (rpc) => !RpcSchema.isStreamSchema(rpc.successSchema)),
+  (rpc) => rpc._tag,
+);
+
+const oneShots = new Set(oneShotTags);
+
+const masks = Arbitrary.all(Arr.map(allTags, () => Arbitrary.schema(Schema.Boolean)));
+
+/** The connect effect is only read at construction, never run by the laws below. */
+// SAFETY: `agentCli` reads `expose` and builds commands without evaluating `connect`.
+const connect = AgentApi.clientHttp("http://test/api/agent") as never;
 
 /** A CLI call with no credentials. */
 class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
@@ -172,5 +207,57 @@ describe("agentCli", () => {
     expect(() => agentCli(connect, { expose: ["Conversation.watch"] })).toThrow(
       /"Submit".*"Entries.list"/,
     );
+  });
+
+  it("gives every one-shot call a distinct subcommand name that no root flag owns", () => {
+    const reserved = new Set(["json", "help", "version", "wizard", "completions", "log-level"]);
+    const names = Arr.map(oneShotTags, kebab);
+
+    expect(new Set(names).size).toBe(names.length);
+    expect(Arr.every(names, (name) => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(name))).toBe(true);
+    expect(Arr.filter(names, (name) => reserved.has(name))).toStrictEqual([]);
+  });
+
+  const segment = Arbitrary.schema(
+    Schema.Literals(["A", "Alpha", "HTTP", "IDs", "X", "x", "v2", "2fa", "CONVERSATION"]),
+  );
+
+  const separator = Arbitrary.schema(Schema.Literals([".", "_", " ", "-", ""]));
+
+  const tagNames = Arbitrary.array(Arbitrary.all({ segment, separator }), {
+    minLength: 1,
+    maxLength: 4,
+  }).pipe(
+    Arbitrary.map((parts) =>
+      Arr.join(
+        Arr.map(parts, ({ segment: part, separator: gap }, index) =>
+          index === 0 ? part : `${gap}${part}`,
+        ),
+        "",
+      ),
+    ),
+  );
+
+  property(
+    "turns a tag-shaped name into lowercase words joined by single dashes",
+    tagNames,
+    (name) => {
+      const command = kebab(name);
+
+      return /^[a-z0-9]+(-[a-z0-9]+)*$/.test(command) && kebab(command) === command;
+    },
+  );
+
+  property("refuses exactly the lists that name a stream", masks, (mask) => {
+    const expose = Arr.filter(allTags, (_tag, index) => mask[index] === true);
+    const refuses = Arr.some(expose, (tag) => !oneShots.has(tag));
+
+    try {
+      const built = agentCli(connect, { expose });
+
+      return !refuses && built !== undefined;
+    } catch (error) {
+      return refuses && Schema.is(AgentApiConfigError)(error);
+    }
   });
 });

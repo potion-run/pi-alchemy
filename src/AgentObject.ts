@@ -154,8 +154,8 @@ const servesPath = (route: AgentApiRoute, pathname: string): boolean =>
  * Adapt an app's options to the core, with the platform's context projection.
  * Only the platform's route changes; the rest is copied as-is. The hooks are
  * adapted only when the app supplied them, so the platform's closure never
- * invents a handler. `socketHandlers` is absent on purpose: the core owns their
- * dispatch (see {@link AgentObjectOptions.socketHandlers}).
+ * invents a handler. `socketHandlers` is forwarded unchanged: the core is their
+ * only dispatcher (see {@link AgentObjectOptions.socketHandlers}).
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the app's options and the platform's projection are the whole input; a pipeable form would pick one arbitrarily.
 export const coreOptionsOf = <FetchRoute, ClosedRoute>(
@@ -165,6 +165,7 @@ export const coreOptionsOf = <FetchRoute, ClosedRoute>(
     readonly live?: HibernatingAgentLiveOptions;
     readonly provide?: Layer.Layer<never>;
     readonly api?: AgentObjectApiOptions;
+    readonly socketHandlers?: AgentObjectSocketHandlers;
   },
   adapt: {
     readonly fetch: (
@@ -182,6 +183,8 @@ export const coreOptionsOf = <FetchRoute, ClosedRoute>(
   const core: AgentObjectOptions = {};
 
   if (options.live !== undefined) core.live = options.live;
+
+  if (options.socketHandlers !== undefined) core.socketHandlers = options.socketHandlers;
 
   if (options.provide !== undefined) core.provide = options.provide;
 

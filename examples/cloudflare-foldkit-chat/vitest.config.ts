@@ -1,11 +1,15 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 const packageRoot = new URL("../../src/", import.meta.url).pathname;
 
 export default defineConfig({
   // Workerd cannot read Vitest 5's host-filesystem module cache.
-  test: { fsModuleCache: false },
+  test: {
+    fsModuleCache: false,
+    globalSetup: "./test/emulator.ts",
+    exclude: [...configDefaults.exclude, "test/e2e/**"],
+  },
   resolve: {
     // Test the workspace package from source, without requiring `lib/`.
     alias: [
@@ -19,7 +23,12 @@ export default defineConfig({
       // own file (checked in), not part of the deploy path: `alchemy.run.ts`
       // declares the class and the namespace.
       wrangler: { configPath: "./wrangler.test.jsonc" },
-      miniflare: { bindings: { OPENAI_API_KEY: "test-openai-key" } },
+      miniflare: {
+        bindings: {
+          OPENAI_API_KEY: "test-openai-key",
+          OPENAI_BASE_URL: "http://127.0.0.1:4014/v1",
+        },
+      },
     }),
   ],
 });
