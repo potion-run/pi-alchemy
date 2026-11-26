@@ -23,6 +23,7 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Scope from "effect/Scope";
@@ -552,7 +553,8 @@ describe("RivetAgentObject", () => {
             }),
           entries: () => session.agent.entries(),
         }),
-        fetch: (request) => Response.json({ path: new URL(request.url).pathname }),
+        fetch: (request) =>
+          Effect.succeed(HttpServerResponse.jsonUnsafe({ path: new URL(request.url).pathname })),
       });
 
       yield* Effect.scoped(
@@ -568,12 +570,14 @@ describe("RivetAgentObject", () => {
 
           if (record.fetch === undefined) throw new Error("the object served no fetch");
 
-          const response = yield* record.fetch.pipe(
-            Effect.provideService(
-              HttpServerRequest.HttpServerRequest,
-              HttpServerRequest.fromWeb(new Request("https://agent.test/ping")),
+          const response = yield* Effect.scoped(
+            record.fetch.pipe(
+              Effect.provideService(
+                HttpServerRequest.HttpServerRequest,
+                HttpServerRequest.fromWeb(new Request("https://agent.test/ping")),
+              ),
+              Effect.provideService(DurableObjectState, actor.state),
             ),
-            Effect.provideService(DurableObjectState, actor.state),
           );
 
           expect(response.status).toBe(200);

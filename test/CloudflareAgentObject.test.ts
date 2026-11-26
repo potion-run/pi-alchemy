@@ -321,10 +321,12 @@ describe("CloudflareAgentObject", () => {
       const App = CloudflareAgentObject<ObjectEnv>(Assistant, {
         config: () => Assistant.config,
         fetch: (request, route) =>
-          Response.json({
-            path: new URL(request.url).pathname,
-            kinds: route.session.agent.conversationId,
-          }),
+          Effect.succeed(
+            HttpServerResponse.jsonUnsafe({
+              path: new URL(request.url).pathname,
+              kinds: route.session.agent.conversationId,
+            }),
+          ),
       });
 
       const app = new App(makeState().state, env());
@@ -361,7 +363,7 @@ describe("CloudflareAgentObject", () => {
         config: () => Assistant.config,
         provide: bridge,
         api: { path: "/api/agent" },
-        fetch: () => Response.json({ source: "app" }),
+        fetch: () => Effect.succeed(HttpServerResponse.jsonUnsafe({ source: "app" })),
       });
 
       const object = new AssistantObject(fake.state, env());

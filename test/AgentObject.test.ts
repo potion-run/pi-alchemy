@@ -14,12 +14,14 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import type * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as S from "effect/String";
 import * as Agent from "../src/Agent.ts";
 import { AgentApi, AgentApiError } from "../src/AgentApi.ts";
@@ -224,7 +226,7 @@ describe("agentObject", () => {
       Effect.gen(function* () {
         const core = yield* agentObject(
           Assistant.config,
-          { fetch: () => Response.json({ ok: true }) },
+          { fetch: () => Effect.succeed(HttpServerResponse.jsonUnsafe({ ok: true })) },
           runtime(),
         );
 
@@ -239,6 +241,85 @@ describe("agentObject", () => {
         const missing = yield* bare.fetch(new Request("https://agent.test/"));
 
         expect(missing.status).toBe(404);
+      }),
+    ),
+  );
+
+  it.effect("runs the app's fetch with HttpServerRequest and a request scope", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            fetch: () =>
+              Effect.gen(function* () {
+                const request = yield* HttpServerRequest.HttpServerRequest;
+                const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+
+                return HttpServerResponse.jsonUnsafe({ url: web.url });
+              }),
+          },
+          runtime(),
+        );
+
+        const response = yield* fetchWeb(core, new Request("https://agent.test/where"));
+
+        const body = yield* Effect.promise(() => response.json());
+
+        expect(response.status).toBe(200);
+        expect(body).toStrictEqual({ url: "https://agent.test/where" });
+      }),
+    ),
+  );
+
+  it.effect("answers a failing app handler with the failure boundary's 500", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const core = yield* agentObject(
+          Assistant.config,
+          { fetch: () => Effect.die(new Error("boom")) },
+          runtime(),
+        );
+
+        const response = yield* fetchWeb(core, new Request("https://agent.test/boom"));
+
+        expect(response.status).toBe(500);
+      }),
+    ),
+  );
+
+  it.effect("keeps a streamed body's scope open until the body is consumed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const events: Array<string> = [];
+
+        const core = yield* agentObject(
+          Assistant.config,
+          {
+            fetch: () =>
+              Effect.gen(function* () {
+                yield* Effect.addFinalizer(() => Effect.sync(() => events.push("scope-closed")));
+
+                return HttpServerResponse.stream(
+                  Effect.sync(() => {
+                    events.push("produced");
+
+                    return new TextEncoder().encode("streamed");
+                  }).pipe(Stream.fromEffect),
+                );
+              }),
+          },
+          runtime(),
+        );
+
+        const response = yield* fetchWeb(core, new Request("https://agent.test/stream"));
+
+        expect(events).toStrictEqual([]);
+
+        const body = yield* Effect.promise(() => response.text());
+
+        expect(body).toBe("streamed");
+        expect(events).toStrictEqual(["produced", "scope-closed"]);
       }),
     ),
   );
@@ -568,7 +649,10 @@ describe("agentObject", () => {
           Assistant.config,
           {
             api: { path: "/api/agent" },
-            fetch: (request) => Response.json({ path: new URL(request.url).pathname }),
+            fetch: (request) =>
+              Effect.succeed(
+                HttpServerResponse.jsonUnsafe({ path: new URL(request.url).pathname }),
+              ),
           },
           runtime(),
         );

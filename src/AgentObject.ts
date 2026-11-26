@@ -1,12 +1,21 @@
 import type { SessionEnd } from "@earendil-works/pi-durable";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as HttpEffect from "effect/http/HttpEffect";
 import type * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerError from "effect/http/HttpServerError";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as S from "effect/String";
-import { agentApiHandler, type AgentApiOptions } from "./AgentApi.ts";
+import {
+  agentApiHandler,
+  type AgentApiOptions,
+  type HttpEffect as AgentHttpEffect,
+} from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   hibernatingAgentLive,
@@ -81,10 +90,26 @@ export interface AgentObjectSocketHandlers {
   readonly error?: (socket: AgentLiveSocket, error: unknown) => void | Effect.Effect<void>;
 }
 
+/**
+ * An app's own route, as alchemy's object handler is: an `HttpEffect` that
+ * produces an `HttpServerResponse`. The core provides `HttpServerRequest`
+ * (from the platform's web request) and a request scope, answers
+ * `HttpServerError`/`HttpBodyError` the way alchemy's bridge does, and keeps a
+ * streamed body's scope alive with the body.
+ */
+export type AgentObjectFetch = (request: Request, session: AgentSession) => AgentHttpEffect;
+
 /** What an app may add to an object. */
 export interface AgentObjectOptions {
-  /** The app's HTTP surface. Omitted, every request answers 404. */
-  fetch?: (request: Request, session: AgentSession) => Response | Promise<Response>;
+  /**
+   * The app's HTTP surface. Omitted, every request answers 404.
+   *
+   * The `request` argument is the platform's web request; the same request is
+   * also in context as `HttpServerRequest`, so a handler works as the Effect
+   * HTTP code it usually is. Return `HttpServerResponse` values
+   * (`jsonUnsafe`, `text`, `stream`) rather than a web `Response`.
+   */
+  fetch?: AgentObjectFetch;
   /** Replaces the default failed-Harness policy (reset, or log when the host cannot reset). */
   onHarnessClosed?: (end: SessionEnd, session: AgentSession) => void;
   /** Serve the agent's live reads over a WebSocket at this path. */
@@ -167,7 +192,7 @@ const servesPath = (route: AgentApiRoute, pathname: string): boolean =>
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the app's options and the platform's projection are the whole input; a pipeable form would pick one arbitrarily.
 export const coreOptionsOf = <FetchRoute, ClosedRoute>(
   options: {
-    readonly fetch?: (request: Request, route: FetchRoute) => Response | Promise<Response>;
+    readonly fetch?: (request: Request, route: FetchRoute) => AgentHttpEffect;
     readonly onHarnessClosed?: (end: SessionEnd, route: ClosedRoute) => void;
     readonly live?: HibernatingAgentLiveOptions;
     readonly provide?: Layer.Layer<never>;
@@ -176,10 +201,10 @@ export const coreOptionsOf = <FetchRoute, ClosedRoute>(
   },
   adapt: {
     readonly fetch: (
-      fetch: (request: Request, route: FetchRoute) => Response | Promise<Response>,
+      fetch: (request: Request, route: FetchRoute) => AgentHttpEffect,
       request: Request,
       session: AgentSession,
-    ) => Response | Promise<Response>;
+    ) => AgentHttpEffect;
     readonly closed: (
       closed: (end: SessionEnd, route: ClosedRoute) => void,
       end: SessionEnd,
@@ -226,6 +251,62 @@ const serveApi = (
     );
 
     return { path, handler: served.handler };
+  });
+
+/**
+ * Run an app's own route with alchemy's object-handler contract: the failure
+ * boundary, `HttpServerRequest` in context, and effect's request lifecycle, so
+ * a streamed body keeps its scope. The core is neutral and host-agnostic, so it
+ * runs the effect itself instead of leaving the request boundary to a platform
+ * bridge.
+ */
+const appResponse = (
+  handler: AgentObjectFetch,
+  request: Request,
+  session: AgentSession,
+): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
+  Effect.gen(function* () {
+    const answered = yield* Deferred.make<HttpServerResponse.HttpServerResponse>();
+
+    // Under alchemy's bridge the request is already a service (with the
+    // platform's raw body and peer address); only a bare call needs one built
+    // from the web request.
+    const requestService = yield* Effect.map(
+      Effect.serviceOption(HttpServerRequest.HttpServerRequest),
+      Option.getOrElse(() => HttpServerRequest.fromWeb(request)),
+    );
+
+    // `causeResponse` is the failure boundary alchemy's bridge applies: a
+    // Respondable failure keeps its intended response, a client abort answers
+    // 499, and everything else an empty 500. A 5xx whose cause is still
+    // reportable is logged, never echoed to the network.
+    const delivered = handler(request, session).pipe(
+      Effect.catchCause((cause) =>
+        HttpServerError.causeResponse(cause).pipe(
+          Effect.flatMap(([response, reported]) =>
+            response.status < 500 || reported.reasons.length === 0
+              ? Effect.succeed(response)
+              : Effect.logError("The app's HTTP handler failed", Cause.pretty(reported)).pipe(
+                  Effect.as(response),
+                ),
+          ),
+        ),
+      ),
+    );
+
+    // `toHandled` installs the request scope the handler runs in and hands the
+    // response over before closing it, so a streamed body keeps that scope
+    // until the body exits.
+    yield* HttpEffect.toHandled(delivered, (_request, response) =>
+      Deferred.succeed(
+        answered,
+        HttpServerResponse.omitsBody(response, request.method === "HEAD")
+          ? response
+          : HttpEffect.scopeTransferToStream(response),
+      ),
+    ).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, requestService));
+
+    return yield* Deferred.await(answered);
   });
 
 /**
@@ -325,10 +406,7 @@ export const agentObject = <R = never>(
             return HttpServerResponse.text("Not found", { status: 404 });
           }
 
-          // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- the app's handler is a platform boundary: a throw is a defect the platform reports, not a typed agent failure.
-          const response = yield* Effect.promise(() => Promise.resolve(handler(request, session)));
-
-          return HttpServerResponse.fromWeb(response);
+          return yield* appResponse(handler, request, session);
         }),
       webSocketMessage: (socket, message) =>
         Effect.gen(function* () {

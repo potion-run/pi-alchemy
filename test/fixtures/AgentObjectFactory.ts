@@ -3,6 +3,7 @@
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Redacted from "effect/Redacted";
 import * as Agent from "../../src/Agent.ts";
 import { AgentApiError } from "../../src/AgentApi.ts";
@@ -70,26 +71,28 @@ export class FactoryObject extends CloudflareAgentObject<AgentObjectFactoryEnv>(
             }),
           ),
   },
-  fetch: async (request, { session }) => {
-    const url = new URL(request.url);
+  fetch: (request, { session }) =>
+    Effect.gen(function* () {
+      const url = new URL(request.url);
 
-    if (request.method === "POST" && url.pathname === "/note") {
-      const text = url.searchParams.get("text") ?? "";
+      if (request.method === "POST" && url.pathname === "/note") {
+        const text = url.searchParams.get("text") ?? "";
 
-      await Effect.runPromise(
-        session.agent.submit({ type: "write", entry: { kind: "app.note", data: { text } } }),
-      );
+        // A domain failure becomes a 500 through the handler's failure boundary.
+        yield* Effect.orDie(
+          session.agent.submit({ type: "write", entry: { kind: "app.note", data: { text } } }),
+        );
 
-      const entries = await Effect.runPromise(session.agent.entries());
+        const entries = yield* Effect.orDie(session.agent.entries());
 
-      return Response.json({
-        conversationId: session.agent.conversationId,
-        kinds: entries.map((entry) => entry.kind),
-      });
-    }
+        return HttpServerResponse.jsonUnsafe({
+          conversationId: session.agent.conversationId,
+          kinds: entries.map((entry) => entry.kind),
+        });
+      }
 
-    return Response.json({ conversationId: session.agent.conversationId });
-  },
+      return HttpServerResponse.jsonUnsafe({ conversationId: session.agent.conversationId });
+    }),
 }) {}
 
 declare global {

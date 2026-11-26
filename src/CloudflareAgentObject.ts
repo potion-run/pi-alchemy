@@ -8,6 +8,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import { configForDefinition, type AgentDefinition } from "./Agent.ts";
+import type { HttpEffect } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   agentObject,
@@ -55,11 +56,15 @@ export interface CloudflareAgentObjectRoute<Env> {
   readonly session: AgentSession;
 }
 
-/** An app's request handler; a class that needs no HTTP surface omits it and answers 404. */
+/**
+ * An app's request handler, as alchemy's object handler is: an `HttpEffect`
+ * returning an `HttpServerResponse`, with `HttpServerRequest` and a request
+ * scope provided. A class that needs no HTTP surface omits it and answers 404.
+ */
 export type CloudflareAgentObjectFetch<Env> = (
   request: Request,
   route: CloudflareAgentObjectRoute<Env>,
-) => Response | Promise<Response>;
+) => HttpEffect;
 
 /** What a replaced Harness-failure handler receives. */
 export interface CloudflareAgentObjectHarnessClosed<Env> {

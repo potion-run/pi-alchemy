@@ -121,6 +121,7 @@ export {
   agentObject,
   type AgentObjectCore,
   type AgentObjectError,
+  type AgentObjectFetch,
   type AgentObjectOptions,
   type AgentObjectRuntime,
 } from "./AgentObject.ts";

@@ -5,6 +5,8 @@ import {
   type CloudflareAgentObjectContext,
 } from "@potion.run/pi-alchemy/CloudflareAgentObject";
 import * as Effect from "effect/Effect";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 export interface AgentEnv {
   readonly OPENAI_API_KEY: string;
@@ -30,6 +32,14 @@ export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, 
     Effect.map((models) => ({ ...Assistant.config, models })),
   ),
   api: { path: "/api/agent" },
+  // The app's own routes are alchemy's object handler: an `HttpEffect` that
+  // returns an `HttpServerResponse`, with `HttpServerRequest` in context.
+  fetch: () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+
+      return HttpServerResponse.text(`The app served ${request.url}`);
+    }),
   // Optional: hibernating live reads, authorized before the socket is accepted.
   live: {
     path: "/api/agent/live",
