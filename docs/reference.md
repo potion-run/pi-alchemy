@@ -150,7 +150,8 @@ Both return a pi-durable `ExecutionEnv` and keep one sandbox per conversation.
 | `Middleware`                                                            | The `RpcMiddleware` adapter `AgentApi` applies, shaped like a domain's.                                                                          |
 
 `/AgentWebSocket` carries the live transport: `agentWebSocketClient`,
-`agentWebSocketHandler`, `agentWebSocketRoute`, and `serveAgentWebSocket`.
+`agentSocketUrl`, `agentWebSocketHandler`, `agentWebSocketRoute`, and
+`serveAgentWebSocket`.
 
 `agentApiHandler` takes an optional `tracing` layer, and `agentTelemetry`
 turns the same tracer into the Harness adapter, so a click, its `Submit`, and

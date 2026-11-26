@@ -10,7 +10,11 @@ import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { AgentApi, agentHybridClient, type HttpEffect } from "../src/AgentApi.ts";
-import { agentWebSocketClient, agentWebSocketHandler } from "../src/AgentWebSocket.ts";
+import {
+  agentSocketUrl,
+  agentWebSocketClient,
+  agentWebSocketHandler,
+} from "../src/AgentWebSocket.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
 import { apiConformance } from "./fixtures/ApiConformance.ts";
@@ -166,5 +170,14 @@ describe("agentWebSocket", () => {
         ),
       );
     }
+  });
+});
+
+describe("agentSocketUrl", () => {
+  it("resolves a relative route and converts an absolute HTTP URL", () => {
+    expect(agentSocketUrl("/api/agent/live")).toBe("ws://localhost/api/agent/live");
+    expect(agentSocketUrl("https://app.test/api/agent/live")).toBe("wss://app.test/api/agent/live");
+    expect(agentSocketUrl("http://app.test/api/agent/live")).toBe("ws://app.test/api/agent/live");
+    expect(agentSocketUrl("wss://app.test/api/agent/live")).toBe("wss://app.test/api/agent/live");
   });
 });

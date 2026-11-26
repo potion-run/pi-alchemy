@@ -218,6 +218,19 @@ export interface AgentWebSocketClientOptions {
 }
 
 /**
+ * The browser-safe socket URL for a live route. An absolute `http(s)` URL keeps
+ * its host and becomes `ws(s)`; a relative path resolves against the page's
+ * origin, so a browser page never repeats the Worker's host.
+ */
+export const agentSocketUrl = (path: string): string => {
+  const url = new URL(path, globalThis.location?.origin ?? "http://localhost");
+
+  url.protocol = S.replace(/^http/, "ws")(url.protocol);
+
+  return url.href;
+};
+
+/**
  * A typed `AgentClient` over one WebSocket to `agentWebSocketRoute`. Every call
  * in the group travels down that socket, so this is the live-read half of the
  * pair: watch a conversation here, and send its writes through `AgentApi.clientHttp`'s
@@ -238,7 +251,7 @@ export const agentWebSocketClient = (
   Effect.gen(function* () {
     const constructor = options.webSocketConstructor ?? Socket.layerWebSocketConstructorGlobal;
 
-    const socket = yield* Socket.makeWebSocket(S.replace(/^http/, "ws")(url), {
+    const socket = yield* Socket.makeWebSocket(agentSocketUrl(url), {
       headers: options.headers,
     }).pipe(Effect.provide(constructor));
 

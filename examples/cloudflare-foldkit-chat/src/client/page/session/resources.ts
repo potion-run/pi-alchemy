@@ -1,17 +1,9 @@
 import type { ClientKey } from "@potion.run/pi-alchemy";
-import { agentWebSocketClient } from "@potion.run/pi-alchemy/AgentWebSocket";
+import { agentSocketUrl, agentWebSocketClient } from "@potion.run/pi-alchemy/AgentWebSocket";
 import * as Layer from "effect/Layer";
 import { sessionAgentLivePath, sessionPresencePath } from "../../../routes.ts";
 import { ChatApi } from "../../api.ts";
 import { Presence, presenceLayer } from "../../domain/presence.ts";
-
-const socketUrl = (path: string): string => {
-  const url = new URL(path, window.location.origin);
-
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-
-  return url.href;
-};
 
 /**
  * The live half of the page: every AgentApi call and live read rides the
@@ -26,9 +18,9 @@ export const sessionResources = (
   Layer.mergeAll(
     Layer.effect(
       ChatApi.Client,
-      agentWebSocketClient(socketUrl(sessionAgentLivePath(sessionId)), {
+      agentWebSocketClient(sessionAgentLivePath(sessionId), {
         retryTransientErrors: true,
       }),
     ),
-    presenceLayer(socketUrl(sessionPresencePath(sessionId, username))),
+    presenceLayer(agentSocketUrl(sessionPresencePath(sessionId, username))),
   );

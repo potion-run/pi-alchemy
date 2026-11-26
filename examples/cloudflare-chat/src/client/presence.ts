@@ -1,3 +1,4 @@
+import { agentSocketUrl } from "@potion.run/pi-alchemy/AgentWebSocket";
 import ReconnectingWebSocket from "partysocket/ws";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parsePresenceServerMessage } from "../presence-wire.ts";
@@ -20,14 +21,6 @@ export interface Presence {
   /** Stop typing immediately, as when the draft is empty or the view is leaving. */
   readonly stopTyping: () => void;
 }
-
-const socketUrl = (sessionId: string, username: string): string => {
-  const url = new URL(sessionPresencePath(sessionId, username), globalThis.location.origin);
-
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-
-  return url.href;
-};
 
 /**
  * The ephemeral typing channel beside `AgentApi`. It only carries presence;
@@ -95,11 +88,15 @@ export const usePresence = (
     activeConversationRef.current = activeConversationId;
     setTypingByConversation({});
 
-    const socket = new ReconnectingWebSocket(socketUrl(sessionId, username), [], {
-      minReconnectionDelay: 250,
-      maxReconnectionDelay: 5_000,
-      reconnectionDelayGrowFactor: 2,
-    });
+    const socket = new ReconnectingWebSocket(
+      agentSocketUrl(sessionPresencePath(sessionId, username)),
+      [],
+      {
+        minReconnectionDelay: 250,
+        maxReconnectionDelay: 5_000,
+        reconnectionDelayGrowFactor: 2,
+      },
+    );
 
     socketRef.current = socket;
 

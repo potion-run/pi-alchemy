@@ -199,7 +199,10 @@ export const liveChat = makeAgentChat(
 `chat.runtime`, `Submit`, and the query atoms stay on the protocol given to
 `makeAgentChat`. Import `agentWebSocketClient` from
 `@potion.run/pi-alchemy/AgentWebSocket`; the live client is built lazily, so no
-socket opens until a live atom is subscribed. Pass `retryTransientErrors: true`
+socket opens until a live atom is subscribed. It accepts a relative path
+(`/api/agent/live`) and resolves it against the page's origin, or an absolute
+`http(s)`/`ws(s)` URL; `agentSocketUrl(path)` applies the same rule to an app's
+own socket route. Pass `retryTransientErrors: true`
 to `agentWebSocketClient` so a dropped live read redials instead of leaving the
 client permanently failed; `resumableConversation` then resumes from the newest
 entry id it saw.
