@@ -194,8 +194,10 @@ Three more suites cover runtimes the Node suite cannot reach:
 All three run in CI alongside every example.
 
 The Rivet platform form is covered by `test/RivetPlatform.test.ts` for the
-route options, the remote stream-error envelope, and the Layer build, and by
-`examples/rivet-object` for the real actor record and its flat RPC surface. A
+route options and the remote stream-error envelope, by
+`test/RivetPlatform.form.test.ts` for the class Layer and pool registration,
+and by `examples/rivet-object` for the real actor record and its flat RPC
+surface. A
 real pool and control-plane deploy stays outside the credential-free gate; a
 fake pool can prove registration but not bundling, node connectivity, or a real
 WebSocket upgrade.
