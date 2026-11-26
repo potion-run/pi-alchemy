@@ -62,7 +62,7 @@ export default CodingWorker.make(
       // The Api runs in the Worker; only the live route is forwarded.
       live: { path: AGENT_LIVE_PATH },
       // The workspace read is the object's own app route.
-      fetch: (request, session) => workspaceResponse(request, { env, session }),
+      fetch: (request, session) => workspaceResponse(request, { session }),
     });
 
     const served = AgentApi.serve(conversations, {

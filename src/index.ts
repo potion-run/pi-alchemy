@@ -157,6 +157,8 @@ export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
 
 export { AgentConversations } from "./AgentConversations.ts";
 
+export { agentRoutes, type AgentRouteOptions, type AgentRoutes } from "./AgentRoutes.ts";
+
 export {
   MemoryAgentObject,
   MemoryAgentPlatform,

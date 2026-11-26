@@ -1,22 +1,4 @@
-/** The browser route that opens one coding session. */
-export const sessionPath = (sessionId: string): string =>
-  `/sessions/${encodeURIComponent(sessionId)}`;
-
-/** The published `AgentApi` route of one session. */
-export const sessionAgentPath = (sessionId: string): string =>
-  `/api/sessions/${encodeURIComponent(sessionId)}/api/agent`;
-
-/** The hibernating live-read socket of one session. */
-export const sessionAgentLivePath = (sessionId: string): string =>
-  `/api/sessions/${encodeURIComponent(sessionId)}/api/agent/live`;
-
-/** The workspace listing route of one session. */
-export const sessionWorkspaceFilesPath = (sessionId: string, path = "."): string =>
-  `/api/sessions/${encodeURIComponent(sessionId)}/api/workspace/files?path=${encodeURIComponent(path)}`;
-
-/** The workspace file-preview route of one session. */
-export const sessionWorkspaceFilePath = (sessionId: string, path: string): string =>
-  `/api/sessions/${encodeURIComponent(sessionId)}/api/workspace/file?path=${encodeURIComponent(path)}`;
+import { agentRoutes } from "@potion.run/pi-alchemy";
 
 /**
  * The routes the `Session` object serves. They carry no session prefix: the
@@ -27,6 +9,31 @@ export const AGENT_PATH = "/api/agent";
 export const AGENT_LIVE_PATH = "/api/agent/live";
 export const WORKSPACE_FILES_PATH = "/api/workspace/files";
 export const WORKSPACE_FILE_PATH = "/api/workspace/file";
+
+/** The public URL shape: page, session, Api, live, and app-owned routes. */
+export const routes = agentRoutes({
+  prefix: "/api/sessions",
+  pagePrefix: "/sessions",
+  apiPath: AGENT_PATH,
+  livePath: AGENT_LIVE_PATH,
+});
+
+/** The browser route that opens one coding session. */
+export const sessionPath = routes.page;
+
+/** The published `AgentApi` route of one session. */
+export const sessionAgentPath = routes.api;
+
+/** The hibernating live-read socket of one session. */
+export const sessionAgentLivePath = routes.live;
+
+/** The workspace listing route of one session. */
+export const sessionWorkspaceFilesPath = (sessionId: string, path = "."): string =>
+  routes.app(sessionId, `${WORKSPACE_FILES_PATH}?path=${encodeURIComponent(path)}`);
+
+/** The workspace file-preview route of one session. */
+export const sessionWorkspaceFilePath = (sessionId: string, path: string): string =>
+  routes.app(sessionId, `${WORKSPACE_FILE_PATH}?path=${encodeURIComponent(path)}`);
 
 export const SESSION_ROUTE = /^\/sessions\/([^/]+)\/?$/;
 

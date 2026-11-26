@@ -55,7 +55,7 @@ const coderFor = (cwd: string) => {
     },
   });
 
-  return { coder, env };
+  return { coder };
 };
 
 const objectClient = (
@@ -89,12 +89,12 @@ describe("coding agent", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const { coder, env } = coderFor(directory);
+          const { coder } = coderFor(directory);
 
           const core = yield* MemoryAgentObject(coder, {
             api: { path: "/api/agent" },
             live: { path: "/api/agent/live" },
-            fetch: (request, session) => workspaceResponse(request, { env, session }),
+            fetch: (request, session) => workspaceResponse(request, { session }),
           });
 
           const client = yield* AgentApi.clientHttp("https://agent.test/api/agent").pipe(
@@ -131,9 +131,9 @@ describe("coding agent", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const { coder, env } = coderFor(directory);
+          const { coder } = coderFor(directory);
           const conversations = yield* MemoryAgentPlatform(coder, {
-            fetch: (request, session) => workspaceResponse(request, { env, session }),
+            fetch: (request, session) => workspaceResponse(request, { session }),
           });
           const serve = AgentApi.serve(conversations, {
             conversationOf: () => "demo",
@@ -170,12 +170,12 @@ describe("coding agent", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const { coder, env } = coderFor(directory);
+          const { coder } = coderFor(directory);
 
           const core = yield* MemoryAgentObject(coder, {
             api: { path: "/api/agent" },
             live: { path: "/api/agent/live" },
-            fetch: (request, session) => workspaceResponse(request, { env, session }),
+            fetch: (request, session) => workspaceResponse(request, { session }),
           });
 
           yield* Effect.promise(() => writeFile(join(directory, "README.md"), "# workspace\n"));
