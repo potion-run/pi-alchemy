@@ -84,6 +84,8 @@ still mounts the object's `api`. The remote surface is guarded by the Worker's
 middleware; the object only exposes the internal RPC methods. A live upgrade
 can be refused in the Worker with `AgentApi.serve(..., { authorizeUpgrade })`,
 before the forward; the object's `live.authorizeUpgrade` still runs after it.
+An app-owned object route (a workspace read, a presence route) is forwarded
+with `AgentApi.serve(..., { forward })`, which returns the object-local path.
 
 In tests, `MemoryAgentPlatform(definition, options)` returns the same namespace
 over `MemoryHost`, so the same Worker handler runs without credentials:
