@@ -302,7 +302,11 @@ a watch returns alchemy's stream envelope. Workers RPC only serves methods on a
 class that extends `cloudflare:workers`'s `DurableObject`, which this
 platform-neutral factory deliberately does not; an app that owns the class and
 needs a Worker's `AgentApi.serve` forwards these methods from a thin
-`DurableObject` subclass. An app that only needs the object's own Api keeps
+`DurableObject` subclass. Bind that class with
+`Cloudflare.DurableObject<Session>`, then pass the binding to
+`cloudflareAgentObjectConversations(SESSIONS, { path, livePath })`: alchemy's
+proxy decodes the envelope methods, and the returned namespace is what
+`AgentApi.serve` consumes. An app that only needs the object's own Api keeps
 `api: {}` and needs no remote methods.
 
 `fetch` is the app's own HTTP surface in alchemy's object-handler shape: an

@@ -57,17 +57,18 @@ suite. A custom host supplies `AgentHostPlatform` and `AgentLiveSockets` to
 
 ## Platforms
 
-| Export                                                              | What it does                                                                                                                                             |
-| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AgentConversationNamespace` / `AgentConversationStub`              | The neutral namespace a Worker routes through: `getByName(name, options)` returns one conversation's `fetch`, `fetcher`, `client`, `root`, and `remote`. |
-| `AgentConversationGetOptions` / `AgentConversationLocationHint`     | A platform's placement hint for a new conversation object, mirroring a Durable Object's `locationHint`.                                                  |
-| `AgentConversations` / `AgentConversations.layer(namespace)`        | The same namespace as a service, for an app that provides the platform as a Layer.                                                                       |
-| `agentRootConversation(client)`                                     | Resolve a stub's root conversation through `Conversations.list`; every platform stub uses it.                                                            |
-| `agentRoutes(options)` / `AgentRoutes`                              | One public session URL shape: `page`, `path`, `api`, `live`, `app`, `sessionOf`, and `conversationOf`.                                                   |
-| `MemoryAgentPlatform(definition, options)`                          | Host one conversation over `MemoryHost`; the same Worker handler runs in a test.                                                                         |
-| `CloudflareAgentPlatform(definition, options)` `/CloudflareAgent`   | Declare the Durable Object class in the Worker init and yield the conversation namespace.                                                                |
-| `cloudflareAgentConversations(namespace)` `/CloudflareAgent`        | Adapt a declared `CloudflareAgent` binding to the neutral namespace.                                                                                     |
-| `RivetAgentPlatform(actor, actorLive, options)` `/RivetAgentWorker` | Build the actor class and its `.make` Layer, then yield the gateway namespace. `actorLive` is the `handler` the pool loads.                              |
+| Export                                                                      | What it does                                                                                                                                             |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentConversationNamespace` / `AgentConversationStub`                      | The neutral namespace a Worker routes through: `getByName(name, options)` returns one conversation's `fetch`, `fetcher`, `client`, `root`, and `remote`. |
+| `AgentConversationGetOptions` / `AgentConversationLocationHint`             | A platform's placement hint for a new conversation object, mirroring a Durable Object's `locationHint`.                                                  |
+| `AgentConversations` / `AgentConversations.layer(namespace)`                | The same namespace as a service, for an app that provides the platform as a Layer.                                                                       |
+| `agentRootConversation(client)`                                             | Resolve a stub's root conversation through `Conversations.list`; every platform stub uses it.                                                            |
+| `agentRoutes(options)` / `AgentRoutes`                                      | One public session URL shape: `page`, `path`, `api`, `live`, `app`, `sessionOf`, and `conversationOf`.                                                   |
+| `MemoryAgentPlatform(definition, options)`                                  | Host one conversation over `MemoryHost`; the same Worker handler runs in a test.                                                                         |
+| `CloudflareAgentPlatform(definition, options)` `/CloudflareAgent`           | Declare the Durable Object class in the Worker init and yield the conversation namespace.                                                                |
+| `cloudflareAgentConversations(namespace)` `/CloudflareAgent`                | Adapt a declared `CloudflareAgent` binding to the neutral namespace.                                                                                     |
+| `cloudflareAgentObjectConversations(namespace, options)` `/CloudflareAgent` | Adapt an app-owned `Cloudflare.DurableObject<Session>` binding's flat remote methods.                                                                    |
+| `RivetAgentPlatform(actor, actorLive, options)` `/RivetAgentWorker`         | Build the actor class and its `.make` Layer, then yield the gateway namespace. `actorLive` is the `handler` the pool loads.                              |
 
 `CloudflareAgentPlatform` and `RivetAgentPlatform` are the two halves of the
 platform swap. Both return an `Effect` of the same neutral namespace, so the

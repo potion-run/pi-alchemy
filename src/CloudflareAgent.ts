@@ -454,6 +454,32 @@ const cloudflareConversationStub = (stub: CloudflareAgentStub): AgentConversatio
   return stub.livePath === undefined ? conversation : { ...conversation, livePath: stub.livePath };
 };
 
+/** The part of an app-owned class a Worker's conversation namespace needs. */
+// oxlint-disable-next-line anti-slop-effect/no-test-code-in-src -- "Stub" is alchemy's name for a Durable Object handle, not a test double.
+export interface CloudflareAgentObjectStub {
+  readonly getByName: (name: string, options?: CloudflareAgentGetOptions) => object;
+}
+
+/**
+ * Adapt an app-owned class namespace (a `Cloudflare.DurableObject<Session>`
+ * binding) to the neutral conversation namespace, so `AgentApi.serve` reaches
+ * the object's flat remote methods. Alchemy's binding proxies each class method
+ * through `makeRpcStub`, so the typed promise methods are Effects and Streams at
+ * runtime; the class must expose the methods from `CloudflareAgentObject`.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the namespace and its routes are the whole input, like `cloudflareAgentConversations(namespace)`.
+export const cloudflareAgentObjectConversations = (
+  namespace: CloudflareAgentObjectStub,
+  options: CloudflareAgentStubOptions = {},
+): AgentConversationNamespace => ({
+  getByName: (name, getOptions) => {
+    // SAFETY: alchemy's typed binding keeps the class's promise signatures but proxies every method through `makeRpcStub`, which returns Effects/Streams; the alchemy binding's `fetch` is already `HttpEffect`-typed.
+    const route = namespace.getByName(name, getOptions) as CloudflareAgentRoute;
+
+    return cloudflareConversationStub(cloudflareAgentStub(route, options));
+  },
+});
+
 /** Adapt one declared class' namespace to the neutral conversation namespace. */
 export const cloudflareAgentConversations = (
   namespace: CloudflareAgentBinding,
