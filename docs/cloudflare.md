@@ -81,7 +81,9 @@ The object needs no Api route: `AgentApi.serve` reaches its flat remote methods
 through the platform stub, and only the live route is forwarded. An app that
 uses `AgentApi.forward` instead is proxying the whole request, so that form
 still mounts the object's `api`. The remote surface is guarded by the Worker's
-middleware; the object only exposes the internal RPC methods.
+middleware; the object only exposes the internal RPC methods. A live upgrade
+can be refused in the Worker with `AgentApi.serve(..., { authorizeUpgrade })`,
+before the forward; the object's `live.authorizeUpgrade` still runs after it.
 
 In tests, `MemoryAgentPlatform(definition, options)` returns the same namespace
 over `MemoryHost`, so the same Worker handler runs without credentials:

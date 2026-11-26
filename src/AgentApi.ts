@@ -1846,6 +1846,13 @@ export interface AgentApiOptions<R = never> {
 export interface AgentServeOptions extends AgentApiOptions {
   /** The conversation object a request belongs to. */
   readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
+  /**
+   * Refuse a live WebSocket upgrade before the Worker forwards it. The object's
+   * own `live.authorizeUpgrade` still runs after the forward; use one of them.
+   */
+  readonly authorizeUpgrade?: (
+    request: HttpServerRequest.HttpServerRequest,
+  ) => Effect.Effect<void, AgentApiError>;
 }
 
 /**
@@ -2317,6 +2324,19 @@ export const agentApiServe = (
     const livePath = stub.livePath;
 
     if (livePath !== undefined && (pathname === livePath || Str.endsWith(livePath)(pathname))) {
+      if (options.authorizeUpgrade !== undefined) {
+        const refusal = yield* options.authorizeUpgrade(request).pipe(
+          Effect.match({
+            onFailure: (error) => Option.some(error),
+            onSuccess: () => Option.none(),
+          }),
+        );
+
+        if (Option.isSome(refusal)) {
+          return HttpServerResponse.text(refusal.value.message, { status: 403 });
+        }
+      }
+
       return yield* agentApiForward(conversations, {
         conversationOf: options.conversationOf,
         pathOf: () => livePath,

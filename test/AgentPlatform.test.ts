@@ -15,7 +15,7 @@ import * as Scope from "effect/Scope";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as Agent from "../src/Agent.ts";
-import { AgentApi, type HttpEffect } from "../src/AgentApi.ts";
+import { AgentApi, AgentApiError, type HttpEffect } from "../src/AgentApi.ts";
 import { AgentConversations } from "../src/AgentConversations.ts";
 import { agentWebSocketClient } from "../src/AgentWebSocket.ts";
 import { AgentPlatformError } from "../src/Errors.ts";
@@ -265,6 +265,41 @@ describe("Agent platform", () => {
         );
 
         expect(response.status).toBe(502);
+      }),
+    ),
+  );
+
+  it.effect("refuses a live upgrade before forwarding", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* MemoryAgentPlatform(Assistant, options);
+
+        const serve = AgentApi.serve(conversations, {
+          conversationOf: () => "demo",
+          authorizeUpgrade: () =>
+            Effect.fail(
+              AgentApiError.make({
+                reason: "Unauthorized",
+                message: "The live read needs a session. Fix: sign in first.",
+              }),
+            ),
+        });
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(
+              new Request("https://agent.test/api/agent/live", {
+                headers: { Upgrade: "websocket" },
+              }),
+            ),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        expect(response.status).toBe(403);
       }),
     ),
   );
