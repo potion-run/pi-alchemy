@@ -9,6 +9,8 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Headers from "effect/http/Headers";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as S from "effect/String";
@@ -16,6 +18,7 @@ import { expectTypeOf } from "vitest";
 import * as Agent from "../src/Agent.ts";
 import {
   CloudflareAgent,
+  cloudflareAgentObjectConversations,
   type CloudflareAgentBinding,
   type CloudflareAgentHandlers,
   type CloudflareAgentNamespace,
@@ -52,6 +55,35 @@ describe("CloudflareAgent", () => {
     });
     expectTypeOf<CloudflareAgentNamespace["jurisdiction"]>().toBeCallableWith("eu");
   });
+
+  it.effect("adapts an owned object binding's flat remote methods", () =>
+    Effect.gen(function* () {
+      const route = {
+        fetch: () => Effect.succeed(HttpServerResponse.text("ok")),
+        agentSubmit: (payload: { readonly conversationId: number }) =>
+          Effect.succeed({ submissionId: 7, conversationId: payload.conversationId }),
+      };
+
+      const conversations = cloudflareAgentObjectConversations(
+        { getByName: () => route },
+        { path: "/api/agent", livePath: "/api/agent/live" },
+      );
+
+      const stub = conversations.getByName("demo");
+
+      const accepted = yield* stub.remote.submit(
+        {
+          conversationId: 3,
+          draft: { type: "write", entry: { kind: "app.note", data: { text: "owned" } } },
+        },
+        Headers.empty,
+      );
+
+      expect(stub.path).toBe("/api/agent");
+      expect(stub.livePath).toBe("/api/agent/live");
+      expect(accepted).toStrictEqual({ submissionId: 7, conversationId: 3 });
+    }),
+  );
 
   it.effect("refuses an agent name that cannot be a Durable Object class", () =>
     Effect.gen(function* () {
