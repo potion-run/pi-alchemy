@@ -309,6 +309,51 @@ describe("AgentFoldkit", () => {
       ),
     );
 
+    it.effect("passes a header defect to onDefect for every watch", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const agent = yield* PiDurable({ models });
+
+          const brokenHeaders = Effect.provideService(AgentHeaders, {
+            get: () => Effect.die("the header store is down"),
+          });
+
+          const conversation = yield* Agent.Conversation.watch<string, string>({
+            conversationId: () => agent.conversationId,
+            onView: () => "view",
+            onFailed: (message) => `failed:${message}`,
+            onFailure: () => "failure",
+            onDefect: () => "defect",
+          })
+            .dependenciesToStream({ conversationId: agent.conversationId, isEnabled: true })
+            .pipe(Stream.runHead, brokenHeaders, Effect.provide(clientOf(agent)));
+
+          const activity = yield* Agent.Activity.watch<string, string>({
+            onGraph: () => "graph",
+            onFailure: () => "failure",
+            onDefect: () => "defect",
+          })
+            .dependenciesToStream({ isEnabled: true })
+            .pipe(Stream.runHead, brokenHeaders, Effect.provide(clientOf(agent)));
+
+          const conversations = yield* Agent.Conversations.watch<string, string>({
+            onSnapshot: () => "snapshot",
+            onChanged: () => "changed",
+            onFailure: () => "failure",
+            onDefect: () => "defect",
+          })
+            .dependenciesToStream({ isEnabled: true })
+            .pipe(Stream.runHead, brokenHeaders, Effect.provide(clientOf(agent)));
+
+          expect([conversation, activity, conversations]).toStrictEqual([
+            Option.some("defect"),
+            Option.some("defect"),
+            Option.some("defect"),
+          ]);
+        }),
+      ),
+    );
+
     it.effect("answers a fork the host cannot make with FailedForkConversation", () =>
       Effect.scoped(
         Effect.gen(function* () {

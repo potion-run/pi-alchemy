@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Scope from "effect/Scope";
 import * as Agent from "../src/Agent.ts";
 import { AgentHost } from "../src/AgentHost.ts";
@@ -526,6 +527,18 @@ describe("RivetHost", () => {
 });
 
 describe("RivetAgentObject", () => {
+  /** An app-owned socket: alchemy's actor socket shape, which the transport never accepted. */
+  const appSocket = (closed: Array<number>): RivetWebSocket => ({
+    tags: ["app"],
+    send: () => Effect.void,
+    close: (code = 0) =>
+      Effect.sync(() => {
+        closed.push(code);
+      }),
+    serializeAttachment: () => undefined,
+    deserializeAttachment: () => null,
+  });
+
   it.effect("opens one session and serves the actor's methods and fetch", () =>
     Effect.gen(function* () {
       const actor = yield* makeActor();
@@ -579,17 +592,7 @@ describe("RivetAgentObject", () => {
     Effect.gen(function* () {
       const actor = yield* makeActor();
       const closed: Array<number> = [];
-
-      const socket: RivetWebSocket = {
-        tags: ["app"],
-        send: () => Effect.void,
-        close: (code = 0) =>
-          Effect.sync(() => {
-            closed.push(code);
-          }),
-        serializeAttachment: () => undefined,
-        deserializeAttachment: () => null,
-      };
+      const socket = appSocket(closed);
 
       const build = yield* RivetAgentObject(Assistant, { live: {} });
 
@@ -618,6 +621,57 @@ describe("RivetAgentObject", () => {
             .pipe(Effect.provideService(DurableObjectState, actor.state));
 
           expect(closed).toStrictEqual([]);
+        }),
+      ).pipe(Effect.provide(RuntimeContext.phantom));
+    }),
+  );
+
+  it.effect("forwards an app's socket lifecycle to its handlers", () =>
+    Effect.gen(function* () {
+      const actor = yield* makeActor();
+      const seen: Array<string> = [];
+
+      const build = yield* RivetAgentObject(Assistant, {
+        live: {},
+        socketHandlers: {
+          message: (_socket, message) => {
+            if (Predicate.isString(message)) seen.push(`message:${message}`);
+          },
+          close: (_socket, code, reason) =>
+            Effect.sync(() => {
+              seen.push(`close:${code}:${reason}`);
+            }),
+          error: () => {
+            seen.push("error");
+          },
+        },
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const record = yield* Effect.provideService(build, DurableObjectState, actor.state);
+
+          if (
+            record.webSocketMessage === undefined ||
+            record.webSocketClose === undefined ||
+            record.webSocketError === undefined
+          ) {
+            throw new Error("the actor served no WebSocket lifecycle handlers");
+          }
+
+          const socket = appSocket([]);
+
+          yield* record
+            .webSocketMessage(socket, "presence")
+            .pipe(Effect.provideService(DurableObjectState, actor.state));
+          yield* record
+            .webSocketError(socket, new Error("dropped"))
+            .pipe(Effect.provideService(DurableObjectState, actor.state));
+          yield* record
+            .webSocketClose(socket, 1000, "left", true)
+            .pipe(Effect.provideService(DurableObjectState, actor.state));
+
+          expect(seen).toStrictEqual(["message:presence", "error", "close:1000:left"]);
         }),
       ).pipe(Effect.provide(RuntimeContext.phantom));
     }),
