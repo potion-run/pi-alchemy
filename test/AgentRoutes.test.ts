@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import * as Option from "effect/Option";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as Option from "effect/Option";
 import { agentRoutes } from "../src/AgentRoutes.ts";
 
 const routes = agentRoutes({
@@ -10,8 +10,7 @@ const routes = agentRoutes({
   livePath: "/api/agent/live",
 });
 
-const request = (path: string) =>
-  HttpServerRequest.fromWeb(new Request(`https://app.test${path}`));
+const request = (path: string) => HttpServerRequest.fromWeb(new Request(`https://app.test${path}`));
 
 describe("agentRoutes", () => {
   it("builds the page, session, Api, live, and app URLs", () => {

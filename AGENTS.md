@@ -109,8 +109,9 @@ has not run: `pnpm install`.
   `CloudflareAgentPlatform` and `cloudflareAgentConversations`; the Rivet peer
   is `RivetAgentPlatform` in `RivetAgentWorker.ts`. The shared object core is
   neutral and stays in the barrel: `AgentHost.ts`, `AgentSession.ts`,
-  `AgentObject.ts`, `AgentLive.ts`, `MemoryAgentObject.ts`, and
-  `AgentConversations.ts` (the neutral platform namespace service). So do
+  `AgentObject.ts`, `AgentLive.ts`, `MemoryAgentObject.ts`,
+  `AgentConversations.ts` (the neutral platform namespace service), and
+  `AgentRoutes.ts` (the public session URL shape). So do
   `AgentChat.ts` (the atoms client), `AgentFailure.ts` (the typed failure model
   every client shares), and
   `AgentTelemetry.ts`. `Protocol.ts` holds the wire schemas `AgentApi`

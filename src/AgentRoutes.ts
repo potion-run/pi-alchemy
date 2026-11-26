@@ -1,7 +1,7 @@
 import * as Arr from "effect/Array";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Option from "effect/Option";
 import * as Str from "effect/String";
-import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 /** The public session URL shape one Worker mounts its conversations under. */
 export interface AgentRouteOptions {
@@ -24,9 +24,7 @@ export interface AgentRoutes {
   /** An app-owned object route under the session, e.g. `/api/workspace/files`. */
   readonly app: (sessionId: string, route: string) => string;
   /** The session a request names, when its path starts with the API prefix. */
-  readonly sessionOf: (
-    request: HttpServerRequest.HttpServerRequest,
-  ) => Option.Option<string>;
+  readonly sessionOf: (request: HttpServerRequest.HttpServerRequest) => Option.Option<string>;
   /** The session a request names, or `""` when it names none. */
   readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
 }
@@ -74,7 +72,8 @@ export const agentRoutes = (options: AgentRouteOptions): AgentRoutes => {
   };
 
   return {
-    page: (sessionId) => (pagePrefix === undefined ? path(sessionId) : `${pagePrefix}/${encodeURIComponent(sessionId)}`),
+    page: (sessionId) =>
+      pagePrefix === undefined ? path(sessionId) : `${pagePrefix}/${encodeURIComponent(sessionId)}`,
     path,
     api: (sessionId) => `${path(sessionId)}${apiPath}`,
     live: (sessionId) => `${path(sessionId)}${livePath}`,
