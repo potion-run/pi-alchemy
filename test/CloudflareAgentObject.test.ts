@@ -4,6 +4,7 @@ import type { DurableObjectSqliteStorage } from "@earendil-works/chord/sqlite/cl
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
+import { fromRpcStreamEnvelope } from "alchemy/Rpc";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,8 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
 import * as Agent from "../src/Agent.ts";
 import { AgentApi } from "../src/AgentApi.ts";
@@ -23,6 +26,7 @@ import {
   type CloudflareAgentObjectContext,
 } from "../src/CloudflareAgentObject.ts";
 import { Models } from "../src/Models.ts";
+import { ConversationFrameSchema } from "../src/Protocol.ts";
 
 const models = createModels();
 
@@ -247,6 +251,51 @@ describe("CloudflareAgentObject", () => {
       expect(seen).toStrictEqual(["test-key"]);
       expect(entries[0]?.kind).toBe("app.note");
       expect(fake.calls.length).toBeGreaterThan(0);
+    }),
+  );
+
+  it.effect("exposes the flat remote surface directly over Workers RPC", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+
+      const AssistantObject = CloudflareAgentObject<ObjectEnv>(Assistant, {
+        config: () => Assistant.config,
+      });
+
+      const object = new AssistantObject(fake.state, env());
+      const session = yield* Effect.promise(() => object.session);
+      const conversationId = session.agent.conversationId;
+
+      const accepted = yield* Effect.promise(() =>
+        object.agentSubmit({
+          conversationId,
+          draft: { type: "write", entry: { kind: "app.note", data: { text: "remote" } } },
+        }),
+      );
+
+      if ("_tag" in accepted) throw new Error("the submit returned an RPC error envelope");
+
+      expect(accepted.conversationId).toBe(conversationId);
+
+      const entries = yield* Effect.promise(() => object.agentEntries({ conversationId }));
+
+      if ("_tag" in entries) throw new Error("the page returned an RPC error envelope");
+
+      expect(entries.items[0]?.kind).toBe("app.note");
+
+      const envelope = yield* Effect.promise(() =>
+        object.agentWatchConversation({ conversationId }),
+      );
+
+      const frames = fromRpcStreamEnvelope(envelope).pipe(
+        Stream.mapEffect((frame) =>
+          Schema.decodeUnknownEffect(ConversationFrameSchema)(frame).pipe(Effect.orDie),
+        ),
+      );
+
+      const first = yield* Stream.runHead(frames).pipe(Effect.orDie, Effect.scoped);
+
+      expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
     }),
   );
 

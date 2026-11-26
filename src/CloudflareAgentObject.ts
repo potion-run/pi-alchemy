@@ -1,14 +1,29 @@
 // upstream: alchemy src/Workers/Worker.ts — see docs/upstream.md; `pnpm check:upstream` tracks the pinned fingerprint.
 import type { SessionEnd } from "@earendil-works/pi-durable";
+import {
+  encodeRpcError,
+  ErrorTag,
+  toRpcStream,
+  type RpcErrorEnvelope,
+  type RpcStreamEnvelope,
+} from "alchemy/Rpc";
 import { reifyBoundConfigProvider } from "alchemy/Runtime";
 import type * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import { configForDefinition, type AgentDefinition } from "./Agent.ts";
-import type { HttpEffect } from "./AgentApi.ts";
+import {
+  remoteHandlersOf,
+  type AgentApiError,
+  type AgentRemoteRpc,
+  type HttpEffect,
+} from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import {
   agentObject,
@@ -126,8 +141,33 @@ export interface CloudflareAgentObjectOptions<Env> {
   readonly socketHandlers?: AgentObjectSocketHandlers;
 }
 
+/** The wire failure `makeRpcStub` decodes; alchemy's envelope is structural, not a class. */
+const rpcError = (error: AgentApiError): RpcErrorEnvelope =>
+  // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- `alchemy/Rpc` publishes the envelope as a type only; its own `handleRpcExit` writes this literal too.
+  ({ _tag: ErrorTag, error: encodeRpcError(error) });
+
+/** One flat remote method's wire result: a value or an encoded failure, or a stream envelope. */
+type RemoteWireResult<A> =
+  A extends Effect.Effect<infer Value, unknown, unknown>
+    ? Promise<Value | RpcErrorEnvelope>
+    : A extends Stream.Stream<unknown, unknown, unknown>
+      ? Promise<RpcStreamEnvelope>
+      : never;
+
+/**
+ * The flat remote surface the object exposes over Workers RPC, with its wire
+ * result shapes: one-shot calls answer a value or an encoded failure, and
+ * watches answer the stream envelope `toRpcStream` produces. The `AgentRemoteRpc`
+ * type is the server-side contract; this is what a native class method returns.
+ */
+export type CloudflareAgentObjectRemote = {
+  readonly [K in keyof AgentRemoteRpc]: (
+    ...args: Parameters<AgentRemoteRpc[K]>
+  ) => RemoteWireResult<ReturnType<AgentRemoteRpc[K]>>;
+};
+
 /** The session-owning object an app extends. */
-export interface CloudflareAgentObjectInstance<Env> {
+export interface CloudflareAgentObjectInstance<Env> extends CloudflareAgentObjectRemote {
   readonly ctx: CloudflareAgentObjectContext;
   readonly env: Env;
   /** Opens in the constructor's `blockConcurrencyWhile`; rejects if the host fails to start. */
@@ -201,12 +241,14 @@ const coreRuntime = (ctx: CloudflareAgentObjectContext): AgentObjectRuntime => (
  * optional peer next to `@alchemy.run/cloudflare`.
  *
  * Extending the platform's `DurableObject` base is left to the app: this
- * factory returns a plain class with the same `(ctx, env)` constructor and
- * `fetch`/`alarm` handlers, so the module stays importable outside Workerd and
- * the Node gate can drive it with a fake object state. The agent's published
- * surface is `AgentApi` over `fetch`; an object that also wants Cloudflare RPC
- * methods cannot extend two bases, so it should keep this class as the inner
- * object and export a thin `DurableObject` subclass that forwards to it.
+ * factory returns a plain class with the same `(ctx, env)` constructor,
+ * `fetch`/`alarm` handlers, and the flat `AgentRemoteRpc` surface as
+ * promise-based `agent*` methods, so the module stays importable outside
+ * Workerd and the Node gate can drive it with a fake object state. Workers RPC
+ * requires a `DurableObject` subclass; an app that needs it keeps this class as
+ * the inner object and exports a thin `DurableObject` subclass that forwards
+ * these methods. The agent's own API is always available over `fetch`; the
+ * remote methods are what a Worker's `AgentApi.serve` calls.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the resource this factory closes over, like `CloudflareAgentSession(state, config)`; a pipeable form would invent a self to pipe into a class factory.
 export const CloudflareAgentObject = <Env, const Name extends string = string>(
@@ -257,6 +299,91 @@ export const CloudflareAgentObject = <Env, const Name extends string = string>(
           ),
         ),
       );
+    }
+
+    #call<A>(
+      call: (remote: AgentRemoteRpc) => Effect.Effect<A, AgentApiError>,
+    ): Promise<A | RpcErrorEnvelope> {
+      return this.#core.then((core) => {
+        const remote = remoteHandlersOf(core.remote);
+
+        return (
+          // oxlint-disable-next-line enfect/effect-run-in-body -- a Workers RPC method is the platform boundary; the native caller awaits a promise, not an Effect.
+          Effect.runPromise(
+            call(remote).pipe(
+              Effect.result,
+              Effect.map((result) =>
+                Result.isFailure(result) ? rpcError(result.failure) : result.success,
+              ),
+            ),
+          )
+        );
+      });
+    }
+
+    #stream(
+      call: (remote: AgentRemoteRpc) => Stream.Stream<unknown, AgentApiError>,
+    ): Promise<RpcStreamEnvelope> {
+      return this.#core.then((core) => {
+        const remote = remoteHandlersOf(core.remote);
+
+        const stream = call(remote).pipe(Stream.provideContext(Context.empty()));
+
+        // SAFETY: the stream's requirements are already provided; `toRpcStream` erases its input stream's requirement to `any` in its public signature.
+        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- alchemy's public `toRpcStream` signature erases the provided stream's requirement to `any`; that requirement is empty here.
+        const encoded = toRpcStream(stream) as Effect.Effect<RpcStreamEnvelope, never, never>;
+
+        // oxlint-disable-next-line enfect/effect-run-in-body -- a Workers RPC watch is the platform boundary; the native caller awaits the stream envelope.
+        return Effect.runPromise(encoded);
+      });
+    }
+
+    agentSubmit(payload: Parameters<AgentRemoteRpc["agentSubmit"]>[0]) {
+      return this.#call((remote) => remote.agentSubmit(payload));
+    }
+
+    agentCreateConversation(payload: Parameters<AgentRemoteRpc["agentCreateConversation"]>[0]) {
+      return this.#call((remote) => remote.agentCreateConversation(payload));
+    }
+
+    agentForkConversation(payload: Parameters<AgentRemoteRpc["agentForkConversation"]>[0]) {
+      return this.#call((remote) => remote.agentForkConversation(payload));
+    }
+
+    agentSubmissionStatus(payload: Parameters<AgentRemoteRpc["agentSubmissionStatus"]>[0]) {
+      return this.#call((remote) => remote.agentSubmissionStatus(payload));
+    }
+
+    agentSubmissionWait(payload: Parameters<AgentRemoteRpc["agentSubmissionWait"]>[0]) {
+      return this.#call((remote) => remote.agentSubmissionWait(payload));
+    }
+
+    agentGet(payload: Parameters<AgentRemoteRpc["agentGet"]>[0]) {
+      return this.#call((remote) => remote.agentGet(payload));
+    }
+
+    agentConfigure(payload: Parameters<AgentRemoteRpc["agentConfigure"]>[0]) {
+      return this.#call((remote) => remote.agentConfigure(payload));
+    }
+
+    agentEntries(payload: Parameters<AgentRemoteRpc["agentEntries"]>[0]) {
+      return this.#call((remote) => remote.agentEntries(payload));
+    }
+
+    agentConversations() {
+      return this.#call((remote) => remote.agentConversations());
+    }
+
+    agentWatchConversation(payload: Parameters<AgentRemoteRpc["agentWatchConversation"]>[0]) {
+      return this.#stream((remote) => remote.agentWatchConversation(payload));
+    }
+
+    agentWatchActivity() {
+      return this.#stream((remote) => remote.agentWatchActivity());
+    }
+
+    agentWatchConversations() {
+      return this.#stream((remote) => remote.agentWatchConversations());
     }
 
     get session(): Promise<AgentSession> {

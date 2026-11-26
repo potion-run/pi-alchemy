@@ -295,6 +295,16 @@ The constructor opens the host and arms the object's single alarm; `alarm()`
 delegates to the session, and a failed Harness calls `ctx.abort` unless
 `onHarnessClosed` replaces it.
 
+The same factory exposes the flat remote surface as promise methods:
+`agentSubmit`, `agentCreateConversation`, `agentGet`, `agentEntries`, and the
+rest of `AgentRemoteRpc`. A one-shot returns its value or an encoded failure;
+a watch returns alchemy's stream envelope. Workers RPC only serves methods on a
+class that extends `cloudflare:workers`'s `DurableObject`, which this
+platform-neutral factory deliberately does not; an app that owns the class and
+needs a Worker's `AgentApi.serve` forwards these methods from a thin
+`DurableObject` subclass. An app that only needs the object's own Api keeps
+`api: {}` and needs no remote methods.
+
 `fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
 `HttpEffect` that returns an `HttpServerResponse`, with `HttpServerRequest` and
 the request scope in context, so a route can `yield*` the session's Harness
