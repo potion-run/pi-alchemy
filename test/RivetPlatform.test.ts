@@ -1,10 +1,14 @@
 import type { DurableObjectNamespace, DurableObjectStub } from "@alchemy.run/rivet/DurableObject";
 import { describe, expect, it } from "@effect/vitest";
+import { RpcRemoteStreamError } from "alchemy/Rpc";
 import { RuntimeContext, type BaseRuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
+import * as Headers from "effect/http/Headers";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import { AgentApiError } from "../src/AgentApi.ts";
 import { RivetAgentPlatform } from "../src/RivetAgentWorker.ts";
 
 const runtime: BaseRuntimeContext = {
@@ -16,9 +20,20 @@ const runtime: BaseRuntimeContext = {
   set: () => Effect.succeed("test"),
 };
 
-const stub: DurableObjectStub<{}> = {
+const rpcStub = {
   fetch: () => Effect.succeed(HttpServerResponse.text("ok")),
+  agentWatchConversation: () =>
+    Stream.fail(
+      new RpcRemoteStreamError({
+        error: AgentApiError.make({
+          reason: "AgentRequestError",
+          message: "The watch failed. Fix: retry.",
+        }),
+      }),
+    ),
 };
+
+const stub: DurableObjectStub<{}> = rpcStub;
 
 const host: DurableObjectNamespace<{}> = {
   name: "Chat",
@@ -53,6 +68,24 @@ describe("RivetAgentPlatform", () => {
         );
 
         expect(response.status).toBe(200);
+      }),
+    ),
+  );
+
+  it.effect("unwraps the shared RPC stream error envelope", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* RivetAgentPlatform(Effect.succeed(host), Layer.empty).pipe(
+          Effect.provideService(RuntimeContext, runtime),
+        );
+
+        const failure = yield* conversations
+          .getByName("demo")
+          .remote.watchConversation({ conversationId: 1 }, Headers.empty)
+          .pipe(Stream.runDrain, Effect.flip);
+
+        expect(failure._tag).toBe("AgentApiError");
+        expect(failure.reason).toBe("AgentRequestError");
       }),
     ),
   );

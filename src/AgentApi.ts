@@ -1957,6 +1957,17 @@ const RemoteFailure = Schema.TaggedStruct("AgentApiError", {
   message: Schema.String,
 });
 
+/** Rivet and Cloudflare wrap a stream failure in their shared RPC envelope. */
+const RemoteStreamFailure = Schema.TaggedStruct("RpcRemoteStreamError", {
+  error: Schema.Unknown,
+});
+
+const unwrapRemoteStreamError = (failure: unknown): unknown => {
+  const decoded = Schema.decodeUnknownOption(RemoteStreamFailure)(failure);
+
+  return Option.isSome(decoded) ? decoded.value.error : failure;
+};
+
 const remoteFailure = (failure: unknown): AgentApiError => {
   if (Schema.is(AgentApiError)(failure)) return failure;
 
@@ -1969,6 +1980,9 @@ const remoteFailure = (failure: unknown): AgentApiError => {
         message: `The object's remote call failed. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
       });
 };
+
+const remoteStreamFailure = (failure: unknown): AgentApiError =>
+  remoteFailure(unwrapRemoteStreamError(failure));
 
 /** The Worker-side implementation over an object's flat RPC surface. */
 export const agentRemoteOfRpc = (rpc: AgentRemoteRpc): AgentRemote => ({
@@ -1987,9 +2001,10 @@ export const agentRemoteOfRpc = (rpc: AgentRemoteRpc): AgentRemote => ({
   entries: (payload) => rpc.agentEntries(payload).pipe(Effect.mapError(remoteFailure)),
   conversations: () => rpc.agentConversations().pipe(Effect.mapError(remoteFailure)),
   watchConversation: (payload) =>
-    rpc.agentWatchConversation(payload).pipe(Stream.mapError(remoteFailure)),
-  watchActivity: () => rpc.agentWatchActivity().pipe(Stream.mapError(remoteFailure)),
-  watchConversations: () => rpc.agentWatchConversations().pipe(Stream.mapError(remoteFailure)),
+    rpc.agentWatchConversation(payload).pipe(Stream.mapError(remoteStreamFailure)),
+  watchActivity: () => rpc.agentWatchActivity().pipe(Stream.mapError(remoteStreamFailure)),
+  watchConversations: () =>
+    rpc.agentWatchConversations().pipe(Stream.mapError(remoteStreamFailure)),
 });
 
 /** Whether a server subject is a remote, rather than an in-process handle. */
