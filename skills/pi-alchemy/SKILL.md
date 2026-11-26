@@ -296,7 +296,23 @@ export const ChatPlatform = (_definition: AgentDefinition) =>
 The Rivet actor module owns its config (`RivetAgentObject(Chat, { config: ... })`);
 the Worker's definition is not forwarded into the actor.
 
-`AgentApi.serve` runs the Api and its middleware in the Worker, rewrites the public session path to the Api's route, and forwards the live upgrade to the object. In tests, `MemoryAgentPlatform(Chat, options)` returns the same namespace over `MemoryHost`. `AgentApi.forward` is the raw proxy form when the object serves the Api.
+`AgentApi.serve` runs the Api and its middleware in the Worker, forwards the live upgrade, and forwards app-owned object routes with a rebuilt native request; it never uses `HttpServerRequest.modify({ url })`, which the platform bridge drops. In tests, `MemoryAgentPlatform(Chat, options)` returns the same namespace over `MemoryHost`. `AgentApi.forward` is the raw proxy form when the object serves the Api.
+
+A Worker that names sessions keeps the public URL shape in one value:
+
+```ts
+const routes = agentRoutes({
+  prefix: "/api/sessions",
+  pagePrefix: "/sessions",
+  apiPath: "/api/agent",
+  livePath: "/api/agent/live",
+});
+
+const conversationOf = (request: HttpServerRequest.HttpServerRequest) =>
+  routes.conversationOf(request);
+```
+
+`routes.api(id)` and `routes.live(id)` are the client URLs, `routes.app(id, "/api/files")` is an app-owned object route, and `routes.sessionOf(request)` returns the id (or `None`) before `AgentApi.serve` sees it. The object's `AgentSession.environment` is the definition's `env` for that conversation; read it in an app-owned route instead of rebuilding a sandbox.
 
 ## Deploy on Cloudflare
 
