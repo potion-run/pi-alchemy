@@ -861,12 +861,17 @@ alchemy-first Cloudflare deployment: one `CloudflareAgent` declared inside a
 hand-written Durable Object class and no `env` plumbing. Its suite drives the
 same definition over the in-memory object host.
 
-[`examples/cloudflare-foldkit-chat`](./examples/cloudflare-foldkit-chat) is the
-same published `AgentApi` as a Foldkit client: `agentFoldkit(ChatApi)` gives the
-Commands and the folded conversation Subscription, `ChatApi.layerClientHttp` is
-the page's only transport, and a `Cloudflare.Website.Vite` site hosts the app
-and its app-owned `ChatSession` class. It has no React and a Workerd test that
-submits through the Worker, evicts the object, and reads the note back.
+[`examples/cloudflare-foldkit-chat`](./examples/cloudflare-foldkit-chat) is
+[`pi-durable-cloudflare`](https://github.com/earendil-works/pi-durable-cloudflare)
+as a Foldkit client: the same sessions, multi-conversation chat, forks,
+schedule and history-search tools, presence, and Activity panel.
+`agentFoldkit(ChatApi)` gives the Commands and live Subscriptions, the client
+rides the session's hibernating WebSocket, and a `Cloudflare.Website.Vite` site
+hosts the app and its app-owned `Session` class. It has no React. Its Workerd
+suite answers a real prompt through an `emulate.dev` OpenAI stand-in, so it
+needs no key; `dev` and `deploy` need `OPENAI_API_KEY`. `test:e2e` starts
+`alchemy dev` and drives the actual page in Chrome through
+`@vitest/browser-playwright`.
 
 [`examples/`](./examples/README.md) is a ladder from the smallest definition to
 a deployed Durable Object: `hello-agent`, `domain-tools`, `agent-mcp`,

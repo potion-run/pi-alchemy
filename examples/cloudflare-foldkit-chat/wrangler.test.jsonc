@@ -7,14 +7,14 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["ChatSession"],
+      "new_sqlite_classes": ["Session"],
     },
   ],
   "durable_objects": {
     "bindings": [
       {
         "name": "SESSIONS",
-        "class_name": "ChatSession",
+        "class_name": "Session",
       },
     ],
   },

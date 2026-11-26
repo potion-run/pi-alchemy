@@ -2,7 +2,7 @@
   "name": "@potion.run/example-cloudflare-foldkit-chat",
   "version": "0.0.0",
   "private": true,
-  "description": "A Foldkit chat client over the Cloudflare AgentApi, with no React.",
+  "description": "pi-durable-cloudflare, ported to Foldkit over the pi-alchemy Cloudflare host.",
   "type": "module",
   "scripts": {
     "check": "pnpm format:check && pnpm typecheck && pnpm test",
@@ -14,23 +14,29 @@
     "predeploy": "pnpm --dir ../.. build",
     "predev": "pnpm --dir ../.. build",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json"
   },
   "dependencies": {
+    "@earendil-works/chord": "1.6.0",
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-durable": "1.6.0",
-    "@effect/platform-browser": "4.1.4",
+    "@earendil-works/pi-schema": "1.6.0",
     "@potion.run/pi-alchemy": "workspace:*",
     "effect": "4.1.4",
-    "foldkit": "0.170.0"
+    "foldkit": "0.170.0",
+    "partysocket": "1.3.0"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@cloudflare/vitest-plugin": "1.6.1",
     "@cloudflare/workers-types": "5.20261109.1",
     "@types/node": "26.6.6",
+    "@vitest/browser-playwright": "5.1.1",
     "alchemy": "2.0.0-beta.87",
+    "emulate": "0.14.0",
     "oxfmt": "0.79.0",
+    "playwright": "1.65.1",
     "typescript": "7.0.2",
     "vite": "8.3.7",
     "vitest": "5.1.1"
