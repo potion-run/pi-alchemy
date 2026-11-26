@@ -74,6 +74,39 @@ defaults belong with the agent.
 - **Errors you can match.** Every failure is a `Schema.TaggedError` whose
   `message` says what happened, why, and the fix.
 
+## One Worker, two platforms
+
+The platform is a value yielded in the Worker init, not a declaration baked
+into it. `CloudflareAgentPlatform` and `RivetAgentPlatform` both return the
+neutral conversation namespace, and `AgentApi.serve` runs the Api and its
+middleware in the Worker over that namespace:
+
+```typescript docs/snippets/agent-platform.ts#worker
+export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
+  "ChatWorker",
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    // The only platform-specific line is where `ChatPlatform` comes from.
+    const conversations = yield* ChatPlatform(Chat);
+
+    return {
+      fetch: AgentApi.serve(conversations, {
+        conversationOf: () => "demo",
+        path: "/api/agent",
+      }),
+    };
+  }),
+) {}
+```
+
+Only the platform module changes: it declares the Durable Object class on
+Cloudflare, or exports the actor class and its live Layer on Rivet. The
+definition, the Api, the client, and the Worker handler are the same. On Rivet
+the actor resolves its models from the pool's environment in its `config`; the
+Worker's definition is not forwarded into the actor. See
+[`docs/cloudflare.md`](./docs/cloudflare.md#the-platform-form) for both
+platform modules and the test platform.
+
 ## Install
 
 ```sh

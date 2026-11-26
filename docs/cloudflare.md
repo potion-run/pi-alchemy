@@ -2,11 +2,99 @@
 
 One definition, two hosts. Pick the one that matches what you own.
 
-| You own                      | Host                                                           | Use when                                                                                                 |
-| ---------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init            | the default: alchemy derives the class, the binding, and the migration                                   |
-| a class another Worker binds | `Cloudflare.DurableObject` tag built with `agentDurableObject` | a second Worker needs `ChatAgent.from(Host)`, or the class identity must be importable by another script |
-| the Durable Object class     | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test      |
+| You own                      | Host                                                            | Use when                                                                                                 |
+| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| only the platform choice     | `CloudflareAgentPlatform` yielded in a `Cloudflare.Worker` init | the same Worker must also run on Rivet: swap the platform module, not the Worker                         |
+| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init             | the default: alchemy derives the class, the binding, and the migration                                   |
+| a class another Worker binds | `Cloudflare.DurableObject` tag built with `agentDurableObject`  | a second Worker needs `ChatAgent.from(Host)`, or the class identity must be importable by another script |
+| the Durable Object class     | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding  | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test      |
+
+## The platform form
+
+When the same Worker must run on more than one infrastructure, yield the
+platform instead of the declaration. A platform declares the host class (or
+binds the actor), and returns the neutral conversation namespace:
+
+```typescript docs/snippets/agent-platform.ts#worker
+export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(
+  "ChatWorker",
+  { main: import.meta.url },
+  Effect.gen(function* () {
+    // The only platform-specific line is where `ChatPlatform` comes from.
+    const conversations = yield* ChatPlatform(Chat);
+
+    return {
+      fetch: AgentApi.serve(conversations, {
+        conversationOf: () => "demo",
+        path: "/api/agent",
+      }),
+    };
+  }),
+) {}
+```
+
+The platform module is the one line that changes per deployment. On
+Cloudflare it declares the Durable Object class:
+
+```typescript docs/snippets/agent-platform.ts#cloudflare
+export const ChatPlatform: ChatPlatformOf = (definition) =>
+  CloudflareAgentPlatform(definition, options);
+```
+
+On Rivet it exports the actor class and its live Layer, exactly as alchemy's
+"declared and implemented separately" form does. The Layer is the `handler` the
+pool loads on its nodes; the platform builds it and yields the tag's gateway
+namespace. The actor implementation is the same definition and object options.
+The actor resolves its models from the pool's environment in its `config`; the
+Worker's definition is not forwarded into the actor, so secrets stay on the
+pool.
+
+```typescript docs/snippets/agent-platform.ts#rivet-actor
+export class ChatActor extends Rivet.DurableObject<ChatActor>()("Chat") {}
+
+export const ChatActorLive = ChatActor.make(
+  { main: import.meta.url, handler: "ChatActorLive" },
+  // The actor resolves its own models from the pool's environment; the
+  // Worker's definition is not forwarded into the actor.
+  RivetAgentObject(Chat, options).pipe(Effect.provide(DefaultPool)),
+);
+```
+
+```typescript docs/snippets/agent-platform.ts#rivet
+// The actor module owns its config; the Worker's definition is not forwarded.
+// The parameter keeps the Worker's platform call identical on both hosts.
+export const RivetChatPlatform: ChatPlatformOf = (_definition) =>
+  RivetAgentPlatform(ChatActor, ChatActorLive, {
+    path: "/api/agent",
+    livePath: options.live.path,
+  });
+```
+
+`AgentApi.serve` runs the Api and its middleware in the Worker, resolves the
+conversation (`conversationOf`), and reaches it through the platform's remote
+client. Live upgrades still forward to the object's live route. The Api server
+rewrites a session-prefixed public path to its own route before the router sees
+it. `AgentApi.forward` is the raw proxy form for an app that lets the object
+serve the Api; both share the same conversation lookup.
+
+The object needs no Api route: `AgentApi.serve` reaches its flat remote methods
+through the platform stub, and only the live route is forwarded. An app that
+uses `AgentApi.forward` instead is proxying the whole request, so that form
+still mounts the object's `api`. The remote surface is guarded by the Worker's
+middleware; the object only exposes the internal RPC methods.
+
+In tests, `MemoryAgentPlatform(definition, options)` returns the same namespace
+over `MemoryHost`, so the same Worker handler runs without credentials:
+
+```typescript docs/snippets/agent-platform.ts#memory
+export const MemoryChatPlatform = (definition: AgentDefinition) =>
+  MemoryAgentPlatform(definition, options);
+```
+
+The stack still differs, exactly as it does for `@alchemy.run/domain`: on
+Cloudflare it registers `Cloudflare.providers()`; on Rivet it registers the
+pool's providers beside `Rivet.providers()`. The Worker, the definition, the
+Api, and the client do not.
 
 ## The alchemy declaration
 

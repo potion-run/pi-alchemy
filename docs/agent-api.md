@@ -8,6 +8,13 @@ one typed error.
 
 ## Serve it
 
+`AgentApi.fetch(agent)` serves one open `AgentHandle` in this process. When the
+conversation is hosted elsewhere, yield the platform namespace and use
+`AgentApi.serve`: the Api and its middleware run in the Worker, and the
+platform module is the only host-specific code. `AgentApi.forward` is the raw
+proxy form when the object itself serves the Api. See
+[Cloudflare: the platform form](./cloudflare.md#the-platform-form).
+
 Authentication is an `RpcMiddleware.Service`, the same way a domain declares
 it. It runs before every handler, including every stream before it opens, and
 its typed refusal is what the client sees:

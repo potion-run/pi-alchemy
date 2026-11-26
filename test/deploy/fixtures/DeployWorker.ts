@@ -1,32 +1,44 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
-import { HttpServerRequest } from "effect/http/HttpServerRequest";
-import { CloudflareAgent } from "../../../src/CloudflareAgent.ts";
-import { Agent, Models } from "../../../src/index.ts";
+import { CloudflareAgentPlatform } from "../../../src/CloudflareAgent.ts";
+import { Agent, AgentApi, Models } from "../../../src/index.ts";
+
+/** The routes the deployed agent serves; the platform stub carries them to the Worker. */
+const options = {
+  live: {},
+} as const;
+
+/** The platform: it reads the Worker secret, names the definition, and declares
+ * the Durable Object class in the same init. Swapping it for the Rivet platform
+ * leaves the Worker below unchanged.
+ */
+const AssistantPlatform = Effect.map(
+  Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }),
+  (models) => Agent.define("DeployAssistant", { models }),
+);
 
 /**
- * The Worker the deploy suite drives: the same alchemy-first declaration an app
- * writes. The Durable Object class, its namespace binding, and its SQLite
- * migration all come from the one `CloudflareAgent` call; the stack names none
- * of them.
+ * The Worker the deploy suite drives: the platform form an app writes.
+ *
+ * It yields the neutral conversation namespace and forwards every request to
+ * the conversation it names. The platform declares the Durable Object class,
+ * its namespace binding, and its SQLite migration.
  */
 export default class DeployWorker extends Cloudflare.Worker<DeployWorker>()(
   "DeployWorker",
   { main: import.meta.url },
   Effect.gen(function* () {
-    const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
-    const assistant = Agent.define("DeployAssistant", { models });
-
-    const conversations = yield* CloudflareAgent(assistant, {
-      api: { path: "/api/agent" },
-      live: { path: "/api/agent/live" },
-    });
+    const assistant = yield* AssistantPlatform;
+    const conversations = yield* CloudflareAgentPlatform(assistant, options);
 
     return {
-      fetch: Effect.gen(function* () {
-        const request = yield* HttpServerRequest;
+      fetch: AgentApi.serve(conversations, {
+        conversationOf: (request) => {
+          const pathname = new URL(request.url, "http://worker").pathname;
 
-        return yield* conversations.getByName("deploy").fetch(request);
+          return /^\/api\/sessions\/([^/]+)/.exec(pathname)?.[1] ?? "deploy";
+        },
+        path: "/api/agent",
       }),
     };
   }),

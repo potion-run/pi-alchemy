@@ -15,10 +15,16 @@ import * as S from "effect/String";
 import { define as defineAgent, isAgentDefinition, type AgentDefinition } from "./Agent.ts";
 import {
   AgentApi,
-  AgentApiError,
+  agentRemoteOfRpc,
+  agentRootConversation,
+  remoteHandlersOf,
   type AgentClient,
   type AgentClientFailure,
   type AgentConversation,
+  type AgentConversationNamespace,
+  type AgentConversationStub,
+  type AgentRemote,
+  type AgentRemoteRpc,
   type FetcherLike,
   type HttpEffect,
 } from "./AgentApi.ts";
@@ -67,7 +73,7 @@ export interface CloudflareAgentSocket {
  * unassignable to the app's Worker. The runtime keys are the same strings, so
  * the bridge accepts this shape without a cast.
  */
-export interface CloudflareAgentHandlers {
+export interface CloudflareAgentHandlers extends AgentRemoteRpc {
   /**
    * An `HttpEffect`, not a function: the Durable Object bridge runs it with the
    * event's `HttpServerRequest` and `Scope` in context, and calls `.pipe` on the
@@ -90,7 +96,7 @@ export interface CloudflareAgentHandlers {
 }
 
 /** One object's surface, as the Worker routes to it. */
-export interface CloudflareAgentRoute {
+export interface CloudflareAgentRoute extends Partial<AgentRemoteRpc> {
   readonly fetch: DurableObjectStub<{}>["fetch"];
 }
 
@@ -119,6 +125,8 @@ export type CloudflareAgentId = DurableObjectId;
 export interface CloudflareAgentStub extends DurableObjectStub<{}> {
   /** The route the object serves `AgentApi` at. */
   readonly path: string;
+  /** The route the object serves live reads at, when it has one. */
+  readonly livePath?: string;
   /** This object as an `AgentApi` `FetcherLike`, for any `AgentApiClass`. */
   readonly fetcher: FetcherLike;
   /**
@@ -136,6 +144,8 @@ export interface CloudflareAgentStub extends DurableObjectStub<{}> {
    * the caller's `Scope`; resolve it in the effect that uses it.
    */
   readonly root: Effect.Effect<AgentConversation, AgentClientFailure, Scope.Scope>;
+  /** The object's flat RPC surface, for the Worker's Api server. */
+  readonly remote: AgentRemote;
 }
 
 /** One declared class' namespace: the object id is the conversation id. */
@@ -239,6 +249,7 @@ const handlersOf = (core: AgentObjectCore): CloudflareAgentHandlers => ({
   webSocketMessage: (socket, message) => core.webSocketMessage(liveSocket(socket), message),
   webSocketClose: (socket, code, reason) => core.webSocketClose(liveSocket(socket), code, reason),
   webSocketError: (socket, error) => core.webSocketError(liveSocket(socket), error),
+  ...remoteHandlersOf(core.remote),
 });
 
 const agentDurableObjectHandlers = <Name extends string>(
@@ -310,6 +321,8 @@ export const cloudflareAgentFetcher = (fetch: CloudflareAgentRoute["fetch"]): Fe
 export interface CloudflareAgentStubOptions {
   /** The route the object serves `AgentApi` at. Default: `/api/agent`. */
   readonly path?: string;
+  /** The route the object serves live reads at, when it has one. */
+  readonly livePath?: string;
 }
 
 /** Wrap one object's fetch route as the typed stub `getByName` returns. */
@@ -322,33 +335,39 @@ export const cloudflareAgentStub = (
   const fetcher = cloudflareAgentFetcher(route.fetch);
   const client = AgentApi.clientFetcher(fetcher, { path });
 
-  const root = Effect.gen(function* () {
-    const running = yield* client;
-    const conversations = yield* running.Conversations.list();
-    const conversation = conversations[0];
+  const root = agentRootConversation(client);
 
-    if (conversation === undefined) {
-      return yield* AgentApiError.make({
-        reason: "AgentApiDefect",
-        message:
-          "The agent object listed no conversations. The host has not opened its root conversation yet. Fix: read `Conversations.list` after the host's first request, or call `Agent.get` with the id the host returned.",
-      });
-    }
+  const stub: CloudflareAgentStub = {
+    ...route,
+    path,
+    fetcher,
+    client,
+    root,
+    // SAFETY: the Durable Object bridge exposes every method in `AgentRemoteRpc`; the structural route type is partial only so a test can provide a bare fetch.
+    remote: agentRemoteOfRpc(route as AgentRemoteRpc),
+  };
 
-    return running.conversation(conversation.id);
-  });
-
-  return { ...route, path, fetcher, client, root };
+  return options.livePath === undefined ? stub : { ...stub, livePath: options.livePath };
 };
 
-const namespaceOf = (namespace: CloudflareAgentBinding, path?: string): CloudflareAgentBinding => ({
-  ...namespace,
-  getByName: (name, options) =>
-    cloudflareAgentStub(namespace.getByName(name, options), path === undefined ? {} : { path }),
-  get: (id, options) =>
-    cloudflareAgentStub(namespace.get(id, options), path === undefined ? {} : { path }),
-  jurisdiction: (jurisdiction) => namespaceOf(namespace.jurisdiction(jurisdiction), path),
-});
+const namespaceOf = (
+  namespace: CloudflareAgentBinding,
+  path?: string,
+  livePath?: string,
+): CloudflareAgentBinding => {
+  const withPath = path === undefined ? {} : { path };
+  const withLivePath = livePath === undefined ? {} : { livePath };
+  const stubOptions: CloudflareAgentStubOptions = { ...withPath, ...withLivePath };
+
+  return {
+    ...namespace,
+    getByName: (name, options) =>
+      cloudflareAgentStub(namespace.getByName(name, options), stubOptions),
+    get: (id, options) => cloudflareAgentStub(namespace.get(id, options), stubOptions),
+    jurisdiction: (jurisdiction) =>
+      namespaceOf(namespace.jurisdiction(jurisdiction), path, livePath),
+  };
+};
 
 /**
  * Declare the pi-durable agent as an inline Cloudflare Durable Object class and
@@ -396,9 +415,54 @@ export const CloudflareAgent = <Name extends string>(
 
   const apiPath = options.api?.path;
   const path = apiPath === undefined || apiPath === "*" ? undefined : apiPath;
+  const live = options.live;
+
+  const livePath =
+    live === undefined
+      ? undefined
+      : live.path === undefined || live.path === "*"
+        ? "/api/agent/live"
+        : live.path;
 
   return Effect.map(
     declare(definition.agentName, {}, agentDurableObject(definition, options)),
-    (namespace) => namespaceOf(namespace, path),
+    (namespace) => namespaceOf(namespace, path, livePath),
   );
 };
+
+/** The neutral stub a Worker forwards to, over the bound Durable Object. */
+const cloudflareConversationStub = (stub: CloudflareAgentStub): AgentConversationStub => {
+  const conversation: AgentConversationStub = {
+    path: stub.path,
+    remote: stub.remote,
+    fetch: (request) => stub.fetch(request).pipe(Effect.orDie),
+    fetcher: stub.fetcher,
+    client: stub.client,
+    root: stub.root,
+  };
+
+  return stub.livePath === undefined ? conversation : { ...conversation, livePath: stub.livePath };
+};
+
+/** Adapt one declared class' namespace to the neutral conversation namespace. */
+export const cloudflareAgentConversations = (
+  namespace: CloudflareAgentBinding,
+): AgentConversationNamespace => ({
+  getByName: (name, options) => cloudflareConversationStub(namespace.getByName(name, options)),
+});
+
+/**
+ * The Cloudflare platform: declare the agent's Durable Object in the Worker
+ * init and expose the conversation namespace the Worker forwards to.
+ *
+ * This is the platform half of the alchemy-style swap. The Worker yields the
+ * namespace and never names the Durable Object class, binding, or migration;
+ * yield `CloudflareAgentPlatform` on Cloudflare and `RivetAgentPlatform` on
+ * Rivet, and the Worker code stays the same.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the definition and options are the platform's whole input, like `CloudflareAgent(definition, options)`.
+export const CloudflareAgentPlatform = (
+  input: CloudflareAgentInput,
+  options: CloudflareAgentOptions = {},
+): Effect.Effect<AgentConversationNamespace> =>
+  Effect.map(CloudflareAgent(input, options), cloudflareAgentConversations);

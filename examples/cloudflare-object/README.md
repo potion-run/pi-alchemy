@@ -1,8 +1,10 @@
 # cloudflare-object
 
 The smallest alchemy-first Cloudflare deployment on this package: one
-`CloudflareAgent` declared inside a `Cloudflare.Worker`, with the published
-`AgentApi`, hibernating live reads, and no hand-written Durable Object class.
+`CloudflareAgentPlatform` yielded inside a `Cloudflare.Worker`, with the
+published `AgentApi`, hibernating live reads, and no hand-written Durable
+Object class. Swap the platform import for `RivetAgentPlatform` and the Worker
+handler does not change.
 
 ```sh
 pnpm install
@@ -33,26 +35,31 @@ session, and keeps one object per conversation.
 
 ## What this proves
 
-- `CloudflareAgent(Agent.define(...), { api, live })` is the whole host: it
-  declares the Durable Object class inside the Worker's init, and alchemy
+- `CloudflareAgentPlatform(Agent.define(...), { api, live })` is the platform:
+  it declares the Durable Object class inside the Worker's init, and alchemy
   derives the class export, the namespace binding, and the SQLite migration
-  from that one declaration. The app writes no `className`, `binding`, `main`
+  from that one call. The app writes no `className`, `binding`, `main`
   binding map, migration list, `compatibility` block, or `env` type.
+- `AgentApi.serve(conversations, { conversationOf, path })` is the Worker surface:
+  the Api and its middleware run in the Worker, over a neutral namespace from
+  the platform, not an `env` binding. The same handler runs with
+  `MemoryAgentPlatform` in the test.
 - `Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } })` reads the
   secret in the same init. Alchemy binds it as a Worker secret while it plans
   and re-reads it from the object's environment at runtime, so the app writes
   no secret plumbing.
 - The model lock runs while the stack plans: a settings reference the
   configured catalog cannot resolve fails the deploy, not the first turn.
-- `conversations.getByName(id).fetch(request)` is the routing surface — a
-  namespace value from the init, not an `env` binding.
+- The platform is the only agent-routing import; the definition, Api, client,
+  and Worker handler are platform-free. The Worker class itself necessarily
+  comes from `@alchemy.run/cloudflare`.
 
 ## Cross-worker binding
 
-The inline declaration above is the one-file form: it returns the namespace the
-Worker routes through. When a second Worker must bind the same agent by
-identity, use alchemy's tagged Durable Object form instead of re-declaring an
-`env` namespace:
+The platform form above is the one-file deployment: it declares the Durable
+Object class and returns the namespace the Worker routes through. When a second
+Worker must bind the same agent by identity, use alchemy's tagged Durable Object
+form instead of re-declaring an `env` namespace:
 
 ```ts
 export class ChatAgent extends Cloudflare.DurableObject<ChatAgent, Cloudflare.DurableObjectShape>()(
@@ -84,11 +91,13 @@ alchemy-standard cross-worker Durable Object binding.
 ## Where to look
 
 - [`alchemy.run.ts`](./alchemy.run.ts) — the stack: one Worker, nothing else.
-- [`src/worker.ts`](./src/worker.ts) — the Worker class, the models from
-  `Config`, and the `CloudflareAgent` declaration.
 - [`src/agent.ts`](./src/agent.ts) — the one definition, platform-free.
-- [`test/agent.test.ts`](./test/agent.test.ts) — the Api route over the
-  in-memory host.
+- [`src/worker.ts`](./src/worker.ts) — the Worker class, the models from
+  `Config`, and the forwarded conversation route.
+- [`src/platform.ts`](./src/platform.ts) — the only Cloudflare-specific module:
+  it declares the Durable Object class and returns the neutral namespace.
+- [`test/agent.test.ts`](./test/agent.test.ts) — the same route over
+  `MemoryAgentPlatform`.
 
 ## Next
 

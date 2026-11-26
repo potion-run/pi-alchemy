@@ -55,6 +55,27 @@ suite. A custom host supplies `AgentHostPlatform` and `AgentLiveSockets` to
 | `AgentLiveSockets`                         | What a host supplies to that transport: `accept`, `all`, and `attachments`.                                                      |
 | `MemoryAgentObject` / `memoryAgentSockets` | The same ceremony over `MemoryHost` and fake sockets, so `fetch`, `api`, `live`, and the failed-Harness policy are normal tests. |
 
+## Platforms
+
+| Export                                                              | What it does                                                                                                                                             |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentConversationNamespace` / `AgentConversationStub`              | The neutral namespace a Worker routes through: `getByName(name, options)` returns one conversation's `fetch`, `fetcher`, `client`, `root`, and `remote`. |
+| `AgentConversationGetOptions` / `AgentConversationLocationHint`     | A platform's placement hint for a new conversation object, mirroring a Durable Object's `locationHint`.                                                  |
+| `AgentConversations` / `AgentConversations.layer(namespace)`        | The same namespace as a service, for an app that provides the platform as a Layer.                                                                       |
+| `agentRootConversation(client)`                                     | Resolve a stub's root conversation through `Conversations.list`; every platform stub uses it.                                                            |
+| `MemoryAgentPlatform(definition, options)`                          | Host one conversation over `MemoryHost`; the same Worker handler runs in a test.                                                                         |
+| `CloudflareAgentPlatform(definition, options)` `/CloudflareAgent`   | Declare the Durable Object class in the Worker init and yield the conversation namespace.                                                                |
+| `cloudflareAgentConversations(namespace)` `/CloudflareAgent`        | Adapt a declared `CloudflareAgent` binding to the neutral namespace.                                                                                     |
+| `RivetAgentPlatform(actor, actorLive, options)` `/RivetAgentWorker` | Build the actor class and its `.make` Layer, then yield the gateway namespace. `actorLive` is the `handler` the pool loads.                              |
+
+`CloudflareAgentPlatform` and `RivetAgentPlatform` are the two halves of the
+platform swap. Both return an `Effect` of the same neutral namespace, so the
+Worker yields one and serves with `AgentApi.serve` (or forwards raw with
+`AgentApi.forward`); only the platform module changes. `AgentApi.serve` uses
+the stub's flat `remote` RPC surface, so the object needs no Api route; the
+raw forward form still needs the object's `api`. The stack still chooses the providers and, on Rivet, the pool.
+`MemoryAgentPlatform` returns the same namespace over `MemoryHost` for tests.
+
 ## Deploying on Cloudflare
 
 | Export                                                                | What it does                                                                                                              |
@@ -108,8 +129,14 @@ Both return a pi-durable `ExecutionEnv` and keep one sandbox per conversation.
 | `AgentApi`                                                              | The conversation's Api: `Submit`, `Submission.status`, `Submission.wait`, `Agent.get`, `Conversation.configure`, the watches, and paged entries. |
 | `AgentApi.make(name, options)`                                          | A named Api, optionally publishing another group on the same surface.                                                                            |
 | `AgentApi.subset({ expose })`                                           | A narrower surface. An unknown tag fails at construction with `AgentApiConfigError`.                                                             |
-| `AgentApi.fetch(agent, options)`                                        | The same Api as an `HttpEffect`, for a host that answers requests in process.                                                                    |
-| `agentApiHandler(agent, options)`                                       | The `{ handler, dispose }` pair a Worker's async `fetch` needs.                                                                                  |
+| `AgentApi.fetch(agent, options)`                                        | The same Api as an `HttpEffect`, for a host that answers requests in process. Takes an `AgentHandle` or an `AgentRemote`.                        |
+| `AgentApi.serve(namespace, options)`                                    | Serve the Api and its middleware in the Worker over the stub's flat remote RPC surface; live upgrades forward to the object.                     |
+| `AgentApi.forward(namespace, options)`                                  | The raw proxy form: forward the whole request to the object that serves the Api.                                                                 |
+| `AgentForwardOptions`                                                   | `conversationOf` and optional `pathOf`: the one public-route translation the Worker owns.                                                        |
+| `AgentServeOptions`                                                     | `AgentApi.serve`'s options: the Api's path/group/middleware plus `conversationOf`.                                                               |
+| `AgentRemote` / `agentRemoteOf(handle)` / `agentRemoteOfClient(client)` | The server-side operation set: the Harness-backed implementation and the platform-client implementation.                                         |
+| `AgentApiSubject`                                                       | An `AgentHandle` or an `AgentRemote`; every Api server accepts either.                                                                           |
+| `agentApiHandler(agent, options)`                                       | The `{ handler, dispose }` pair a Worker's async `fetch` needs. Takes an `AgentHandle` or an `AgentRemote`.                                      |
 | `AgentApi.clientHttp`                                                   | A typed client over a URL.                                                                                                                       |
 | `AgentApi.clientFetcher`                                                | A typed client over a `Fetcher`, with no URL and no CORS.                                                                                        |
 | `AgentApi.clientInProcess`                                              | A typed client that writes straight into an in-process server.                                                                                   |

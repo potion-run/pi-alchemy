@@ -62,3 +62,51 @@ test(
     expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
   }),
 );
+
+test(
+  "rewrites a session-prefixed Api route",
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    const client = yield* AgentApi.clientHttp(`${url}/api/sessions/demo/api/agent`);
+
+    yield* client
+      .conversation(ROOT_CONVERSATION_ID)
+      .submit(
+        { type: "write", entry: { kind: "deploy.note", data: { text: "rewritten" } } },
+        { commandId: "local-deploy-rewritten" },
+      );
+
+    const page = yield* client.conversation(ROOT_CONVERSATION_ID).entries();
+
+    expect(page.items[0]?.kind).toBe("deploy.note");
+    expect(page.items[0]?.data).toStrictEqual({ text: "rewritten" });
+  }),
+);
+
+test(
+  "rewrites a session-prefixed live route",
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    const client = yield* agentWebSocketClient(`${url}/api/sessions/demo/api/agent/live`);
+
+    const first = yield* client
+      .conversation(ROOT_CONVERSATION_ID)
+      .watch()
+      .pipe(Stream.take(1), Stream.runHead);
+
+    expect(Option.isSome(first)).toBe(true);
+    expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
+  }),
+);
+
+test(
+  "maps a remote object failure to AgentApiError",
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    const client = yield* AgentApi.clientHttp(`${url}/api/sessions/demo/api/agent`);
+
+    const failure = yield* client.conversation(999_999).entries().pipe(Effect.flip);
+
+    expect(failure._tag).toBe("AgentApiError");
+  }),
+);

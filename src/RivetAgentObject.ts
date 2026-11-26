@@ -12,6 +12,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import type * as Layer from "effect/Layer";
 import { configForDefinition, type AgentDefinition } from "./Agent.ts";
 import type { HttpEffect } from "./AgentApi.ts";
+import { remoteHandlersOf } from "./AgentApi.ts";
 import type { AgentConfig } from "./AgentHost.ts";
 import type { AgentLiveSockets, HibernatingAgentLiveOptions } from "./AgentLive.ts";
 import {
@@ -167,12 +168,13 @@ export const RivetAgentObject = <Methods extends Record<string, unknown> = {}>(
       };
 
       const methods = options.methods?.(core.session);
-      const actor = methods === undefined ? handlers : { ...methods, ...handlers };
+      const remote = remoteHandlersOf(core.remote);
 
-      // SAFETY: `methods` is exactly `Methods` when the caller supplied it; when
-      // omitted, `Methods` is its default `{}` and the handlers alone are the
-      // whole actor record.
+      const actor =
+        methods === undefined ? { ...handlers, ...remote } : { ...methods, ...handlers, ...remote };
+
+      // SAFETY: `methods` contributes exactly `Methods`, and the handlers plus the flat remote surface are the actor record; the class form requires the dictionary union.
       // oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- alchemy's `DurableObject` class form requires `Record<string, unknown>` for the actor's RPC methods.
-      return actor as Methods & RivetActorHandlers & Record<string, unknown>;
+      return actor as unknown as Methods & RivetActorHandlers & Record<string, unknown>;
     }),
   );

@@ -2,7 +2,7 @@
   "name": "@potion.run/example-cloudflare-object",
   "version": "0.0.0",
   "private": true,
-  "description": "The minimal alchemy-first Cloudflare agent: one CloudflareAgent declared inside a Worker.",
+  "description": "The minimal alchemy-first Cloudflare agent: one CloudflareAgentPlatform yielded in a Worker.",
   "type": "module",
   "scripts": {
     "check": "pnpm format:check && pnpm typecheck && pnpm test",
