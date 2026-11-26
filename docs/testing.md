@@ -195,9 +195,9 @@ All three run in CI alongside every example.
 
 The Rivet platform form is covered by `test/RivetPlatform.test.ts` for the
 route options and the remote stream-error envelope, by
-`test/RivetPlatform.form.test.ts` for the class Layer and pool registration,
-and by `examples/rivet-object` for the real actor record and its flat RPC
-surface. A
+`test/RivetPlatform.form.test.ts` for the class Layer and pool registration, by
+`test/RivetPlatform.gateway.test.ts` for a real actor record behind a local
+fetch-RPC gateway, and by `examples/rivet-object` for the actor record itself. A
 real pool and control-plane deploy stays outside the credential-free gate; a
 fake pool can prove registration but not bundling, node connectivity, or a real
 WebSocket upgrade.
