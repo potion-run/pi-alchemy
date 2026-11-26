@@ -1,6 +1,7 @@
 import { createModels } from "@earendil-works/pi-ai/models";
 /* oxlint-disable effecttsgo/unstable-api-usage -- the test supplies effect/socket's constructor to dial the in-memory pair the object accepted; effect is pinned exactly. */
 import type { SessionEnd } from "@earendil-works/pi-durable";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Deferred from "effect/Deferred";
@@ -111,6 +112,22 @@ describe("MemoryAgentObject", () => {
 
         expect(Option.isSome(first)).toBe(true);
         expect(Option.isSome(first) ? first.value.kind : undefined).toBe("snapshot");
+      }),
+    ),
+  );
+
+  it.effect("exposes the conversation's environment", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // SAFETY: the test asserts identity; no file or process method is called.
+        const env = {} as ExecutionEnv;
+        const WithEnv = Agent.define("WithEnv", { models: Agent.script([]), env: () => env });
+        const core = yield* MemoryAgentObject(WithEnv, {});
+
+        const opened = yield* core.session.environment;
+
+        expect(Option.isSome(opened)).toBe(true);
+        expect(Option.getOrThrow(opened)).toBe(env);
       }),
     ),
   );

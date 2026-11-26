@@ -30,6 +30,7 @@ import {
   type AgentObjectRuntime,
 } from "./AgentObject.ts";
 import type { AgentSession } from "./AgentSession.ts";
+import { agentEnvironment } from "./AgentSession.ts";
 import { MemoryHost } from "./MemoryHost.ts";
 import { PiDurable } from "./PiDurable.ts";
 
@@ -281,7 +282,12 @@ const memorySession = (
     const context = yield* Layer.build(MemoryHost());
     const agent = yield* PiDurable(config).pipe(Effect.provideContext(context));
 
-    return { agent, alarm: Effect.void, close: agent.close };
+    return {
+      agent,
+      alarm: Effect.void,
+      close: agent.close,
+      environment: agentEnvironment(agent, config),
+    };
   });
 
 /** What `MemoryAgentObject` accepts: the shared object options plus the sockets to accept on. */

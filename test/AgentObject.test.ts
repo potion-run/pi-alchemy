@@ -28,7 +28,7 @@ import { AgentApi, AgentApiError } from "../src/AgentApi.ts";
 import type { AgentHostPlatform } from "../src/AgentHost.ts";
 import type { AgentLiveSocket, AgentLiveSockets } from "../src/AgentLive.ts";
 import { agentObject, type AgentObjectCore, type AgentObjectRuntime } from "../src/AgentObject.ts";
-import { agentSession } from "../src/AgentSession.ts";
+import { agentEnvironment, agentSession } from "../src/AgentSession.ts";
 import { AgentLiveError, AgentRequestError, AgentStartError } from "../src/Errors.ts";
 import { MemoryHost } from "../src/MemoryHost.ts";
 import { PiDurable } from "../src/PiDurable.ts";
@@ -103,7 +103,12 @@ const runtime = (sockets?: AgentLiveSockets): AgentObjectRuntime => {
       const context = yield* Layer.build(MemoryHost());
       const agent = yield* PiDurable(config).pipe(Effect.provideContext(context));
 
-      return { agent, alarm: Effect.void, close: agent.close };
+      return {
+        agent,
+        alarm: Effect.void,
+        close: agent.close,
+        environment: agentEnvironment(agent, config),
+      };
     });
 
   return sockets === undefined ? { open } : { open, sockets };
