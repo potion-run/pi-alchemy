@@ -157,8 +157,9 @@ has not run: `pnpm install`.
   `examples/README.md` for what each proves.
 - `docs/` — the consumer guides: `reference.md` (every export, the agent
   convention, and the subpath peers), `agent-api.md` (the published language and
-  its clients), `cloudflare.md` (the three deployment forms), `testing.md` (the
-  testing ladder), and `upstream.md` (the adaptation policy). `docs/snippets/*.ts`
+  its clients), `cloudflare.md` (the three deployment forms), `sandboxes.md` (the
+  conversation's `ExecutionEnv`), `testing.md` (the testing ladder), and
+  `upstream.md` (the adaptation policy). `docs/snippets/*.ts`
   are real modules typechecked by `pnpm check:snippets` and rendered into the
   README/docs fences by `pnpm check:docs`; `GLOSSARY.md` is the one vocabulary.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
