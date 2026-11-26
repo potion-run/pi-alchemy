@@ -1,8 +1,20 @@
 # Documentation
 
-The package's contract lives in [`../README.md`](../README.md) and the vocabulary
-in [`../GLOSSARY.md`](../GLOSSARY.md). This directory holds the consumer testing
-guide and the snippets it references.
+[`../README.md`](../README.md) is the landing page: the pitch, the quick start,
+the install, and the index. These pages are the guides behind it, and
+[`../GLOSSARY.md`](../GLOSSARY.md) is the one vocabulary.
+
+- [`reference.md`](./reference.md) — every export the package publishes, grouped
+  by what it does, plus the agent convention and the peers each subpath needs.
+- [`agent-api.md`](./agent-api.md) — the published language: the server, the
+  typed client, the atoms, frame folding, Foldkit, and the CLI and MCP surfaces.
+- [`cloudflare.md`](./cloudflare.md) — deploying an agent: the inline
+  `CloudflareAgent` declaration, the tagged class for a second Worker, an
+  app-owned class, and the secrets and model lock.
+- [`testing.md`](./testing.md) — testing an agent: the real Harness, scripted
+  models, stories, host conformance, crash recovery, and the deploy loop.
+- [`upstream.md`](./upstream.md) — contributor policy: how a file adapted from
+  alchemy is linked to its pinned upstream source and refreshed.
 
 Every file under `snippets/` is a real TypeScript module, and every TypeScript
 fence in `../README.md` and `*.md` names the module it renders — the whole file,
@@ -13,11 +25,6 @@ After an intentional edit, `pnpm docs:sync` rewrites the fences from their
 modules. A fence that cannot compile carries `no-check <reason>`; a `src/`
 comment carries no code at all, only the module that shows it.
 
-- [`testing.md`](./testing.md) — how to test an agent: real Harness, scripted
-  models, stories, host conformance, and failpoints.
-- [`cloudflare.md`](./cloudflare.md) — deploying one: the inline `CloudflareAgent`
-  declaration, the tagged class for cross-worker binding, an app-owned class,
-  secrets and the model lock, and the transports a caller uses.
 - [`snippets/quick-start.ts`](./snippets/quick-start.ts) — a definition over a
   real provider, a host, and one `ask`.
 - [`snippets/hello-agent.ts`](./snippets/hello-agent.ts) — the same, credential-free:
@@ -59,6 +66,3 @@ comment carries no code at all, only the module that shows it.
   the host contract with a test runner.
 - [`snippets/failpoint.ts`](./snippets/failpoint.ts) — crashing a host at a named
   seam step.
-
-Contributor policy: [`upstream.md`](./upstream.md) — how every file adapted from
-alchemy is linked to its pinned upstream source and refreshed.

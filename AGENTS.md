@@ -4,9 +4,11 @@
 Harness behind alchemy-shaped Effect layers, so an agent deploys through the
 same `alchemy dev` / `alchemy deploy` loop as the rest of the stack.
 
-Read `README.md` for the public contract, and `.agent_sources/README.md` before
-non-trivial Effect, pi-durable, or alchemy work (`pnpm vendor:agent-sources`
-populates the mirrors).
+Read `README.md` for the pitch, the quick start, and the index. The public
+contract is `docs/reference.md` (every export), `docs/agent-api.md` (the
+published language), and `docs/cloudflare.md` (the deployment forms). Read
+`.agent_sources/README.md` before non-trivial Effect, pi-durable, or alchemy
+work (`pnpm vendor:agent-sources` populates the mirrors).
 
 ## The seam
 
@@ -143,10 +145,12 @@ has not run: `pnpm install`.
   `cloudflare-chat`, and `rivet-object`. Each has its own install, typecheck,
   and test suite; the root gate only formats them. See `examples/README.md` for
   what each proves.
-- `docs/` — the consumer guides (`testing.md`, `cloudflare.md`), the layout
-  notes in `docs/upstream.md`, and `docs/snippets/*.ts`: real modules
-  typechecked by `pnpm check:snippets` and rendered into the README/docs fences
-  by `pnpm check:docs`; `GLOSSARY.md` is the one vocabulary.
+- `docs/` — the consumer guides: `reference.md` (every export, the agent
+  convention, and the subpath peers), `agent-api.md` (the published language and
+  its clients), `cloudflare.md` (the three deployment forms), `testing.md` (the
+  testing ladder), and `upstream.md` (the adaptation policy). `docs/snippets/*.ts`
+  are real modules typechecked by `pnpm check:snippets` and rendered into the
+  README/docs fences by `pnpm check:docs`; `GLOSSARY.md` is the one vocabulary.
 - `test/<Name>.test.ts` — beside `src/`, driving the public API. The host
   contract lives in `src/HostConformance.ts`; crash/restart cases in
   `test/AgentHostSeam.test.ts` drive the kernel's failpoints. Each host suite

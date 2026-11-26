@@ -156,15 +156,63 @@ export const typedConversation = (conversations: CloudflareAgentNamespace, name:
 
 This is alchemy's documented cross-worker Durable Object binding. The host's
 `Deps` entry is what makes `.from` type-check, the implementation Layer stays
-out of the consumer's bundle, and no `env` namespace or `Cloudflare.InferEnv`
-is written. The inline `CloudflareAgent` remains the one-file form when nothing
-else needs the class identity.
+out of the consumer's bundle, no `env` namespace or `Cloudflare.InferEnv` is
+written, and alchemy deploys the host before the consumer. The inline
+`CloudflareAgent` remains the one-file form when nothing else needs the class
+identity.
 
 ## When you own the class
 
-An app that must extend the platform's `DurableObject` base, run under
-`wrangler`, or hand the class to a Workerd test keeps it and binds it like any
-alchemy async Worker:
+The Durable Object ceremony is one class factory; the app writes only the HTTP
+surface and, optionally, a `Config` effect. `CloudflareAgentObject` builds a
+`ConfigProvider` over the object's `env`, so `Models.fromConfig` reads the
+secret without the app touching `env.OPENAI_API_KEY`:
+
+```typescript docs/snippets/cloudflare-object.ts#object
+export class AssistantObject extends CloudflareAgentObject<AgentEnv>(Assistant, {
+  config: Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } }).pipe(
+    Effect.map((models) => ({ ...Assistant.config, models })),
+  ),
+  api: { path: "/api/agent" },
+  // The app's own routes are alchemy's object handler: an `HttpEffect` that
+  // returns an `HttpServerResponse`, with `HttpServerRequest` in context.
+  fetch: () =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+
+      return HttpServerResponse.text(`The app served ${request.url}`);
+    }),
+  // Optional: hibernating live reads, authorized before the socket is accepted.
+  live: {
+    path: "/api/agent/live",
+    authorizeUpgrade: verifyOriginOrCookie,
+  },
+}) {}
+```
+
+The Worker still declares that key in its `env` (for example
+`OPENAI_API_KEY: Config.Redacted(...)`); the object's resolver reads the binding
+the Worker already deployed. Resolving `Models.fromConfig` in the Worker's
+Construction phase is what creates the binding automatically. A function
+`config: (env) => ...` is still accepted when the app needs a binding that is
+not a `Config` key. `CloudflareAgentObject` imports `alchemy/Runtime` for the
+provider reifier, so install the `alchemy` optional peer next to
+`@alchemy.run/cloudflare`.
+
+The constructor opens the host and arms the object's single alarm; `alarm()`
+delegates to the session, and a failed Harness calls `ctx.abort` unless
+`onHarnessClosed` replaces it.
+
+`fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
+`HttpEffect` that returns an `HttpServerResponse`, with `HttpServerRequest` and
+the request scope in context, so a route can `yield*` the session's Harness
+calls directly (the `#object` fence above shows one). The core answers a failed
+handler the way alchemy's bridge does — an `HttpServerError`/`HttpBodyError`
+becomes its response, a defect an empty 500 — and a streamed body keeps the
+request scope until the body ends. The handler also receives the platform's web
+`request` and the open `session` as arguments.
+
+The class is then bound like any alchemy async Worker:
 
 ```typescript docs/snippets/cloudflare-owned-class.ts#owned-class
 export const Chat = Cloudflare.Website.Vite("Chat", {
@@ -178,29 +226,22 @@ export const Chat = Cloudflare.Website.Vite("Chat", {
 export type AgentEnv = Cloudflare.InferEnv<typeof Chat>;
 ```
 
-`CloudflareAgentSession(ctx, config)` opens the host, the Harness, and the
-object's single alarm; `CloudflareAgentObject` wraps that ceremony in a class.
-`CloudflareAgentObject`'s `config` can be `Models.fromConfig(...)` directly: the
-factory builds a `ConfigProvider` over the object's `env`, so the app does not
-read `env.OPENAI_API_KEY`. The Worker still declares the key in its `env` (as
-the example above does); the object's resolver reads that binding. A function
-`config: (env) => ...` remains for bindings that are not `Config` keys.
-`CloudflareAgentObject` imports `alchemy/Runtime` for the provider reifier, so
-install the `alchemy` optional peer next to `@alchemy.run/cloudflare`.
+`CloudflareAgentSession(ctx, config)` is the same ceremony without the factory,
+for a class the app writes itself:
 
-`fetch` is the app's own HTTP surface in alchemy's object-handler shape: an
-`HttpEffect` that returns an `HttpServerResponse`, with `HttpServerRequest` and
-the request scope in context, so a route can `yield*` the session's Harness
-calls directly (the fence above shows one). The core answers a failed handler
-the way alchemy's bridge does — an `HttpServerError`/`HttpBodyError` becomes its
-response, a defect an empty 500 — and a streamed body keeps the request scope
-until the body ends. The handler also receives the platform's web `request` and
-the open `session` as arguments.
+```typescript no-check extends the cloudflare:workers DurableObject base, which this Node project cannot typecheck
+export class Session extends DurableObject<Env> {
+  readonly #session = this.ctx.blockConcurrencyWhile(() =>
+    Effect.runPromise(
+      CloudflareAgentSession(this.ctx, Assistant).pipe(Scope.provide(Scope.makeUnsafe())),
+    ),
+  );
 
-Resolving `Models.fromConfig` in a Worker's Construction phase is what makes
-alchemy bind the key while the stack plans. Resolving it inside an object
-constructor only reads the binding the Worker already declared, so the two
-forms are not interchangeable: the constructor form still needs the `env` entry.
+  async alarm() {
+    await Effect.runPromise((await this.#session).alarm);
+  }
+}
+```
 
 ### An app-owned socket
 

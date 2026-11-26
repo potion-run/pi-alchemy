@@ -1,0 +1,200 @@
+# Package reference
+
+Every name this package publishes, grouped by what it does. The words are
+defined in [`../GLOSSARY.md`](../GLOSSARY.md); the deployment walk is in
+[`cloudflare.md`](./cloudflare.md), and the published surface in
+[`agent-api.md`](./agent-api.md).
+
+An entry written `/Name` ships from `@potion.run/pi-alchemy/Name`, not from the
+root barrel. Everything else is on the root.
+
+## Definitions and the handle
+
+| Export                        | What it does                                                                                                                           |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `Agent.define(name, options)` | Names a platform-free definition. `config` is what a host serves, and `definitionId` is how a host proves it serves the same agent.    |
+| `Agent.layer(definition)`     | Acquires once for the layer's lifetime and exposes the handle as `AgentRuntime`.                                                       |
+| `Agent.verify(definition)`    | Runs the deploy-time model lock and returns every problem as `AgentError[]`. Opens no host.                                            |
+| `Agent.script(responses)`     | A faux model catalog that answers one scripted response per turn, with `pending()`, `calls()`, and `assertExhausted` for the test.     |
+| `PiDurable(input)`            | Reads the ambient `AgentHost`, acquires the Harness, and returns an `AgentHandle`. Accepts a definition, or the options that name one. |
+
+`AgentHandle` carries the conversation's `conversationId`, the unwrapped
+`harness`, and `submit`, `submitTo`, `wait`, `ask`, `askTo`, `entries`,
+`entriesPage`, `conversations`, `conversation`, `createConversation`,
+`forkConversation`, `watchConversation`, `watchActivity`, `wake`, `resume`, and
+`close`. Each wrapped call fails with `AgentRequestError`; each is one Harness
+call, so the wrapper adds a typed failure and nothing else.
+
+## Hosts
+
+| Export                                   | Platform                                                                                                |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `AgentHost`                              | The service `PiDurable` reads. A host opens storage and owns the one Harness.                           |
+| `MemoryHost(options)`                    | In process. `options` adds `now`, `setTimer`, and `readOnly`.                                           |
+| `CloudflareHost(state)` `/Cloudflare`    | The Durable Object that owns the conversation, over its SQLite.                                         |
+| `CloudflareAlarm(state, definition)`     | That host's single alarm, armed from `onWake`.                                                          |
+| `CloudflareAgentSession(state, config)`  | `CloudflareHost` plus `PiDurable` plus the alarm, as one scoped effect.                                 |
+| `RivetHost` `/Rivet`                     | A Rivet actor, over its `DurableObjectState`.                                                           |
+| `RivetAgentSession(definition)` `/Rivet` | The session and its alarm for an actor.                                                                 |
+| `RivetAlarm(definition)` `/Rivet`        | The actor's single alarm, armed from `onWake`.                                                          |
+| `AgentHostPlatform`                      | What a custom host supplies to the shared kernel: storage, alarm, reset, and the test-only `failpoint`. |
+| `HostFailpointLocations`                 | The named seam steps where a test can defect.                                                           |
+| `HostConformance.hostConformance()`      | The host contract as runner-independent cases.                                                          |
+
+`MemoryHost`, `CloudflareHost`, and `RivetHost` all pass the same conformance
+suite. A custom host supplies `AgentHostPlatform` and `AgentLiveSockets` to
+`agentHostLayer` instead of re-implementing the kernel.
+
+## The shared object core
+
+| Export                                     | What it does                                                                                                                     |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentSession` / `agentSession`            | One session per platform instance, and its single alarm.                                                                         |
+| `agentObject`                              | The Durable Object handlers: the published Api, the live route, and the failed-Harness policy.                                   |
+| `hibernatingAgentLive`                     | The live transport. Keeps a schema-versioned attachment and rebuilds its sockets from `all()`.                                   |
+| `AgentLiveSockets`                         | What a host supplies to that transport: `accept`, `all`, and `attachments`.                                                      |
+| `MemoryAgentObject` / `memoryAgentSockets` | The same ceremony over `MemoryHost` and fake sockets, so `fetch`, `api`, `live`, and the failed-Harness policy are normal tests. |
+
+## Deploying on Cloudflare
+
+| Export                                                                | What it does                                                                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `CloudflareAgent(definition, options)` `/CloudflareAgent`             | Declares the class, the binding, and the migration inside a `Cloudflare.Worker` init. Returns the conversation namespace. |
+| `agentDurableObject(definition, options)` `/CloudflareAgent`          | The `.make` body for a `Cloudflare.DurableObject` tag another Worker binds.                                               |
+| `CloudflareAgentBinding` `/CloudflareAgent`                           | `getByName`, `get`, `idFromName`, `jurisdiction`, and `locationHint`.                                                     |
+| `CloudflareAgentStub` `/CloudflareAgent`                              | `fetcher` for any `AgentApiClass`, `client` for the default Api, and `root` for the root conversation.                    |
+| `CloudflareAgentObject(definition, options)` `/CloudflareAgentObject` | The class factory for an app that owns its Durable Object class.                                                          |
+| `cloudflareAgentFetcher` / `cloudflareAgentStub` `/CloudflareAgent`   | The same typed stub over a `Fetcher` or a namespace.                                                                      |
+
+The app writes no `main`, `className`, `binding`, migration list,
+`compatibility` block, or `env` type in the declaration form. See
+[`cloudflare.md`](./cloudflare.md) for the three forms and when to use each.
+
+## Models and secrets
+
+| Export                | What it does                                                                                           |
+| --------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Models.fromConfig`   | Builds pi-ai models from the `Config` keys alchemy binds as secrets.                                   |
+| `Models.fromSecrets`  | The same from secrets you already hold.                                                                |
+| `Models.validate`     | The deploy-time model lock: rejects a settings reference the catalog cannot resolve, before deploying. |
+| `Models` `/ModelLock` | The same object, exported from the subpath for code that only needs the lock.                          |
+
+An unknown or OAuth-only provider is a typed `AgentModelError`, never a silent
+drop.
+
+## Tools
+
+| Export                                                                | What it does                                                                   |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `Registry.fromToolkit(toolkit)` `/Domain`                             | A `@alchemy.run/domain` Api, or any `effect/ai` toolkit, as the agent's tools. |
+| `Registry.fromRpcGroup({ apiName, group, client, expose })` `/Domain` | Tools for an Api reached over a network client.                                |
+
+Both bridges expose only the calls the caller listed. An unknown tool name is a
+typed `AgentToolkitError` at construction.
+
+## Sandboxes
+
+| Export             | What it does                                                                       |
+| ------------------ | ---------------------------------------------------------------------------------- |
+| `envOf` `/E2B`     | The conversation's files and shell on one E2B sandbox, paused and resumed with it. |
+| `envOf` `/Daytona` | The same on Daytona.                                                               |
+
+Both return a pi-durable `ExecutionEnv` and keep one sandbox per conversation.
+
+## The published language
+
+| Export                                                                  | What it does                                                                                                                                     |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `AgentApi`                                                              | The conversation's Api: `Submit`, `Submission.status`, `Submission.wait`, `Agent.get`, `Conversation.configure`, the watches, and paged entries. |
+| `AgentApi.make(name, options)`                                          | A named Api, optionally publishing another group on the same surface.                                                                            |
+| `AgentApi.subset({ expose })`                                           | A narrower surface. An unknown tag fails at construction with `AgentApiConfigError`.                                                             |
+| `AgentApi.fetch(agent, options)`                                        | The same Api as an `HttpEffect`, for a host that answers requests in process.                                                                    |
+| `agentApiHandler(agent, options)`                                       | The `{ handler, dispose }` pair a Worker's async `fetch` needs.                                                                                  |
+| `AgentApi.clientHttp`                                                   | A typed client over a URL.                                                                                                                       |
+| `AgentApi.clientFetcher`                                                | A typed client over a `Fetcher`, with no URL and no CORS.                                                                                        |
+| `AgentApi.clientInProcess`                                              | A typed client that writes straight into an in-process server.                                                                                   |
+| `agentProtocolHttp` / `agentProtocolFetcher` / `agentProtocolInProcess` | The protocol an atoms client is built on.                                                                                                        |
+| `makeAgentChat(api, protocol)`                                          | The high-level atoms client: folded live views and typed write atoms.                                                                            |
+| `makeAgentAtoms(api, protocol)`                                         | The lower-level tag surface, so React can read it without this package depending on React.                                                       |
+| `resumableConversation`                                                 | Reconnects a dropped watch from the newest entry it has seen.                                                                                    |
+| `makeTranscriptStore(loadPage)`                                         | The whole transcript the client has seen, with earlier pages and the gaps a reconnect left.                                                      |
+| `Middleware`                                                            | The `RpcMiddleware` adapter `AgentApi` applies, shaped like a domain's.                                                                          |
+
+`/AgentWebSocket` carries the live transport: `agentWebSocketClient`,
+`agentWebSocketHandler`, `agentWebSocketRoute`, and `serveAgentWebSocket`.
+
+`agentApiHandler` takes an optional `tracing` layer, and `agentTelemetry`
+turns the same tracer into the Harness adapter, so a click, its `Submit`, and
+the durable run join one trace. `AgentApi.subset` and every client factory take
+the same `AgentApiOptions`, including per-call `headers`.
+
+## Other surfaces
+
+| Export                                  | What it does                                                       |
+| --------------------------------------- | ------------------------------------------------------------------ |
+| `agentCli(client, options)` `/AgentCli` | A generated CLI over the Api's one-shot calls.                     |
+| `agentMcp(client, options)` `/AgentMcp` | The same calls as MCP tools.                                       |
+| `agentFoldkit(api)` `/AgentFoldkit`     | Domain's Foldkit adapter: Commands and Subscriptions over the Api. |
+| `agentTelemetry(options)`               | A `HarnessOptions.telemetry` adapter over an Effect tracer.        |
+
+A surface exposes nothing by default. A stream tag passed to `agentCli` or
+`agentMcp` fails construction instead of being dropped, and `agentFoldkit`
+refuses `AgentApi.subset`, because a Foldkit app drives every live read.
+
+## Errors
+
+Every failure is a `Schema.TaggedError` whose `message` says what happened, why,
+and the fix. The barrel exports `AgentApiConfigError`, `AgentHostConflict`,
+`AgentLiveError`, `AgentModelError`, `AgentRequestError`, `AgentStartError`,
+`AgentToolkitError`, `AgentDeclarationError`, and `SandboxEnvError`, plus the
+`AgentError` union and the client-facing `AgentFailure` and `AgentReadFailure`.
+
+## Tests
+
+`AgentStory.make(definition)` then `AgentStory.given`, `when`, `replied`,
+`repliedWith`, `toolCalled`, `toolReplied`, or `rejected`, with `steps.then` for
+a custom assertion. A story opens a fresh `MemoryHost` per run, so it needs no
+`it.layer`.
+
+`Transcript.textOf`, `Transcript.toolResultOf`, and `Transcript.toolTextOf` read
+a committed entry without coupling a test to the model. `MemoryAgentObject`,
+`HostConformance`, and the failpoints are listed under their own headings above.
+[`testing.md`](./testing.md) is the guide.
+
+## Subpaths and peers
+
+The root carries no optional peer. Install the peer for a subpath you use.
+
+| Subpath                                            | Peer                                    |
+| -------------------------------------------------- | --------------------------------------- |
+| `/CloudflareAgent`, `/CloudflareAgentLive`         | `@alchemy.run/cloudflare`               |
+| `/CloudflareAgentObject`                           | `@alchemy.run/cloudflare` and `alchemy` |
+| `/Rivet`, `/RivetAgentObject`, `/RivetAgentWorker` | `@alchemy.run/rivet`                    |
+| `/E2B`                                             | `@alchemy.run/e2b` and `alchemy`        |
+| `/Daytona`                                         | `@alchemy.run/daytona`                  |
+| `/AgentFoldkit`                                    | `foldkit`                               |
+
+`/Cloudflare` types the object's state structurally, so it needs no peer.
+
+The shared seam stays in the barrel: `AgentObject` and `AgentLive` carry no
+peer, so an Effect test that only needs `MemoryHost` never installs alchemy.
+
+## The agent convention
+
+An agent is another client of the published language, not a second backend.
+
+- Its tools come from the domain, through `Registry.fromToolkit` in process or
+  `Registry.fromRpcGroup` over a network client. The domain's middleware,
+  `decide`, and `validate` still run.
+- Identity travels in per-call headers and is verified by middleware. An agent
+  turn has no `HttpServerRequest`, so pass the caller's headers to the toolkit
+  explicitly. Durable attribution is the app's own commit, keyed by the
+  `commandId` the caller sent.
+- One definition, one host. A host opens one Harness, and its registry and
+  settings are Harness-wide, so a second, different definition fails with
+  `AgentHostConflict`. Give it another host, object, or actor.
+- One host, one conversation, one alarm owner. A Durable Object that hosts a
+  domain model through `makeCallback` must not also host the agent.
+- Keep composition platform-free: the definition holds models, registry,
+  extensions, and prompt sections; one file owns the host and the alarm; the web
+  imports `AgentApi`, never the Harness.

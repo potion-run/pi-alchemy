@@ -18,6 +18,19 @@ Assert on what the Harness returns: a committed entry's `kind` and `data`, the
 shared `conversationId`, the settled submission, or a typed failure. "The
 function was called" is not an assertion.
 
+## Control the clock and the timer
+
+`MemoryHost` takes three options that make time-dependent tests deterministic:
+
+- `now` fixes the clock the Harness reads, in epoch milliseconds. A sleeping
+  task stores its deadline against it.
+- `setTimer` replaces `setTimeout`. A fake records the callbacks, and the test
+  fires them by hand.
+- `readOnly` opens the Harness for reads only. A commit that writes rejects, and
+  a read still works.
+
+With no options it uses `Date.now`, `setTimeout`, and a read-write Harness.
+
 ## Script the model, not the runtime
 
 `Agent.script(responses)` installs a faux provider whose script is consumed one
@@ -168,3 +181,14 @@ suite drops the symlink cases (`liveCases(open, id, { symlinks: false })`) and t
 adapter's `unsupportedNoFollow` states why. E2B and Daytona also both report a
 program they could not start as exit 127, which is the one status the adapters
 read as `spawn_error`.
+
+## The package's own suites
+
+Three more suites cover runtimes the Node suite cannot reach:
+
+- `pnpm test:cloudflare` runs the Durable Object host and its live reads under
+  Workerd, including an eviction that must keep the transcript.
+- `pnpm verify:seam` model-checks the host seam in Quint.
+- `pnpm test:coverage` fails below the floor in `vitest.coverage.config.ts`.
+
+All three run in CI alongside every example.
