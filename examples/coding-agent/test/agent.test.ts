@@ -4,14 +4,17 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { Agent, AgentApi, MemoryAgentObject } from "@potion.run/pi-alchemy";
+import { Agent, AgentApi, MemoryAgentObject, MemoryAgentPlatform } from "@potion.run/pi-alchemy";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import { describe, expect, it } from "vitest";
 import { codingRegistry } from "../src/agent.ts";
 import { WorkspaceFileResult, WorkspaceListingResult } from "../src/workspace-wire.ts";
@@ -118,6 +121,45 @@ describe("coding agent", () => {
           expect(yield* Effect.promise(() => readFile(join(directory, "hello.txt"), "utf8"))).toBe(
             "hi from the sandbox",
           );
+        }),
+      ),
+    );
+  });
+
+  it("serves the workspace route through the platform Api", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const directory = yield* temporaryDirectory;
+          const { coder, env } = coderFor(directory);
+          const conversations = yield* MemoryAgentPlatform(coder, {
+            fetch: (request, session) => workspaceResponse(request, { env, session }),
+          });
+          const serve = AgentApi.serve(conversations, {
+            conversationOf: () => "demo",
+            path: "/api/agent",
+            forward: (request) =>
+              new URL(request.url, "http://worker").pathname.endsWith("/api/workspace/files")
+                ? Option.some("/api/workspace/files")
+                : Option.none(),
+          });
+          const scope = yield* Effect.scope;
+
+          const response = yield* serve.pipe(
+            Effect.provideService(
+              HttpServerRequest.HttpServerRequest,
+              HttpServerRequest.fromWeb(
+                new Request("https://agent.test/api/sessions/demo/api/workspace/files?path=."),
+              ),
+            ),
+            Effect.provideService(Scope.Scope, scope),
+          );
+          const body = yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          const listed = yield* Effect.try(() =>
+            Schema.decodeUnknownSync(WorkspaceListingResult)(body),
+          );
+
+          expect(listed.ok).toBe(true);
         }),
       ),
     );
