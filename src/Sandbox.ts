@@ -1,10 +1,101 @@
 import type { Context as PiContext } from "@earendil-works/chord/context";
 import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import * as Arr from "effect/Array";
 import type * as Duration from "effect/Duration";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
-import type { SandboxEnvError } from "./Errors.ts";
+import * as Predicate from "effect/Predicate";
+import { SandboxCapabilityError, type SandboxEnvError } from "./Errors.ts";
+import { resolvePath } from "./SandboxEnv.ts";
+
+/**
+ * A provider-neutral image: the filesystem every conversation starts from.
+ *
+ * Exactly one of `image` (a registry image) or `dockerfile` (inline content, or
+ * a path the provider builds) names the base; `run` adds build steps in order
+ * after it. The provider lowers the spec to its own resource and creates the
+ * policy `cwd` for the sandbox user, so a provider swap needs no home path.
+ */
+export interface SandboxImage {
+  /** A registry image, e.g. `node:22-bookworm`. */
+  readonly image?: string;
+  /** A Dockerfile: inline content, or a path the provider can build. */
+  readonly dockerfile?: string;
+  /** Build steps run after the base, in order. */
+  readonly run?: ReadonlyArray<string>;
+  /**
+   * The provider resource's logical id, so one app can declare more than one
+   * portable image. Default: `Workspace`.
+   */
+  readonly name?: string;
+}
+
+/** Whether a `workspace` base is a portable image rather than a provider resource. */
+export const isSandboxImage = (base: unknown): base is SandboxImage =>
+  Predicate.isObject(base) &&
+  !Effect.isEffect(base) &&
+  ("image" in base || "dockerfile" in base || "run" in base);
+
+/**
+ * The build steps that create the policy `cwd` for the sandbox user. A
+ * provider has to run these as root before it hands the sandbox over, so a
+ * relative cwd is created under the platform's default home.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the policy and the platform's account are the whole input; a data-last form would make one of them the `this`.
+export const sandboxCwdSteps = (
+  policy: SandboxPolicy,
+  home: string,
+  user: string,
+): ReadonlyArray<string> =>
+  policy.cwd === undefined
+    ? []
+    : [
+        `install -d -o ${user} -g ${user} ${resolvePath(policy.cwd, {
+          home,
+          cwd: home,
+          mode: "rooted",
+        })}`,
+      ];
+
+/** The parts of a portable image a provider lowers, after validation. */
+export interface SandboxImageSteps {
+  readonly image?: string;
+  readonly dockerfile?: string;
+  readonly run: ReadonlyArray<string>;
+  readonly name: string;
+}
+
+/**
+ * Validate a portable image and read its parts. Exactly one base is required;
+ * a provider that cannot append `run` to a Dockerfile path rejects it itself.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the image and the provider name are the whole input; a data-last form would make one of them the `this`.
+export const sandboxImageOf = (image: SandboxImage, provider: string): SandboxImageSteps => {
+  const bases = Arr.filter([image.image, image.dockerfile], (base) => base !== undefined);
+
+  if (bases.length !== 1) {
+    throw SandboxCapabilityError.make({
+      provider,
+      message: `The ${provider} workspace image names ${bases.length === 0 ? "no base" : "both `image` and `dockerfile`"}. A workspace image has exactly one base. Fix: keep one of \`image\` or \`dockerfile\` and put the other steps in \`run\`.`,
+    });
+  }
+
+  const base = image.image ?? image.dockerfile;
+
+  if (base === undefined) {
+    throw SandboxCapabilityError.make({
+      provider,
+      message: `The ${provider} workspace image names no base. A workspace image has exactly one of \`image\` or \`dockerfile\`. Fix: add one.`,
+    });
+  }
+
+  const common = { run: image.run ?? [], name: image.name ?? "Workspace" };
+
+  return image.image !== undefined
+    ? { ...common, image: image.image }
+    : { ...common, dockerfile: base };
+};
 
 /**
  * What a provider does with an idle sandbox.

@@ -2,11 +2,12 @@ import {
   CreateSandbox,
   CreateSandboxHttp,
   providers as daytonaProviders,
+  Snapshot,
   type Command,
   type CreateSandboxClient,
   type CreateSandboxInput,
   type Providers as DaytonaProviders,
-  type Snapshot,
+  type SnapshotProps,
 } from "@alchemy.run/daytona";
 // oxlint-disable effecttsgo/async-function -- pi-durable's `ExecutionEnv` is promise-based: every method must return a Promise, and this adapter enters the Effect runtime once per call through `runPromiseExitWith`.
 // oxlint-disable effecttsgo/prefer-effect-string -- path arithmetic and shell quoting are plain string work; Effect's data-last `String` helpers (with `Option`-returning `indexOf`/`lastIndexOf`) add indirection, not safety, here.
@@ -32,12 +33,16 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { SandboxEnvError } from "./Errors.ts";
-import type {
-  ConversationSandbox,
-  SandboxEnvTarget,
-  SandboxPolicy,
-  SandboxWorkspace,
+import { SandboxCapabilityError, SandboxEnvError } from "./Errors.ts";
+import {
+  isSandboxImage,
+  sandboxCwdSteps,
+  sandboxImageOf,
+  type ConversationSandbox,
+  type SandboxEnvTarget,
+  type SandboxImage,
+  type SandboxPolicy,
+  type SandboxWorkspace,
 } from "./Sandbox.ts";
 import {
   abortedResult,
@@ -1149,7 +1154,14 @@ export interface SandboxWorkspaceOptions {
 
 /**
  * The Daytona provider module: one value that answers "where do this
- * conversation's files and shell live?" from a snapshot and a neutral policy.
+ * conversation's files and shell live?" from a base and a neutral policy.
+ *
+ * The base is a portable `SandboxImage` or a Daytona `Snapshot`. A portable
+ * image is lowered to a snapshot: an `image` with no build steps is pulled
+ * directly, and anything with `run`/`cwd` steps becomes an inline Dockerfile;
+ * a Dockerfile *path* cannot take appended steps (Daytona builds it as-is), so
+ * that combination is rejected. A provider `Snapshot` owns its own filesystem,
+ * so it must create the policy `cwd` itself.
  *
  * Run `env` in the Worker init: it resolves `Daytona.CreateSandbox` there,
  * captures the alchemy runtime `envOf` needs, and provides
@@ -1158,27 +1170,27 @@ export interface SandboxWorkspaceOptions {
  * module that calls this factory; the definition, the Worker, and the stack do
  * not change.
  *
- * A construction failure is a defect: the only one `envOf` reports is a policy
- * that names a sandbox `create.name` the adapter owns, a programmer error. A
- * sandbox that cannot answer a call fails through the environment's own
- * `FileError`/`ExecutionError`.
+ * A construction failure is a defect: a bad image spec or the adapter-owned
+ * `create.name` is a programmer error. A sandbox that cannot answer a call
+ * fails through the environment's own `FileError`/`ExecutionError`.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the base and policy are the whole provider input, like `CreateSandbox(base)`; a data-last overload would invent a self.
 export function workspace(
-  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders>,
+  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders> | SandboxImage,
   policy: SandboxPolicy,
   options: SandboxWorkspaceOptions & { readonly client: SandboxClient },
 ): SandboxWorkspace<ReturnType<typeof daytonaProviders>, SandboxRuntime>;
 export function workspace(
-  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders>,
+  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders> | SandboxImage,
   policy?: SandboxPolicy,
   options?: SandboxWorkspaceOptions,
 ): SandboxWorkspace<ReturnType<typeof daytonaProviders>, SandboxRuntime | DaytonaProviders>;
 export function workspace(
-  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders>,
+  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders> | SandboxImage,
   policy: SandboxPolicy = {},
   options: SandboxWorkspaceOptions = {},
 ): SandboxWorkspace<ReturnType<typeof daytonaProviders>, SandboxRuntime | DaytonaProviders> {
+  const prepared = isSandboxImage(base) ? snapshotOf(base, policy) : base;
   const create = createOptionsOf(policy, options.create);
   const envOptions: Mutable<SandboxEnvOptions> = { create };
 
@@ -1190,13 +1202,55 @@ export function workspace(
   // runtime are the Worker's problem, not the env's.
   const env = Effect.gen(function* () {
     const client =
-      options.client ?? (yield* CreateSandbox(base).pipe(Effect.provide(CreateSandboxHttp)));
+      options.client ?? (yield* CreateSandbox(prepared).pipe(Effect.provide(CreateSandboxHttp)));
 
     return yield* envOf(client, envOptions);
   }).pipe(Effect.orDie);
 
   return { env, providers: daytonaProviders(), cwd: policy.cwd };
 }
+
+/** The platform's default home and user, which a portable image runs as. */
+const DAYTONA_HOME = "/home/daytona";
+
+const DAYTONA_USER = "daytona";
+
+/** Lower a portable image to a Daytona snapshot, creating the policy cwd. */
+const snapshotOf = (image: SandboxImage, policy: SandboxPolicy) => {
+  const spec = sandboxImageOf(image, "Daytona");
+  const steps = [...spec.run, ...sandboxCwdSteps(policy, DAYTONA_HOME, DAYTONA_USER)];
+  const props: Mutable<SnapshotProps> = {};
+
+  if (spec.image !== undefined) {
+    if (steps.length === 0) {
+      props.image = spec.image;
+    } else {
+      props.dockerfile = { content: dockerfileOf(`FROM ${spec.image}`, steps) };
+      props.sandboxClass = "container";
+    }
+  } else if (spec.dockerfile !== undefined) {
+    if (spec.dockerfile.includes("\n")) {
+      props.dockerfile = {
+        content: steps.length === 0 ? spec.dockerfile : dockerfileOf(spec.dockerfile, steps),
+      };
+    } else if (steps.length === 0) {
+      props.dockerfile = spec.dockerfile;
+    } else {
+      throw SandboxCapabilityError.make({
+        provider: "Daytona",
+        message: `The Daytona workspace image adds \`run\` or \`cwd\` steps to the Dockerfile path "${spec.dockerfile}", which Daytona builds as-is. Fix: pass the Dockerfile's inline content, or move those steps into the file.`,
+      });
+    }
+
+    props.sandboxClass = "container";
+  }
+
+  return Snapshot(spec.name, props);
+};
+
+/** One Dockerfile's base line followed by one `RUN` line per build step. */
+const dockerfileOf = (base: string, steps: ReadonlyArray<string>): string =>
+  Arr.join([base, ...Arr.map(steps, (step) => `RUN ${step}`)], "\n");
 
 /** The policy's idle rule as Daytona's create options; an explicit override wins. */
 const createOptionsOf = (

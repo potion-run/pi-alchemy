@@ -5,7 +5,7 @@ import { Coder, type CoderClient } from "../../api.ts";
 import { conversationSnapshot, workspaceSignatureOf } from "../../domain/conversation.ts";
 import { failureMessage } from "../../domain/failure.ts";
 import { transcriptStoreFor } from "../../domain/transcript.ts";
-import { LoadEarlier, LoadFile, LoadWorkspace } from "./command.ts";
+import { LoadEarlier, LoadFile, LoadWorkspace, ResetWorkspace } from "./command.ts";
 import { Message } from "./message.ts";
 import type { Model } from "./model.ts";
 
@@ -116,6 +116,25 @@ export const update = (model: Model, message: Message): Return =>
     },
     FailedWorkspace: ({ reason }) => ({
       model: { ...model, workspaceStatus: "failed", workspaceError: reason, error: reason },
+    }),
+    RequestedReset: () => ({
+      model: {
+        ...model,
+        workspaceStatus: "loading",
+        workspaceError: undefined,
+        selectedPath: undefined,
+        fileStatus: "idle",
+        file: undefined,
+        fileError: undefined,
+      },
+      commands: [ResetWorkspace({ sessionId: model.sessionId })],
+    }),
+    ResetWorkspace: () => ({
+      model: { ...model, workspaceError: undefined },
+      commands: [LoadWorkspace({ sessionId: model.sessionId })],
+    }),
+    FailedReset: ({ reason }) => ({
+      model: { ...model, workspaceStatus: "failed", workspaceError: reason },
     }),
     SelectedFile: ({ path }) => ({
       model: {

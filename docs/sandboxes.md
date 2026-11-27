@@ -33,31 +33,21 @@ changed state between calls is recovered.
 The definition owns the environment; one provider module builds it:
 
 ```typescript docs/snippets/sandbox-env.ts
-import * as E2B from "@alchemy.run/e2b";
 import { Agent, Models } from "@potion.run/pi-alchemy";
 import { workspace } from "@potion.run/pi-alchemy/E2B";
 import * as Effect from "effect/Effect";
 
-/** The workspace root inside the sandbox: the `user` account's own directory. */
-const WORKSPACE = "/home/user/workspace";
-
-/** The image every conversation boots from. */
-export const WorkspaceTemplate = E2B.Template("CodingWorkspace", {
-  image: "node:22-bookworm",
-  // The build runs as root and hands the sandbox to `user`, so the workspace
-  // has to be created for that account.
-  run: [`install -d -o user -g user ${WORKSPACE}`],
-});
-
 /**
- * The provider module: the image, the idle policy, and the stack layers behind
- * one value. Swapping providers replaces this value; the definition, the
- * Worker, the tools, and the client do not change.
+ * The provider module: the image and the idle policy behind one value. The E2B
+ * provider lowers the image to a template and creates `cwd` for the sandbox
+ * user, so no file names the provider's home path. A provider swap replaces
+ * this value; the definition, the Worker, the tools, and the client do not
+ * change.
  */
-export const Workspace = workspace(WorkspaceTemplate, {
-  idle: { after: "15 minutes", action: "suspend" },
-  cwd: WORKSPACE,
-});
+export const Workspace = workspace(
+  { image: "node:22-bookworm" },
+  { idle: { after: "15 minutes", action: "suspend" }, cwd: "workspace" },
+);
 
 /** The Worker init: the model catalog and the conversation's environment. */
 export const codingAgent = Effect.gen(function* () {
@@ -71,16 +61,23 @@ export const codingAgent = Effect.gen(function* () {
 });
 ```
 
+The base is a portable `SandboxImage`: exactly one of `image` or `dockerfile`,
+optional `run` build steps, and an optional logical `name`. The provider lowers
+it (an E2B template, a Daytona snapshot) and appends the step that creates the
+policy `cwd` for the sandbox user, so neither the app nor the module repeats the
+provider's home path. A provider resource (`E2B.Template`, `Daytona.Snapshot`)
+is still accepted when the app needs platform-specific build options; it owns
+its own filesystem, so it must create `cwd` itself.
+
 `Workspace.env` is the definition's `env`: it resolves the provider binding in
 the Worker init, captures the alchemy runtime, and provides the provider's HTTP
 layer, so the Worker names neither. `Workspace.providers` is the stack layer;
 the composition root merges it beside `Cloudflare.providers()` or
-`Rivet.providers()`. `Workspace.cwd` is the definition's `agent.cwd`, so no app
-file repeats the provider's home path. A construction failure is a defect; a
-sandbox that cannot answer a call fails through the environment's own
-`FileError`/`ExecutionError`.
+`Rivet.providers()`. `Workspace.cwd` is the definition's `agent.cwd`. A
+construction failure is a defect; a sandbox that cannot answer a call fails
+through the environment's own `FileError`/`ExecutionError`.
 
-The coding-agent example is the complete composition: an E2B template, an
+The coding-agent example is the complete composition: a portable image, an
 `idle` policy, a platform declaration, and a workspace read served by the
 object. See [`examples/coding-agent`](../examples/coding-agent).
 
@@ -88,42 +85,59 @@ object. See [`examples/coding-agent`](../examples/coding-agent).
 
 Replace the module that calls `workspace`; the definition, the Worker, the
 tools, the workspace route, and the client do not change. On Daytona the same
-policy lowers to a snapshot and Daytona's create options:
+image and policy sit behind a different import:
 
 ```typescript docs/snippets/sandbox-daytona.ts
-import * as Daytona from "@alchemy.run/daytona";
-import * as Dockerfile from "@alchemy.run/docker/Dockerfile";
 import { workspace } from "@potion.run/pi-alchemy/Daytona";
 
-/** The same image, lowered to a Daytona snapshot. */
-export const WorkspaceSnapshot = Daytona.Snapshot("CodingWorkspace", {
-  dockerfile: Dockerfile.inline`
-    FROM node:22-bookworm
-    RUN install -d -o daytona -g daytona /home/daytona/workspace
-  `,
-  sandboxClass: "container",
-});
-
 /**
- * The Daytona provider module. Replacing the E2B value with this one is the
- * whole swap; the stack merges `Workspace.providers` in either case.
+ * The Daytona provider module. The image and the policy are identical to the
+ * E2B snippet; only the import changes. Daytona lowers the image to a snapshot
+ * (an inline Dockerfile once the policy adds build steps) and creates `cwd`
+ * for the sandbox user.
  */
-export const Workspace = workspace(WorkspaceSnapshot, {
-  idle: { after: "15 minutes", action: "suspend" },
-  cwd: "/home/daytona/workspace",
-});
+export const Workspace = workspace(
+  { image: "node:22-bookworm" },
+  { idle: { after: "15 minutes", action: "suspend" }, cwd: "workspace" },
+);
 ```
 
-Merge that module's `providers` instead of E2B's in the composition root. Both
-providers honor `suspend` and `delete`; a platform-specific knob goes through
-`options.create`, and the provider's own options (`home` on E2B, `name` on
-Daytona) stay on the provider module. An app that already owns the provider
-client can pass `options.client` instead of the binding; that is also how the
-adapter tests exercise the policy mapping without credentials.
+The provider lowers the image: an `image` with build steps becomes an E2B
+template or a Daytona inline Dockerfile, and an `image` with none is pulled
+directly. A Dockerfile _path_ cannot take appended steps on Daytona, so that
+combination fails with `SandboxCapabilityError` instead of building something
+different. A platform-specific knob goes through `options.create`, and the
+provider's own options (`home` on E2B, `name` on Daytona) stay on the provider
+module. An app that already owns the provider client can pass `options.client`
+instead of the binding; that is also how the adapter tests exercise the policy
+mapping without credentials.
 
-The lower-level `envOf(sandboxes, options)` stays available for a host that
-builds the client itself. It returns the same `SandboxEnv` the provider module
-does, so `sandboxOf`/`kill` work either way.
+Merge the module's `providers` in the composition root. The lower-level
+`envOf(sandboxes, options)` stays available for a host that builds the client
+itself; it returns the same `SandboxEnv` the provider module does, so
+`sandboxOf`/`kill` work either way.
+
+## In process
+
+`/MemorySandbox` is the credential-free peer: one real `NodeExecutionEnv` per
+conversation, no isolation, no persistence beyond the process. Its `kill`
+forgets the environment and leaves the directory it was given. Tests use it
+through the same `Workspace.env`/`cwd` shape as a hosted provider, so the
+definition, the tools, and an app-owned workspace route run without a key.
+
+```typescript docs/snippets/sandbox-memory.ts
+import { workspace } from "@potion.run/pi-alchemy/MemorySandbox";
+
+/**
+ * The in-process provider: one real `NodeExecutionEnv` per conversation, no
+ * credentials and no isolation. The same definition, tools, and workspace route
+ * run against it in a test or a local experiment; `kill` forgets the
+ * environment but leaves the directory it was given.
+ */
+export const Workspace = workspace({ cwd: "/tmp/pi-workspace" });
+```
+
+It is for tests and in-process experiments, not a deployment target.
 
 ## Policy
 
@@ -170,9 +184,9 @@ The mapping the providers apply:
 
 ## Testing
 
-The credential-free gate drives the same `ExecutionEnv` over a local
-`NodeExecutionEnv`; the real provider path is `pnpm test:e2e` with
-`E2B_API_KEY` and `DAYTONA_API_KEY`. The e2e suite runs the environment
+The credential-free gate drives the same `ExecutionEnv` through
+`/MemorySandbox` over a real local `NodeExecutionEnv`; the real provider path is
+`pnpm test:e2e` with `E2B_API_KEY` and `DAYTONA_API_KEY`. The e2e suite runs the environment
 conformance contract and the one-sandbox-per-conversation guarantee against
 both providers; neither has an emulator. The provider module's policy mapping
 is unit-tested over a fake client passed as `options.client`, so a policy change

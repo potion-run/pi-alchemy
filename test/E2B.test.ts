@@ -33,6 +33,7 @@ import {
   type SandboxOutput,
   type SandboxWatchEvent,
 } from "../src/E2B.ts";
+import { SandboxCapabilityError } from "../src/Errors.ts";
 
 type FakeNode =
   | { readonly kind: "file"; readonly bytes: Uint8Array }
@@ -1144,7 +1145,7 @@ describe("E2B envOf", () => {
       const fake = makeFakeE2B();
 
       const Workspace = workspace(
-        Template("TestWorkspace", { image: "node:22-bookworm" }),
+        { image: "node:22-bookworm" },
         { idle: { after: "15 minutes", action: "suspend" }, cwd: "/workspace" },
         { client: fake.client },
       );
@@ -1181,4 +1182,10 @@ describe("E2B envOf", () => {
       expect(fake.creates[0]?.autoPauseMemory).toBeUndefined();
     }).pipe(Effect.provide(RuntimeContext.phantom)),
   );
+
+  it("rejects a portable image that names two bases", () => {
+    expect(() => workspace({ image: "node:22-bookworm", dockerfile: "Dockerfile" }, {})).toThrow(
+      SandboxCapabilityError,
+    );
+  });
 });

@@ -101,10 +101,11 @@ pnpm check
 ```
 
 The gate is credential-free. `test/agent.test.ts` runs the real coding tools
-against a local `NodeExecutionEnv` and drives the workspace route over the
+against a local `MemorySandbox` and drives the workspace route over the
 in-memory object; `test/router.test.ts` drives `workerFetch` over
 `MemoryAgentPlatform` and pins session creation, the method and missing-session
-answers, the forwarded workspace query, and an Api call; `test/workspace.test.ts`
+answers, the forwarded workspace query, the reset route, and an Api call;
+`test/workspace.test.ts`
 covers the listing, path safety, and preview limits; `test/foldkit.test.ts`
 exercises the update, including loading the transcript's earlier page.
 
@@ -121,15 +122,17 @@ one-sandbox-per-conversation guarantee against real E2B and Daytona sandboxes
   environment captures alchemy's runtime context; `CloudflareAgentPlatform`
   declares the object; and `workerFetch` is the public handler.
 - [`src/sandbox.ts`](./src/sandbox.ts) — the provider module, and the only file
-  that names E2B: `E2B.Template` for the image, and `workspace(...)` with the
-  idle policy that suspends the sandbox after fifteen minutes and the workspace
-  root the definition uses as `agent.cwd`.
+  that names E2B: `workspace(...)` from `/E2B` with a portable image and the
+  idle policy that suspends the sandbox after fifteen minutes. The provider
+  creates the workspace root (`cwd`) for the sandbox user, and the definition
+  uses `Workspace.cwd`.
 - [`src/worker-fetch.ts`](./src/worker-fetch.ts) — the router. It answers the
   collection path with a new session, then hands every other request to
   `AgentApi.serve(conversations, { routes })`, which serves the Api, forwards the
   live socket, and forwards the workspace read.
 - [`src/workspace.ts`](./src/workspace.ts) — `workspaceResponse`, the typed read
-  the sidebar calls over the conversation's environment. It names no provider.
+  the sidebar calls over the conversation's environment, and the reset route
+  that kills it. It names no provider.
 - [`src/agent.ts`](./src/agent.ts) — `CodingTools` plus a `list_files` tool on the
   call's own environment. The prompt section explains that the workspace is
   persistent.
@@ -137,39 +140,29 @@ one-sandbox-per-conversation guarantee against real E2B and Daytona sandboxes
   the Foldkit update: command-id allocation, the submit Command, the workspace
   refresh when the conversation's tool state changes, and file selection.
 - [`src/client/page/session/view.ts`](./src/client/page/session/view.ts) — the
-  transcript, the Files panel with its preview, and the Terminal panel, as pure
-  HTML.
+  transcript, the Files panel with its preview and Reset control, and the
+  Terminal panel, as pure HTML.
 
 ## Swapping the provider
 
 E2B and Daytona are peers in pi-alchemy, and `src/sandbox.ts` is the only
-provider-specific module, so the swap replaces it:
+provider-specific module, so the swap replaces its import and nothing else:
 
 ```ts
-import * as Dockerfile from "@alchemy.run/docker/Dockerfile";
-import * as Daytona from "@alchemy.run/daytona";
 import { workspace } from "@potion.run/pi-alchemy/Daytona";
 
-const WORKSPACE = "/home/daytona/workspace";
-
 export const Workspace = workspace(
-  Daytona.Snapshot("CodingWorkspace", {
-    dockerfile: Dockerfile.inline`
-      FROM node:22-bookworm
-      RUN install -d -o daytona -g daytona /home/daytona/workspace
-    `,
-    sandboxClass: "container",
-  }),
-  { idle: { after: "15 minutes", action: "suspend" }, cwd: WORKSPACE },
+  { image: "node:22-bookworm" },
+  { idle: { after: "15 minutes", action: "suspend" }, cwd: "workspace" },
 );
 ```
 
-The stack already merges `Workspace.providers`, so it does not change either;
-put a Daytona token in `.env` in place of `E2B_ACCESS_TOKEN`. The Worker still
-yields `Workspace.env` and passes `Workspace.cwd`, and the definition, the
-tools, the workspace route, and the client never change: they see an
-`ExecutionEnv`. The policy is neutral, so `idle` means the same thing on either
-provider.
+The image and policy are portable: each provider lowers the image to its own
+template/snapshot and creates `cwd` for the sandbox user. The stack already
+merges `Workspace.providers`, so it does not change either; put a Daytona token
+in `.env` in place of `E2B_ACCESS_TOKEN`. The Worker still yields
+`Workspace.env` and passes `Workspace.cwd`, and the definition, the tools, the
+workspace route, and the client never change: they see an `ExecutionEnv`.
 
 ## Notes
 
@@ -184,6 +177,11 @@ provider.
   own `fetch`, not through the model and not through a second wire protocol.
   The tree refreshes when the conversation's tool state changes, and the
   Refresh button is always available.
+- **Reset starts over.** The Files panel's Reset control posts to the object's
+  `/api/workspace/reset` route, which kills the conversation's sandbox through
+  the provider's own `kill` and reloads the tree; the next listing opens a fresh
+  sandbox from the image. The in-process `MemorySandbox` the tests use forgets
+  the environment but shares its directory, so a local reset keeps the files.
 - **The transcript is paged.** The live socket sends a window; the page keeps
   every entry it has seen and loads the pages before it on demand, so a long
   session does not lose its first prompt on reload.

@@ -43,9 +43,10 @@ export default CodingWorker.make(
 
     const conversations = yield* CloudflareAgentPlatform(coding, {
       // The object owns the live socket and the workspace read; the Worker only
-      // routes to them.
+      // routes to them. It hands over the `SandboxEnv` it yielded, so the reset
+      // route kills the same provider the definition opens.
       live: { path: AGENT_LIVE_PATH },
-      fetch: (request, session) => workspaceResponse(request, { session }),
+      fetch: (request, session) => workspaceResponse(request, { session, env }),
     });
 
     return { fetch: workerFetch(conversations) };

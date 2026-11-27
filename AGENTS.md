@@ -98,10 +98,11 @@ has not run: `pnpm install`.
   `SandboxEnvironment.ts` (the one `ExecutionEnv` builder over a provider),
   `SandboxListing.ts` (the listing walk), and `SandboxWatch.ts` (polling).
   `Sandbox.ts` is the neutral provider vocabulary (`SandboxPolicy`,
-  `SandboxWorkspace`, `SandboxEnv`, `ConversationSandbox`); the provider
-  modules' `workspace(base, policy)` factories in `E2B.ts` and `Daytona.ts`
-  return `{ env, providers, cwd }`. Platform surfaces stay out of the barrel and
-  ship from subpaths:
+  `SandboxImage`, `SandboxWorkspace`, `SandboxEnv`, `ConversationSandbox`); the
+  provider modules' `workspace(base, policy)` factories in `E2B.ts` and
+  `Daytona.ts` return `{ env, providers, cwd }`, and `MemorySandbox.ts` is the
+  in-process peer. Platform surfaces stay out of the barrel and ship from
+  subpaths:
   `Cloudflare.ts`, `CloudflareAgent.ts` (the inline declaration, the
   `agentDurableObject` tag helper, `CloudflareAgentBinding`, and the typed
   `CloudflareAgentStub` with `cloudflareAgentFetcher`/`cloudflareAgentStub`),
@@ -280,10 +281,12 @@ has not run: `pnpm install`.
   surface. `MemoryAgentPlatform` returns the same namespace over `MemoryHost`,
   so the same Worker handler runs in a test.
 - **One sandbox provider module.** `E2B.workspace` and `Daytona.workspace` take
-  a base and a neutral `SandboxPolicy` and return `{ env, providers, cwd }`. The
-  Worker yields `env`, the stack merges `providers`, and the definition takes
-  `cwd`; swapping providers replaces that one module. A policy a provider cannot
-  express is rejected, never silently dropped.
+  a portable `SandboxImage` (or a provider base) and a neutral `SandboxPolicy`
+  and return `{ env, providers, cwd }`. The Worker yields `env`, the stack
+  merges `providers`, and the definition takes `cwd`; swapping providers
+  replaces that one module. `MemorySandbox.workspace` is the in-process peer
+  for tests. A base or policy a provider cannot lower is rejected with
+  `SandboxCapabilityError`, never silently dropped.
 - **The Api server runs where its middleware runs.** `AgentApi.serve(namespace,
   options)` builds the published Api in the Worker over the stub's flat `remote`
   RPC surface, so the Worker's `RpcMiddleware` runs before the object; live

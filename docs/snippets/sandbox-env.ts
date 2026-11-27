@@ -1,28 +1,18 @@
-import * as E2B from "@alchemy.run/e2b";
 import { Agent, Models } from "@potion.run/pi-alchemy";
 import { workspace } from "@potion.run/pi-alchemy/E2B";
 import * as Effect from "effect/Effect";
 
-/** The workspace root inside the sandbox: the `user` account's own directory. */
-const WORKSPACE = "/home/user/workspace";
-
-/** The image every conversation boots from. */
-export const WorkspaceTemplate = E2B.Template("CodingWorkspace", {
-  image: "node:22-bookworm",
-  // The build runs as root and hands the sandbox to `user`, so the workspace
-  // has to be created for that account.
-  run: [`install -d -o user -g user ${WORKSPACE}`],
-});
-
 /**
- * The provider module: the image, the idle policy, and the stack layers behind
- * one value. Swapping providers replaces this value; the definition, the
- * Worker, the tools, and the client do not change.
+ * The provider module: the image and the idle policy behind one value. The E2B
+ * provider lowers the image to a template and creates `cwd` for the sandbox
+ * user, so no file names the provider's home path. A provider swap replaces
+ * this value; the definition, the Worker, the tools, and the client do not
+ * change.
  */
-export const Workspace = workspace(WorkspaceTemplate, {
-  idle: { after: "15 minutes", action: "suspend" },
-  cwd: WORKSPACE,
-});
+export const Workspace = workspace(
+  { image: "node:22-bookworm" },
+  { idle: { after: "15 minutes", action: "suspend" }, cwd: "workspace" },
+);
 
 /** The Worker init: the model catalog and the conversation's environment. */
 export const codingAgent = Effect.gen(function* () {

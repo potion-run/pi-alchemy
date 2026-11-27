@@ -4,10 +4,12 @@ import {
   CreateSandbox,
   CreateSandboxHttp,
   providers as e2bProviders,
+  Template,
   type CreateSandboxOptions,
   type ListSandboxesOptions,
   type Providers as E2BProviders,
   type SandboxBase,
+  type TemplateProps,
 } from "@alchemy.run/e2b";
 import { BACKGROUND_CONTEXT, type Context as PiContext } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
@@ -37,12 +39,16 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SandboxEnvError } from "./Errors.ts";
-import type {
-  ConversationSandbox,
-  SandboxEnv,
-  SandboxEnvTarget,
-  SandboxPolicy,
-  SandboxWorkspace,
+import {
+  isSandboxImage,
+  sandboxCwdSteps,
+  sandboxImageOf,
+  type ConversationSandbox,
+  type SandboxEnv,
+  type SandboxEnvTarget,
+  type SandboxImage,
+  type SandboxPolicy,
+  type SandboxWorkspace,
 } from "./Sandbox.ts";
 import {
   abortedResult,
@@ -685,51 +691,71 @@ export interface SandboxWorkspaceOptions {
  * The E2B provider module: one value that answers "where do this
  * conversation's files and shell live?" from a base and a neutral policy.
  *
+ * The base is a portable `SandboxImage` or an E2B `Template`/`Snapshot`. A
+ * portable image is lowered to an E2B template, and the policy's `cwd` is
+ * created for the sandbox user as a build step; a provider base owns its own
+ * filesystem, so it must create that directory itself.
+ *
  * Run `env` in the Worker init: it resolves `E2B.CreateSandbox` there, captures
  * the alchemy runtime `envOf` needs, and provides `E2B.CreateSandboxHttp`
  * itself, so the Worker names neither. The stack merges `providers` beside the
  * platform's. Swapping to Daytona is replacing the module that calls this
  * factory; the definition, the Worker, and the stack do not change.
  *
- * A construction failure is a defect: the only one `envOf` reports is a
- * policy that names its own `metadata.${CONVERSATION_METADATA_KEY}`, a
- * programmer error. A sandbox that cannot answer a call fails through the
- * environment's own `FileError`/`ExecutionError`.
+ * A construction failure is a defect: a bad image spec or the adapter-owned
+ * `metadata.${CONVERSATION_METADATA_KEY}` is a programmer error. A sandbox that
+ * cannot answer a call fails through the environment's own
+ * `FileError`/`ExecutionError`.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the base and policy are the whole provider input, like `CreateSandbox(base)`; a data-last overload would invent a self.
 export function workspace(
-  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders>,
+  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders> | SandboxImage,
   policy: SandboxPolicy,
   options: SandboxWorkspaceOptions & { readonly client: SandboxClient },
 ): SandboxWorkspace<ReturnType<typeof e2bProviders>, RuntimeContext>;
 export function workspace(
-  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders>,
+  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders> | SandboxImage,
   policy?: SandboxPolicy,
   options?: SandboxWorkspaceOptions,
 ): SandboxWorkspace<ReturnType<typeof e2bProviders>, RuntimeContext | E2BProviders>;
 export function workspace(
-  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders>,
+  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders> | SandboxImage,
   policy: SandboxPolicy = {},
   options: SandboxWorkspaceOptions = {},
 ): SandboxWorkspace<ReturnType<typeof e2bProviders>, RuntimeContext | E2BProviders> {
+  const home = options.home ?? DEFAULT_HOME;
+  const prepared = isSandboxImage(base) ? templateOf(base, policy, home) : base;
   const create = createOptionsOf(policy, options.create);
-  const envOptions: Mutable<SandboxEnvOptions> = { create };
+  const envOptions: Mutable<SandboxEnvOptions> = { create, home };
 
   if (policy.cwd !== undefined) envOptions.cwd = policy.cwd;
-
-  if (options.home !== undefined) envOptions.home = options.home;
 
   // The client is resolved in the init, so a binding failure and a missing
   // runtime are the Worker's problem, not the env's.
   const env = Effect.gen(function* () {
     const client =
-      options.client ?? (yield* CreateSandbox(base).pipe(Effect.provide(CreateSandboxHttp)));
+      options.client ?? (yield* CreateSandbox(prepared).pipe(Effect.provide(CreateSandboxHttp)));
 
     return yield* envOf(client, envOptions);
   }).pipe(Effect.orDie);
 
   return { env, providers: e2bProviders(), cwd: policy.cwd };
 }
+
+/** Lower a portable image to an E2B template, creating the policy cwd for the user. */
+const templateOf = (image: SandboxImage, policy: SandboxPolicy, home: string) => {
+  const spec = sandboxImageOf(image, "E2B");
+  const run = [...spec.run, ...sandboxCwdSteps(policy, home, "user")];
+  const props: Mutable<TemplateProps> = {};
+
+  if (spec.image !== undefined) props.image = spec.image;
+
+  if (spec.dockerfile !== undefined) props.dockerfile = spec.dockerfile;
+
+  if (run.length > 0) props.run = run;
+
+  return Template(spec.name, props);
+};
 
 /** The policy's idle rule as E2B's create options; an explicit override wins. */
 const createOptionsOf = (

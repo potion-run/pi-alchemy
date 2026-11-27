@@ -71,3 +71,7 @@ export const WorkspaceFileResult = Schema.Union([
 ]);
 
 export type WorkspaceFileResult = typeof WorkspaceFileResult.Type;
+
+export const WorkspaceResetResult = Schema.Struct({ ok: Schema.Literal(true) });
+
+export type WorkspaceResetResult = typeof WorkspaceResetResult.Type;

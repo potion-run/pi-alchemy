@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { Agent, AgentApi, MemoryAgentObject, MemoryAgentPlatform } from "@potion.run/pi-alchemy";
+import * as MemorySandbox from "@potion.run/pi-alchemy/MemorySandbox";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -42,22 +42,24 @@ const scriptedModels = () =>
     fauxAssistantMessage([fauxText("Wrote and read hello.txt.")]),
   ]);
 
-const coderFor = (cwd: string) => {
-  const env = async () => new NodeExecutionEnv({ cwd });
+const coderFor = (cwd: string) =>
+  Effect.gen(function* () {
+    const workspace = MemorySandbox.workspace({ cwd });
+    const env = yield* workspace.env;
 
-  const coder = Agent.define("Coder", {
-    models: scriptedModels(),
-    registry: codingRegistry(),
-    env,
-    agent: {
-      model: { provider: "faux", modelId: "faux-1" },
-      thinkingLevel: "off",
-      cwd,
-    },
+    const coder = Agent.define("Coder", {
+      models: scriptedModels(),
+      registry: codingRegistry(),
+      env,
+      agent: {
+        model: { provider: "faux", modelId: "faux-1" },
+        thinkingLevel: "off",
+        cwd,
+      },
+    });
+
+    return { coder, env };
   });
-
-  return { coder };
-};
 
 const objectClient = (
   fetch: (request: Request) => Effect.Effect<HttpServerResponse.HttpServerResponse>,
@@ -90,12 +92,12 @@ describe("coding agent", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const { coder } = coderFor(directory);
+          const { coder, env } = yield* coderFor(directory);
 
           const core = yield* MemoryAgentObject(coder, {
             api: { path: "/api/agent" },
             live: { path: "/api/agent/live" },
-            fetch: (request, session) => workspaceResponse(request, { session }),
+            fetch: (request, session) => workspaceResponse(request, { session, env }),
           });
 
           const client = yield* AgentApi.clientHttp(`https://agent.test${AGENT_PATH}`).pipe(
@@ -132,9 +134,9 @@ describe("coding agent", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const { coder } = coderFor(directory);
+          const { coder, env } = yield* coderFor(directory);
           const conversations = yield* MemoryAgentPlatform(coder, {
-            fetch: (request, session) => workspaceResponse(request, { session }),
+            fetch: (request, session) => workspaceResponse(request, { session, env }),
           });
           const fetch = workerFetch(conversations);
           const scope = yield* Effect.scope;
@@ -166,12 +168,12 @@ describe("coding agent", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const { coder } = coderFor(directory);
+          const { coder, env } = yield* coderFor(directory);
 
           const core = yield* MemoryAgentObject(coder, {
             api: { path: "/api/agent" },
             live: { path: "/api/agent/live" },
-            fetch: (request, session) => workspaceResponse(request, { session }),
+            fetch: (request, session) => workspaceResponse(request, { session, env }),
           });
 
           yield* Effect.promise(() => writeFile(join(directory, "README.md"), "# workspace\n"));

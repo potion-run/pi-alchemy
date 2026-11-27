@@ -46,6 +46,7 @@ import {
   type SandboxHandle,
   type SandboxOutput,
 } from "../src/Daytona.ts";
+import { SandboxCapabilityError } from "../src/Errors.ts";
 
 // SAFETY: `ConversationId` is a branded number; the second conversation is not root, and the fake stores no records.
 const SECOND_CONVERSATION = 2 as ConversationId;
@@ -1311,7 +1312,7 @@ describe("Daytona envOf", () => {
         const fake = yield* scopedFake;
 
         const Workspace = workspace(
-          Snapshot("TestWorkspace", { image: "node:22-bookworm" }),
+          { image: "node:22-bookworm", run: ["apt-get update"] },
           { idle: { after: "15 minutes", action: "suspend" }, cwd: "work" },
           { client: fake.client, name: "agent" },
         );
@@ -1348,4 +1349,10 @@ describe("Daytona envOf", () => {
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );
+
+  it("rejects appended steps on a Dockerfile path", () => {
+    expect(() => workspace({ dockerfile: "Dockerfile", run: ["apt-get update"] }, {})).toThrow(
+      SandboxCapabilityError,
+    );
+  });
 });

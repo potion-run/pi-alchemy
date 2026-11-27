@@ -1,10 +1,11 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { Agent, AgentApi, type HttpEffect, MemoryAgentPlatform } from "@potion.run/pi-alchemy";
+import * as MemorySandbox from "@potion.run/pi-alchemy/MemorySandbox";
 import * as Effect from "effect/Effect";
 import type * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
@@ -23,10 +24,16 @@ import {
   routes,
   sessionAgentPath,
   sessionPath,
+  sessionWorkspaceFilesPath,
   sessionWorkspaceFilePath,
+  sessionWorkspaceResetPath,
 } from "../src/routes.ts";
 import { workerFetch } from "../src/worker-fetch.ts";
-import { WorkspaceFileResult } from "../src/workspace-wire.ts";
+import {
+  WorkspaceFileResult,
+  WorkspaceListingResult,
+  WorkspaceResetResult,
+} from "../src/workspace-wire.ts";
 import { workspaceResponse } from "../src/workspace.ts";
 
 const sessionCreatedSchema = Schema.Struct({ sessionId: Schema.String, url: Schema.String });
@@ -42,15 +49,22 @@ const temporaryDirectory = Effect.acquireRelease(
 );
 
 const coderFor = (cwd: string) =>
-  Agent.define("Coder", {
-    models: Agent.script([fauxAssistantMessage([fauxText("ready")])]),
-    registry: codingRegistry(),
-    env: async () => new NodeExecutionEnv({ cwd }),
-    agent: {
-      model: { provider: "faux", modelId: "faux-1" },
-      thinkingLevel: "off",
-      cwd,
-    },
+  Effect.gen(function* () {
+    const workspace = MemorySandbox.workspace({ cwd });
+    const env = yield* workspace.env;
+
+    const coder = Agent.define("Coder", {
+      models: Agent.script([fauxAssistantMessage([fauxText("ready")])]),
+      registry: codingRegistry(),
+      env,
+      agent: {
+        model: { provider: "faux", modelId: "faux-1" },
+        thinkingLevel: "off",
+        cwd,
+      },
+    });
+
+    return { coder, env };
   });
 
 const respond = (fetch: HttpEffect, scope: Scope.Scope, request: Request): RouterResponse =>
@@ -90,9 +104,10 @@ describe("worker fetch", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const directory = yield* temporaryDirectory;
-          const conversations = yield* MemoryAgentPlatform(coderFor(directory), {
+          const { coder, env } = yield* coderFor(directory);
+          const conversations = yield* MemoryAgentPlatform(coder, {
             live: { path: AGENT_LIVE_PATH },
-            fetch: (request, session) => workspaceResponse(request, { session }),
+            fetch: (request, session) => workspaceResponse(request, { session, env }),
           });
           const fetch = workerFetch(conversations);
           const scope = yield* Effect.scope;
@@ -141,9 +156,10 @@ describe("worker fetch", () => {
           const directory = yield* temporaryDirectory;
           yield* Effect.promise(() => writeFile(join(directory, "README.md"), "# workspace\n"));
 
-          const conversations = yield* MemoryAgentPlatform(coderFor(directory), {
+          const { coder, env } = yield* coderFor(directory);
+          const conversations = yield* MemoryAgentPlatform(coder, {
             live: { path: AGENT_LIVE_PATH },
-            fetch: (request, session) => workspaceResponse(request, { session }),
+            fetch: (request, session) => workspaceResponse(request, { session, env }),
           });
           const fetch = workerFetch(conversations);
           const scope = yield* Effect.scope;
@@ -167,6 +183,65 @@ describe("worker fetch", () => {
           const listed = yield* client.Conversations.list();
 
           expect(listed.map((conversation) => conversation.id)).toContain(ROOT_CONVERSATION_ID);
+        }),
+      ),
+    );
+  });
+
+  it("resets the conversation's sandbox twice, then lists a fresh one", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const directory = yield* temporaryDirectory;
+          yield* Effect.promise(() => writeFile(join(directory, "README.md"), "# workspace\n"));
+
+          const { coder, env } = yield* coderFor(directory);
+          const conversations = yield* MemoryAgentPlatform(coder, {
+            live: { path: AGENT_LIVE_PATH },
+            fetch: (request, session) => workspaceResponse(request, { session, env }),
+          });
+          const fetch = workerFetch(conversations);
+          const scope = yield* Effect.scope;
+          const resetPath = `https://agent.test${sessionWorkspaceResetPath("demo")}`;
+
+          const opened = yield* Effect.promise(() =>
+            env({ conversationId: ROOT_CONVERSATION_ID }, BACKGROUND_CONTEXT),
+          );
+
+          const reset = yield* ask(fetch, scope, resetPath, { method: "POST" });
+
+          expect(HttpServerResponse.toWeb(reset).status).toBe(200);
+          expect(yield* jsonOf(WorkspaceResetResult, reset)).toStrictEqual({ ok: true });
+
+          // The route killed the session's own conversation, so the next use
+          // opens a new environment rather than the memoized one.
+          const reopened = yield* Effect.promise(() =>
+            env({ conversationId: ROOT_CONVERSATION_ID }, BACKGROUND_CONTEXT),
+          );
+
+          expect(reopened).not.toBe(opened);
+
+          const again = yield* ask(fetch, scope, resetPath, { method: "POST" });
+
+          expect(HttpServerResponse.toWeb(again).status).toBe(200);
+          expect(yield* jsonOf(WorkspaceResetResult, again)).toStrictEqual({ ok: true });
+
+          const refused = yield* ask(fetch, scope, resetPath);
+
+          expect(HttpServerResponse.toWeb(refused).status).toBe(405);
+          expect(HttpServerResponse.toWeb(refused).headers.get("allow")).toBe("POST");
+
+          // `MemorySandbox` shares the directory, so the files survive; the
+          // listing proves the reset left the workspace readable.
+          const listed = yield* ask(
+            fetch,
+            scope,
+            `https://agent.test${sessionWorkspaceFilesPath("demo")}`,
+          );
+          const listing = yield* jsonOf(WorkspaceListingResult, listed);
+
+          expect(HttpServerResponse.toWeb(listed).status).toBe(200);
+          expect(listing.ok).toBe(true);
         }),
       ),
     );

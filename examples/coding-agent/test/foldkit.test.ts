@@ -135,6 +135,30 @@ describe("foldkit session update", () => {
     expect(loaded.model.workspaceSignature).toBe(asked.model.workspaceSignature);
   });
 
+  it("requests a reset, clearing the preview and emitting the reset command", () => {
+    const selected = update(ready(), Message.SelectedFile({ path: "src/index.ts" })).model;
+    const result = update(selected, Message.RequestedReset());
+
+    expect(result.model.workspaceStatus).toBe("loading");
+    expect(result.model.selectedPath).toBeUndefined();
+    expect(result.model.file).toBeUndefined();
+    expect(result.commands?.[0]).toMatchObject({
+      name: "ResetWorkspace",
+      args: { sessionId: "session-1" },
+    });
+  });
+
+  it("refreshes the tree once the reset succeeds", () => {
+    const resetting = update(ready(), Message.RequestedReset()).model;
+    const result = update(resetting, Message.ResetWorkspace());
+
+    expect(result.model.workspaceError).toBeUndefined();
+    expect(result.commands?.[0]).toMatchObject({
+      name: "LoadWorkspace",
+      args: { sessionId: "session-1" },
+    });
+  });
+
   it("switches the sidebar without touching the conversation", () => {
     const result = update(ready(), Message.ChangedSidebar({ sidebar: "terminal" }));
 

@@ -126,6 +126,13 @@ error path.
 provider module turns it into its own create options; a policy the platform
 cannot express is rejected, not ignored.
 
+**Sandbox image**
+
+`SandboxImage`: the portable filesystem a conversation boots from — exactly one
+of `image` or `dockerfile`, optional `run` build steps, and an optional resource
+name. A provider lowers it to its own template/snapshot and creates the policy
+`cwd`; a base it cannot lower is a `SandboxCapabilityError`.
+
 **Sandbox workspace**
 
 The value a provider module returns: `env` (the definition's `ExecutionEnv`),

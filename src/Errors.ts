@@ -56,6 +56,21 @@ export class SandboxEnvError extends Schema.TaggedError<
 }) {}
 
 /**
+ * A provider cannot express the requested sandbox base.
+ *
+ * The provider module rejects it at construction instead of lowering it to
+ * something different: a workspace image with no base, two bases, or build
+ * steps a platform cannot append. The message names the provider and the fix.
+ */
+export class SandboxCapabilityError extends Schema.TaggedError<
+  SandboxCapabilityError,
+  { readonly brand: unique symbol }
+>()("SandboxCapabilityError", {
+  provider: Schema.String,
+  message: Schema.String,
+}) {}
+
+/**
  * pi-ai has no provider with this name, or its provider cannot consume an API
  * key.
  *

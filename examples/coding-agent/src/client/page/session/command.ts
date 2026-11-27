@@ -2,8 +2,16 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { Command } from "foldkit";
-import { sessionWorkspaceFilePath, sessionWorkspaceFilesPath } from "../../../routes.ts";
-import { WorkspaceFileResult, WorkspaceListingResult } from "../../../workspace-wire.ts";
+import {
+  sessionWorkspaceFilePath,
+  sessionWorkspaceFilesPath,
+  sessionWorkspaceResetPath,
+} from "../../../routes.ts";
+import {
+  WorkspaceFileResult,
+  WorkspaceListingResult,
+  WorkspaceResetResult,
+} from "../../../workspace-wire.ts";
 import { transcriptStoreFor } from "../../domain/transcript.ts";
 import { Message } from "./message.ts";
 
@@ -37,10 +45,14 @@ const responseFailure = async (response: Response): Promise<string> => {
   return fallback;
 };
 
-const fetchJson = <A>(schema: Schema.ConstraintDecoder<A>, url: string): Effect.Effect<A, Error> =>
+const fetchJson = <A>(
+  schema: Schema.ConstraintDecoder<A>,
+  url: string,
+  method: "GET" | "POST" = "GET",
+): Effect.Effect<A, Error> =>
   Effect.gen(function* () {
     const response = yield* Effect.tryPromise({
-      try: () => fetch(url, { headers: { accept: "application/json" } }),
+      try: () => fetch(url, { method, headers: { accept: "application/json" } }),
       catch: (error) => new Error(`The workspace request failed: ${requestFailure(error)}`),
     });
 
@@ -84,6 +96,18 @@ export const LoadFile = Command.define("LoadFile", {
           result.ok
             ? Message.ReceivedFile({ file: result.file })
             : Message.FailedFile({ reason: result.error }),
+      }),
+    ),
+});
+
+export const ResetWorkspace = Command.define("ResetWorkspace", {
+  args: { sessionId: Schema.String },
+  messages: [Message],
+  execute: ({ sessionId }) =>
+    fetchJson(WorkspaceResetResult, sessionWorkspaceResetPath(sessionId), "POST").pipe(
+      Effect.match({
+        onFailure: (error) => Message.FailedReset({ reason: error.message }),
+        onSuccess: () => Message.ResetWorkspace(),
       }),
     ),
 });

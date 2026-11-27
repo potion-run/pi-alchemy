@@ -231,14 +231,28 @@ const filesPanel = (model: Model, h: HtmlBuilder<Message>): Html => {
         [h.Class("panel-header")],
         [
           h.h2([], ["Workspace"]),
-          h.button(
+          h.div(
+            [h.Class("panel-actions")],
             [
-              h.Type("button"),
-              h.Class("text-button"),
-              h.Disabled(model.workspaceStatus === "loading"),
-              h.OnClick(Message.RequestedWorkspace()),
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Class("text-button"),
+                  h.Disabled(model.workspaceStatus === "loading"),
+                  h.OnClick(Message.RequestedWorkspace()),
+                ],
+                [model.workspaceStatus === "loading" ? "Refreshing…" : "Refresh"],
+              ),
+              h.button(
+                [
+                  h.Type("button"),
+                  h.Class("text-button"),
+                  h.Disabled(model.workspaceStatus === "loading"),
+                  h.OnClick(Message.RequestedReset()),
+                ],
+                ["Reset"],
+              ),
             ],
-            [model.workspaceStatus === "loading" ? "Refreshing…" : "Refresh"],
           ),
         ],
       ),

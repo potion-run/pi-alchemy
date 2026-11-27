@@ -130,6 +130,7 @@ export {
   AgentStartError,
   AgentToolkitError,
   AgentDeclarationError,
+  SandboxCapabilityError,
   SandboxEnvError,
   type AgentError,
 } from "./Errors.ts";
@@ -158,6 +159,7 @@ export type {
   SandboxEnv,
   SandboxEnvTarget,
   SandboxIdlePolicy,
+  SandboxImage,
   SandboxPolicy,
   SandboxWorkspace,
 } from "./Sandbox.ts";
