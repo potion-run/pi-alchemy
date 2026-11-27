@@ -24,6 +24,7 @@ import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
+  isTransientAgentFailure,
   resumableConversation,
   type AgentApiClass,
   type AgentCallOptions,
@@ -42,7 +43,13 @@ import {
   denialsOf,
   type AgentFailure,
 } from "./AgentFailure.ts";
-import type { Accepted, AgentInfo, ConversationListFrame, ConversationFrame } from "./Protocol.ts";
+import {
+  isRootReplacement,
+  type Accepted,
+  type AgentInfo,
+  type ConversationListFrame,
+  type ConversationFrame,
+} from "./Protocol.ts";
 
 /** The high-level atoms client's optional configuration. */
 export interface AgentChatOptions<Rpcs extends Rpc.Any = AgentRpcs> {
@@ -66,7 +73,11 @@ export interface AgentChatOptions<Rpcs extends Rpc.Any = AgentRpcs> {
   >;
   /** Headers sent with every call and every live stream, including reconnects. */
   readonly headers?: Headers.Input;
-  /** Reconnect schedule for conversations/activity and the conversation view. Default: exponential 250ms. */
+  /**
+   * Reconnect schedule for conversations/activity and the conversation view.
+   * Only transient failures retry; a typed rejection or a middleware denial
+   * settles the read. Default: exponential 250ms.
+   */
   readonly retry?: Schedule.Schedule<unknown>;
 }
 
@@ -105,7 +116,8 @@ export interface AgentChatConversation<Rpcs extends Rpc.Any = AgentRpcs> {
   readonly view: Atom.Atom<AsyncResult.AsyncResult<ConversationView, AgentFailure<Rpcs>>>;
   /**
    * The most recent recovered `failed` frame, if any. It is cleared by the next
-   * snapshot; it never replaces the last good view.
+   * snapshot or by the watch's recovery value (a root-replacement `ops` frame);
+   * it never replaces the last good view.
    */
   readonly failure: Atom.Atom<string | undefined>;
 }
@@ -282,6 +294,13 @@ export function makeAgentChat<Name extends string, Rpcs extends Rpc.Any = AgentR
   const denials = denialsOf(api.group);
   const client = Effect.service(api.Client);
 
+  /** Keep the caller's backoff, but stop it on a failure the server decided. */
+  const transientRetry = (schedule: Schedule.Schedule<unknown>): Schedule.Schedule<unknown> =>
+    Schedule.while(schedule, (metadata) =>
+      // SAFETY: Stream.retry hands the schedule the stream's error, which every live read types as an AgentClientFailure.
+      isTransientAgentFailure(metadata.input as AgentClientFailure),
+    );
+
   const failStream = <A, E, R>(
     stream: Stream.Stream<A, E, R>,
   ): Stream.Stream<A, AgentFailure<Rpcs>, R> =>
@@ -321,7 +340,7 @@ export function makeAgentChat<Name extends string, Rpcs extends Rpc.Any = AgentR
         const running = yield* api.Client;
 
         return running.Conversations.watch(call).pipe(
-          Stream.retry(retry),
+          Stream.retry(transientRetry(retry)),
           Stream.mapAccum(
             (): ReadonlyArray<ConversationRecord> => [],
             (current, frame: ConversationListFrame) => {
@@ -345,7 +364,7 @@ export function makeAgentChat<Name extends string, Rpcs extends Rpc.Any = AgentR
       Effect.gen(function* () {
         const running = yield* api.Client;
 
-        return running.Activity.watch(call).pipe(Stream.retry(retry), failStream);
+        return running.Activity.watch(call).pipe(Stream.retry(transientRetry(retry)), failStream);
       }),
     ),
   ) as Atom.Atom<AsyncResult.AsyncResult<TaskGraph, AgentFailure<Rpcs>>>;
@@ -369,6 +388,12 @@ export function makeAgentChat<Name extends string, Rpcs extends Rpc.Any = AgentR
             Stream.tap((frame) =>
               Effect.sync(() => {
                 if (frame.kind === "snapshot") get.set(failure, undefined);
+
+                // A recovered watch reports its next value as a root
+                // replacement, not a new snapshot; the banner is stale now.
+                if (frame.kind === "ops" && isRootReplacement(frame.ops)) {
+                  get.set(failure, undefined);
+                }
 
                 if (frame.kind === "failed") get.set(failure, frame.message);
               }),

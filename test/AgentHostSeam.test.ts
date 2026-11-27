@@ -16,6 +16,7 @@ import {
   agentAlarm,
   agentHostLayer,
   type AgentConfig,
+  type AgentHostAlarm,
   type AgentHostPlatform,
   type HostFailpointLocation,
 } from "../src/AgentHost.ts";
@@ -72,6 +73,7 @@ interface Seam {
   readonly hits: HostFailpointLocation[];
   readonly failAt: { value: Option.Option<HostFailpointLocation> };
   readonly rejectWrites: { value: boolean };
+  readonly wakeFailed: Deferred.Deferred<void>;
 }
 
 interface Activation {
@@ -91,12 +93,11 @@ const makeSeam = (): Seam => ({
   hits: [],
   failAt: { value: Option.none() },
   rejectWrites: { value: false },
+  wakeFailed: Deferred.makeUnsafe<void>(),
 });
 
-const makePlatform = (seam: Seam): AgentHostPlatform => ({
-  kind: "memory",
-  openStorage: () => SqliteStorage.open(sqliteDatabase(seam.database)),
-  alarm: {
+const makePlatform = (seam: Seam, abort = true): AgentHostPlatform => {
+  const alarm: AgentHostAlarm = {
     set: (at) => {
       if (seam.rejectWrites.value) return Promise.reject(new Error("setAlarm rejected"));
 
@@ -110,64 +111,80 @@ const makePlatform = (seam: Seam): AgentHostPlatform => ({
 
       return Promise.resolve();
     },
-    abort: (reason = "") => {
+  };
+
+  if (abort) {
+    alarm.abort = (reason = "") => {
       seam.aborted.push(reason);
       Deferred.doneUnsafe(seam.abortedSignal, Effect.void);
+    };
+  }
+
+  return {
+    kind: "memory",
+    openStorage: () => SqliteStorage.open(sqliteDatabase(seam.database)),
+    alarm,
+    errors: {
+      start: startError,
+      alarm: (cause) => {
+        Deferred.doneUnsafe(seam.wakeFailed, Effect.void);
+
+        return AgentRequestError.make({
+          message:
+            "The seam test agent could not arm its alarm. The test register rejected the write. Fix: allow the register to accept the next write and fire the alarm again.",
+          cause,
+        });
+      },
+      wake: (cause) =>
+        AgentRequestError.make({
+          message:
+            "The seam test agent could not read its wake. The Harness is closed. Fix: reopen the activation over the same database.",
+          cause,
+        }),
+      resume: (cause) =>
+        AgentRequestError.make({
+          message:
+            "The seam test agent could not resume. The Harness is closed. Fix: reopen the activation over the same database.",
+          cause,
+        }),
+      missing: () =>
+        AgentStartError.make({
+          message:
+            "The seam test alarm found no host. The activation's scope closed before its alarm. Fix: fire the alarm while the activation is open.",
+          cause: new Error("No seam host memo"),
+        }),
+      closedHost: () =>
+        AgentStartError.make({
+          message:
+            "The seam test host is closed. Its scope owns the Harness. Fix: build a new activation over the same database.",
+          cause: new Error("Seam host memo closed"),
+        }),
+      closedRequest: () =>
+        AgentRequestError.make({
+          message:
+            "The seam test host is closed. Its scope owns the Harness. Fix: build a new activation over the same database.",
+          cause: new Error("Seam host memo closed"),
+        }),
     },
-  },
-  errors: {
-    start: startError,
-    alarm: (cause) =>
-      AgentRequestError.make({
-        message:
-          "The seam test agent could not arm its alarm. The test register rejected the write. Fix: allow the register to accept the next write and fire the alarm again.",
-        cause,
-      }),
-    wake: (cause) =>
-      AgentRequestError.make({
-        message:
-          "The seam test agent could not read its wake. The Harness is closed. Fix: reopen the activation over the same database.",
-        cause,
-      }),
-    resume: (cause) =>
-      AgentRequestError.make({
-        message:
-          "The seam test agent could not resume. The Harness is closed. Fix: reopen the activation over the same database.",
-        cause,
-      }),
-    missing: () =>
-      AgentStartError.make({
-        message:
-          "The seam test alarm found no host. The activation's scope closed before its alarm. Fix: fire the alarm while the activation is open.",
-        cause: new Error("No seam host memo"),
-      }),
-    closedHost: () =>
-      AgentStartError.make({
-        message:
-          "The seam test host is closed. Its scope owns the Harness. Fix: build a new activation over the same database.",
-        cause: new Error("Seam host memo closed"),
-      }),
-    closedRequest: () =>
-      AgentRequestError.make({
-        message:
-          "The seam test host is closed. Its scope owns the Harness. Fix: build a new activation over the same database.",
-        cause: new Error("Seam host memo closed"),
-      }),
-  },
-  failpoint: (location) => {
-    seam.hits.push(location);
+    failpoint: (location) => {
+      seam.hits.push(location);
 
-    return Option.contains(seam.failAt.value, location)
-      ? Effect.die(new Error(`Host failpoint: ${location}`))
-      : Effect.void;
-  },
-});
+      return Option.contains(seam.failAt.value, location)
+        ? Effect.die(new Error(`Host failpoint: ${location}`))
+        : Effect.void;
+    },
+  };
+};
 
-const activation = (seam: Seam, input: PiDurableInput): Effect.Effect<Activation, AgentError> =>
+const activation = (
+  seam: Seam,
+  input: PiDurableInput,
+  abort = true,
+): Effect.Effect<Activation, AgentError> =>
   Effect.gen(function* () {
     const scope = yield* Scope.make();
     const key = {};
-    const platform = makePlatform(seam);
+    const platform = makePlatform(seam, abort);
     const context = yield* Layer.buildWithScope(agentHostLayer(key, platform), scope);
     const config: AgentConfig = toAgentConfig(input);
 
@@ -401,6 +418,40 @@ describe("agentHostLayer crash recovery", () => {
       yield* scripted.assertExhausted;
 
       yield* second.close;
+      seam.database.close();
+    }),
+  );
+
+  it.effect("re-arms a fallback after a failed wake when the platform cannot abort", () =>
+    Effect.gen(function* () {
+      const seam = makeSeam();
+      const first = yield* activation(seam, config, false);
+      const agent = yield* first.agent;
+      const conversation = yield* Effect.promise(() => agent.harness.root(BACKGROUND_CONTEXT));
+
+      seam.register.at = Option.none();
+      seam.rejectWrites.value = true;
+
+      // oxlint-disable-next-line effecttsgo/global-date-in-effect -- the task deadline is a platform wall-clock value; the test only needs a future sleep.
+      const at = Date.now() + 60_000;
+
+      yield* Effect.promise(() =>
+        conversation.commit(
+          (tx) => tx.createTask(Sleep, { at }, { ownership: { kind: "conversation" } }),
+          BACKGROUND_CONTEXT,
+        ),
+      );
+
+      yield* Deferred.await(seam.wakeFailed);
+
+      seam.rejectWrites.value = false;
+
+      const failure = yield* first.alarm.pipe(Effect.flip);
+      expect(failure._tag).toBe("AgentRequestError");
+      expect(Option.isSome(seam.register.at)).toBe(true);
+
+      yield* first.alarm;
+      yield* first.close;
       seam.database.close();
     }),
   );

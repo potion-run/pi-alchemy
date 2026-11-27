@@ -200,5 +200,15 @@ describe("makeTranscriptStore", () => {
         ]);
       }),
     );
+    it("disposes one conversation without disturbing another", () => {
+      const store = makeTranscriptStore(() => Promise.resolve({ items: [] }));
+      const first = store.transcript(1);
+      const second = store.transcript(2);
+
+      store.dispose(1);
+
+      expect(store.transcript(1)).not.toBe(first);
+      expect(store.transcript(2)).toBe(second);
+    });
   });
 });

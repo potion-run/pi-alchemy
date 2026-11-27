@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
+import type { Op } from "@earendil-works/chord/delta";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
@@ -17,6 +18,7 @@ import {
   SubmissionDraftBody,
   SubmissionSnapshotSchema,
   TaskGraphSchema,
+  isRootReplacement,
 } from "../src/Protocol.ts";
 
 /** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
@@ -78,6 +80,14 @@ describe("Protocol wire schemas", () => {
 });
 
 describe("Protocol boundaries", () => {
+  it("recognizes a root replacement and nothing else", () => {
+    const replace: Op[] = [["r", { entries: [] }]];
+    const set: Op[] = [["s", ["entries"], []]];
+
+    expect(isRootReplacement(replace)).toBe(true);
+    expect(isRootReplacement(set)).toBe(false);
+  });
+
   const entryWithId = Arbitrary.all({
     entry: Arbitrary.schema(EntryRecordSchema),
     id: Arbitrary.schema(Schema.Int),

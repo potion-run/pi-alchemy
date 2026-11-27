@@ -3,6 +3,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, type HarnessOptions } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -12,6 +13,7 @@ import { define, isAgentDefinition } from "../src/Agent.ts";
 import {
   agentHarnessOptions,
   definitionConflict,
+  hostErrors,
   type AgentConfig,
   type AgentDefinitionRef,
 } from "../src/AgentHost.ts";
@@ -223,6 +225,48 @@ describe("agentHarnessOptions", () => {
       );
     },
   );
+});
+
+const wordingCase = Arbitrary.schema(
+  Schema.Struct({
+    platform: Schema.Literals(["Cloudflare", "Rivet", "Memory"]),
+    open: Schema.Literals(["open the host once", "keep the scope alive"]),
+    storage: Schema.Literals(["SQLite storage", "actor storage"]),
+    storageFix: Schema.Literals(["run the migration", "redeploy the worker"]),
+    alarmWriter: Schema.Literals(["setAlarm", "the actor alarm"]),
+    alarmFix: Schema.Literals(["enable alarms", "retry the alarm write"]),
+    missingCause: Schema.Literals(["no host memo", "no open host"]),
+    closedCause: Schema.Literals(["closed scope", "reset activation"]),
+  }),
+);
+
+describe("hostErrors", () => {
+  property("words every failure for the platform it is given", wordingCase, (wording) => {
+    const errors = hostErrors(wording);
+    const cause = new Error("the platform rejected the write");
+    const starts = [errors.start("could not open", cause), errors.missing(), errors.closedHost()];
+
+    const requests = [
+      errors.alarm(cause),
+      errors.wake(cause),
+      errors.resume(cause),
+      errors.closedRequest(),
+    ];
+
+    const messages = Arr.map([...starts, ...requests], (error) => error.message);
+
+    return (
+      Arr.every(messages, (message) => S.includes(wording.platform)(message)) &&
+      Arr.every(messages, (message) => S.includes("Fix:")(message)) &&
+      Arr.every(starts, (error) => Predicate.isTagged(error, "AgentStartError")) &&
+      Arr.every(requests, (error) => Predicate.isTagged(error, "AgentRequestError")) &&
+      S.includes(wording.storageFix)(errors.start("could not open", cause).message) &&
+      S.includes(wording.alarmFix)(errors.alarm(cause).message) &&
+      S.includes(wording.open)(errors.missing().message) &&
+      S.includes(wording.open)(errors.closedHost().message) &&
+      S.includes(wording.open)(errors.closedRequest().message)
+    );
+  });
 });
 
 const alphaId = Symbol("alpha");

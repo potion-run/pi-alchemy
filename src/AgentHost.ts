@@ -284,6 +284,8 @@ export interface HostMemo {
   readonly wakeFailure: { value: Option.Option<AgentRequestError> };
   /** Every alarm write for this instance runs through this one queue. */
   readonly alarmWrites: { tail: Promise<void> };
+  /** Live layer builds that share this memo. The last close releases it. */
+  refs: number;
   closed: boolean;
 }
 
@@ -295,11 +297,17 @@ const alarmClock = () => Date.now();
 /**
  * The host memo for one platform instance, created on first use. Two layer
  * builds over the same key share one Harness; a fresh key is a fresh host.
+ * Every call retains the memo, so pair it with `releaseHostMemo` on the same
+ * scope; the last release closes the Harness.
  */
 export const hostMemo = <Key extends object>(key: Key): HostMemo => {
   const existing = hosts.get(key);
 
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    existing.refs += 1;
+
+    return existing;
+  }
 
   const memo: HostMemo = {
     lifetime: Scope.makeUnsafe(),
@@ -308,6 +316,7 @@ export const hostMemo = <Key extends object>(key: Key): HostMemo => {
     hostedDefinition: Ref.makeUnsafe(Option.none<AgentDefinitionRef>()),
     wakeFailure: { value: Option.none() },
     alarmWrites: { tail: Promise.resolve() },
+    refs: 1,
     closed: false,
   };
 
@@ -317,8 +326,9 @@ export const hostMemo = <Key extends object>(key: Key): HostMemo => {
 };
 
 /**
- * Close a memo's lifetime and forget it, so a later layer build over the same
- * instance state opens a fresh Harness instead of a closed one.
+ * Release one layer build's claim on a memo. A second build over the same key
+ * shares the memo, so the Harness closes only when the last build's scope
+ * closes; the map then forgets the memo, and a later build opens a fresh one.
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the key and its memo are the whole input; a pipeable form would make the memo the `this` and invite releasing a memo that belongs to another key.
 export const releaseHostMemo = <Key extends object>(
@@ -326,6 +336,13 @@ export const releaseHostMemo = <Key extends object>(
   memo: HostMemo,
 ): Effect.Effect<void> =>
   Effect.gen(function* () {
+    if (memo.refs > 1) {
+      memo.refs -= 1;
+
+      return;
+    }
+
+    memo.refs = 0;
     memo.closed = true;
 
     if (hosts.get(key) === memo) hosts.delete(key);
@@ -615,6 +632,14 @@ export const agentAlarm = <Key extends object>(
 
     if (Option.isSome(pending)) {
       memo.wakeFailure.value = Option.none();
+
+      // A platform with no reset (Rivet) cannot rely on the object restarting:
+      // keep a recovery wakeup armed so the failed write is retried instead of
+      // stranding the work it was meant to wake.
+      yield* Effect.tryPromise({
+        try: () => enqueueAlarm(memo, () => writeFallback(platform.alarm, alarmClock())),
+        catch: platform.errors.alarm,
+      }).pipe(Effect.ignoreCause);
 
       return yield* pending.value;
     }

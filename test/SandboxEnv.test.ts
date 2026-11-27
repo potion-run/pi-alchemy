@@ -1,5 +1,5 @@
 // oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ExecutionError, ok, type FileInfo } from "@earendil-works/pi-durable/env";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
@@ -11,6 +11,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as S from "effect/String";
 import {
+  abortedResult,
   binaryReaderOf,
   bytesOf,
   commandOf,
@@ -22,6 +23,7 @@ import {
   isExcluded,
   joinPath,
   lineScanOf,
+  memoizeLease,
   nameOf,
   normalizePath,
   outputTapOf,
@@ -29,6 +31,7 @@ import {
   readLines,
   relativeTo,
   resolvePath,
+  spillOf,
   textLineReaderOf,
   timeoutSecondsOf,
 } from "../src/SandboxEnv.ts";
@@ -566,6 +569,221 @@ describe("outputTapOf", () => {
       );
     },
   );
+});
+
+const openKey = Arbitrary.schema(Schema.Literals(["a", "b", "c"]));
+
+const openKeys = Arbitrary.array(openKey, { minLength: 1, maxLength: 5 });
+
+const abortCase = Arbitrary.all({
+  aborted: Arbitrary.schema(Schema.Boolean),
+  path: Arbitrary.schema(Schema.String),
+});
+
+const spillCase = Arbitrary.all({
+  enabled: Arbitrary.schema(Schema.Boolean),
+  data: byteChunk,
+  bytes: Arbitrary.schema(nonNegative),
+  lines: Arbitrary.schema(nonNegative),
+  afterBytes: Arbitrary.schema(nonNegative),
+  afterLines: Arbitrary.schema(nonNegative),
+});
+
+describe("memoizeLease", () => {
+  property("opens each distinct key once and refreshes on every use", openKeys, (keys) =>
+    Effect.gen(function* () {
+      let opens = 0;
+      let refreshes = 0;
+
+      const memo = memoizeLease(
+        (key: string) => {
+          opens += 1;
+
+          return Promise.resolve(`${key}:${String(opens)}`);
+        },
+        (value: string) => {
+          refreshes += 1;
+
+          return Promise.resolve(value);
+        },
+        () => false,
+      );
+
+      const first = yield* Effect.forEach(
+        keys,
+        (key) => Effect.promise(() => memo(key, BACKGROUND_CONTEXT)),
+        { concurrency: 1 },
+      );
+
+      const second = yield* Effect.forEach(
+        keys,
+        (key) => Effect.promise(() => memo(key, BACKGROUND_CONTEXT)),
+        { concurrency: 1 },
+      );
+
+      const byKey = new Map<string, string>();
+
+      for (const [index, key] of keys.entries()) byKey.set(key, first[index] ?? "");
+
+      return (
+        opens === new Set(keys).size &&
+        refreshes === keys.length * 2 &&
+        Arr.every(second, (value, index) => value === byKey.get(keys[index] ?? ""))
+      );
+    }),
+  );
+
+  property("forgets a failed open so the next call retries", openKey, (key) =>
+    Effect.gen(function* () {
+      let opens = 0;
+
+      const memo = memoizeLease(
+        (requested: string) => {
+          opens += 1;
+
+          return opens === 1
+            ? Promise.reject(new Error("the first open failed"))
+            : Promise.resolve(requested);
+        },
+        (value: string) => Promise.resolve(value),
+        () => false,
+      );
+
+      const failed = yield* Effect.promise(() =>
+        memo(key, BACKGROUND_CONTEXT).then(
+          () => false,
+          () => true,
+        ),
+      );
+
+      const retried = yield* Effect.promise(() => memo(key, BACKGROUND_CONTEXT));
+
+      return failed && retried === key && opens === 2;
+    }),
+  );
+
+  property("opens again after a refresh the platform calls stale", openKey, (key) =>
+    Effect.gen(function* () {
+      let opens = 0;
+      let refreshes = 0;
+
+      const memo = memoizeLease(
+        (requested: string) => {
+          opens += 1;
+
+          return Promise.resolve(`${requested}:${String(opens)}`);
+        },
+        (value: string) => {
+          refreshes += 1;
+
+          return refreshes === 1 ? Promise.reject(new Error("stale")) : Promise.resolve(value);
+        },
+        (cause) => Predicate.isError(cause) && cause.message === "stale",
+      );
+
+      const first = yield* Effect.promise(() => memo(key, BACKGROUND_CONTEXT));
+      const second = yield* Effect.promise(() => memo(key, BACKGROUND_CONTEXT));
+
+      return opens === 2 && refreshes === 2 && first === `${key}:2` && second === first;
+    }),
+  );
+
+  property("forget drops the memo so the next call opens again", openKey, (key) =>
+    Effect.gen(function* () {
+      let opens = 0;
+
+      const memo = memoizeLease(
+        (requested: string) => {
+          opens += 1;
+
+          return Promise.resolve(`${requested}:${String(opens)}`);
+        },
+        (value: string) => Promise.resolve(value),
+        () => false,
+      );
+
+      const first = yield* Effect.promise(() => memo(key, BACKGROUND_CONTEXT));
+
+      memo.forget(key);
+
+      const second = yield* Effect.promise(() => memo(key, BACKGROUND_CONTEXT));
+
+      return opens === 2 && first !== second;
+    }),
+  );
+});
+
+describe("spillOf", () => {
+  property(
+    "writes the complete output exactly when the counts cross a threshold",
+    spillCase,
+    ({ enabled, data, bytes, lines, afterBytes, afterLines }) =>
+      Effect.gen(function* () {
+        const spill = { afterBytes, afterLines };
+        let created = 0;
+        const writes: Array<{ readonly path: string; readonly content: string | Uint8Array }> = [];
+
+        const result = yield* Effect.promise(() =>
+          spillOf({
+            files: {
+              create: () => {
+                created += 1;
+
+                return Promise.resolve(ok(`/spill-${String(created)}`));
+              },
+              write: (path, content) => {
+                writes.push({ path, content });
+
+                return Promise.resolve(ok(undefined));
+              },
+            },
+            output: data,
+            bytes,
+            lines,
+            spill: enabled ? spill : undefined,
+            context: BACKGROUND_CONTEXT,
+          }),
+        );
+
+        const expected = enabled && exceedsSpill(bytes, lines, spill);
+
+        if (!expected) {
+          return result.ok && Option.isNone(result.value) && created === 0 && writes.length === 0;
+        }
+
+        const written = writes[0];
+
+        return (
+          result.ok &&
+          Option.isSome(result.value) &&
+          result.value.value === "/spill-1" &&
+          created === 1 &&
+          writes.length === 1 &&
+          written !== undefined &&
+          written.path === "/spill-1" &&
+          equalBytes(bytesOf(written.content), data)
+        );
+      }),
+  );
+});
+
+describe("abortedResult", () => {
+  property("answers a failure exactly for an aborted context", abortCase, ({ aborted, path }) => {
+    const controller = new AbortController();
+
+    if (aborted) controller.abort();
+
+    const result = abortedResult(withAbortSignal(controller.signal, BACKGROUND_CONTEXT), path);
+
+    if (!aborted) return result === undefined;
+
+    return (
+      result !== undefined &&
+      !result.ok &&
+      result.error.code === "aborted" &&
+      result.error.path === path
+    );
+  });
 });
 
 describe("concatBytes", () => {

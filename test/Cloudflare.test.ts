@@ -450,6 +450,40 @@ describe("CloudflareHost", () => {
     }),
   );
 
+  it.effect("keeps the Harness open until the last host scope over one object closes", () =>
+    Effect.gen(function* () {
+      const fake = makeState();
+      const first = yield* Scope.make();
+      const second = yield* Scope.make();
+
+      const firstContext = yield* Layer.buildWithScope(CloudflareHost(fake.state), first);
+      const secondContext = yield* Layer.buildWithScope(CloudflareHost(fake.state), second);
+
+      const firstAgent = yield* PiDurable({ models }).pipe(Effect.provideContext(firstContext));
+
+      yield* Scope.close(first, Exit.void);
+
+      const secondAgent = yield* PiDurable({ models }).pipe(Effect.provideContext(secondContext));
+
+      yield* secondAgent.submit({
+        type: "write",
+        entry: { kind: "app.note", data: { text: "shared" } },
+      });
+
+      const entries = yield* secondAgent.entries();
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.data).toStrictEqual({ text: "shared" });
+
+      // The first scope released only its claim; the second still owns the Harness.
+      expect(firstAgent.conversationId).toBe(secondAgent.conversationId);
+
+      yield* Scope.close(second, Exit.void);
+
+      const failure = yield* secondAgent.entries().pipe(Effect.flip);
+      expect(failure._tag).toBe("AgentRequestError");
+    }),
+  );
+
   it.effect(
     "fails an acquire that outlives the host scope instead of returning a closed Harness",
     () =>

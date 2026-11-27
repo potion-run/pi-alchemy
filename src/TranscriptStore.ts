@@ -50,13 +50,19 @@ export const makeTranscriptStore = (loadPage: PageLoader) => {
       () => loadPage(conversationId, query, limit),
     );
 
-    tails.set(
-      conversationId,
-      next.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
     );
+
+    tails.set(conversationId, settled);
+
+    // A drained conversation does not need a queue entry: the next page starts
+    // from a resolved promise, and a long-lived page does not keep one promise
+    // per conversation it ever read.
+    void settled.then(() => {
+      if (tails.get(conversationId) === settled) tails.delete(conversationId);
+    });
 
     return next;
   };
@@ -83,6 +89,14 @@ export const makeTranscriptStore = (loadPage: PageLoader) => {
       transcript(conversationId).loadEarlier(BACKGROUND_CONTEXT),
     fillGap: (conversationId: number, gap: TranscriptGap): Promise<TranscriptView> =>
       transcript(conversationId).fillGap(gap, BACKGROUND_CONTEXT),
+    /**
+     * Drop one conversation's transcript and page queue, for a page that leaves
+     * the conversation. A later `transcript` call starts from a fresh merge.
+     */
+    dispose: (conversationId: number): void => {
+      transcripts.delete(conversationId);
+      tails.delete(conversationId);
+    },
   };
 };
 

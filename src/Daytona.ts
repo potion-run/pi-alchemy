@@ -34,7 +34,7 @@ import {
   isAborted,
   isSpawnFailure,
   joinPath,
-  memoizeOpen,
+  memoizeLease,
   normalizePath,
   resolvePath,
   sandboxEnvError,
@@ -683,8 +683,16 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
     );
   };
 
-  const openFor = memoizeOpen<string, OpenedSandbox>((conversationId, callContext) =>
-    run(openSandbox(sandboxes, options, prefix, conversationId), callContext),
+  // `openSandbox` ensures the named sandbox is started and reads its current
+  // directories. Running it on every use lets `ensureSandbox` resume a stopped
+  // or archived sandbox, and replace one that was destroyed, instead of handing
+  // the tool a handle to a sandbox that no longer runs.
+  const openFor = memoizeLease<string, OpenedSandbox>(
+    (conversationId, callContext) =>
+      run(openSandbox(sandboxes, options, prefix, conversationId), callContext),
+    (_current, conversationId, callContext) =>
+      run(openSandbox(sandboxes, options, prefix, conversationId), callContext),
+    () => false,
   );
 
   const kill = (conversationId: ConversationId): Effect.Effect<void, SandboxEnvError> => {

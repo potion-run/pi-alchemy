@@ -29,7 +29,7 @@ import * as Effect from "effect/Effect";
 import * as Headers from "effect/http/Headers";
 import type * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
-import type * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientError from "effect/http/HttpClientError";
 import type * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -46,7 +46,7 @@ import * as Ref from "effect/Ref";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientTypes from "effect/rpc/RpcClient";
-import type * as RpcClientError from "effect/rpc/RpcClientError";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as RpcMessage from "effect/rpc/RpcMessage";
 import * as RpcSchema from "effect/rpc/RpcSchema";
@@ -676,6 +676,35 @@ export type AgentClientFailure<Rpcs extends Rpc.Any = AgentRpcs> =
   | AgentApiError
   | RpcClientError.RpcClientError
   | MiddlewareErrorsOf<Rpcs>;
+
+/**
+ * Whether a live-read failure is worth retrying with the same credentials.
+ *
+ * A typed `AgentApiError` and a middleware denial are decided: the next
+ * request asks the same question and gets the same answer. A transport failure
+ * is retryable, except a protocol defect and a status rejection, which are not
+ * transient. The default live-read schedule uses this predicate; a caller that
+ * wants a different policy passes its own schedule to `resumableConversation`.
+ */
+export const isTransientAgentFailure = (failure: AgentClientFailure): boolean => {
+  if (!Schema.is(RpcClientError.RpcClientError)(failure)) return false;
+
+  if (Schema.is(RpcClientError.RpcClientDefect)(failure.reason)) return false;
+
+  // A status rejection is the server's decision; retrying it asks the same
+  // question again. Other HTTP reasons (transport, encoding, body) may recover.
+  if (Schema.is(HttpClientError.HttpClientErrorSchema)(failure.reason)) {
+    return failure.reason.kind !== "StatusCodeError";
+  }
+
+  return true;
+};
+
+/** Keep the schedule's backoff, but stop it on a failure the server decided. */
+const transientRetry = (schedule: Schedule.Schedule<unknown>): Schedule.Schedule<unknown> =>
+  Schedule.while(schedule, (metadata) =>
+    isTransientAgentFailure(metadata.input as AgentClientFailure),
+  );
 
 type UnionToIntersection<U> = (U extends unknown ? (u: U) => void : never) extends (
   i: infer I,
@@ -2682,7 +2711,7 @@ export const resumableConversation = <Rpcs extends Rpc.Any = AgentRpcs>(
             ? Effect.void
             : Ref.update(cursor, (from) => (from === undefined || newest > from ? newest : from));
         }),
-        Stream.retry(options.retry ?? RESUME_RETRY),
+        Stream.retry(transientRetry(options.retry ?? RESUME_RETRY)),
       );
     }),
   );

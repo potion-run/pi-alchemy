@@ -38,6 +38,7 @@ module AgentHostSeamTest {
       .then(buildHostAction)
       .then(armFallbackAction)
       .then(crashAction)
+      .then(buildHostAction)
       .then(tickAction)
       .then(tickAction)
       .then(tickAction)

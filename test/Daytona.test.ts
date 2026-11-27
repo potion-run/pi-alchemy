@@ -532,6 +532,33 @@ describe("Daytona envOf", () => {
     ),
   );
 
+  it.effect("resumes a stopped sandbox before the next use", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = fake.sandboxes.get(name);
+
+        if (sandbox === undefined) throw new Error("expected the conversation's sandbox");
+
+        sandbox.state.value = "stopped";
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        expect(sandbox.resumes.count).toBe(1);
+        expect(sandbox.state.value).toBe("started");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
   it.effect("returns the conversation's sandbox from sandboxOf", () =>
     Effect.scoped(
       Effect.gen(function* () {

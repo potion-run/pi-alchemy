@@ -66,8 +66,8 @@ const makeSocket = (): FakeSocket => {
   };
 };
 
-const makeSockets = () => {
-  const held: Array<FakeSocket> = [];
+const makeSockets = (initial: ReadonlyArray<FakeSocket> = []) => {
+  const held: Array<FakeSocket> = [...initial];
   const accepted: Array<ReadonlyArray<string>> = [];
   let allCalls = 0;
 
@@ -369,6 +369,42 @@ describe("agentObject", () => {
 
         expect(fake.allCalls()).toBe(2);
         expect(fake.held[0]?.closed).toStrictEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("closes a restored socket whose attachment cannot be adopted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const stale = makeSocket();
+        const fake = makeSockets([stale]);
+
+        yield* agentObject(Assistant.config, { live: { path: "/live" } }, runtime(fake.sockets));
+
+        expect(stale.closed).toStrictEqual([1012]);
+      }),
+    ),
+  );
+
+  it.effect("closes a restored socket whose attachment says a request was in flight", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const stale = makeSocket();
+
+        stale.serializeAttachment({
+          __piAlchemyAgentLive: {
+            version: 1,
+            clientId: 7,
+            pending: true,
+            serialization: "application/json",
+          },
+        });
+
+        const fake = makeSockets([stale]);
+
+        yield* agentObject(Assistant.config, { live: { path: "/live" } }, runtime(fake.sockets));
+
+        expect(stale.closed).toStrictEqual([1012]);
       }),
     ),
   );

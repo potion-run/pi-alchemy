@@ -641,9 +641,7 @@ export interface MemoizedOpen<Key, Value> {
  * Memoize one opened value per conversation. A failed open is forgotten, so a
  * later use retries instead of inheriting the failure.
  */
-export const memoizeOpen = <Key, Value>(
-  open: (key: Key, context: PiContext) => Promise<Value>,
-): MemoizedOpen<Key, Value> => {
+const openMemo = <Key, Value>(open: (key: Key, context: PiContext) => Promise<Value>) => {
   const opened = new Map<Key, Promise<Value>>();
 
   const memoized = (key: Key, context: PiContext) => {
@@ -664,9 +662,62 @@ export const memoizeOpen = <Key, Value>(
     return opening;
   };
 
-  return Object.assign(memoized, {
-    forget: (key: Key) => {
-      opened.delete(key);
+  const forget = (key: Key) => {
+    opened.delete(key);
+  };
+
+  return { opened, memoized, forget };
+};
+
+/**
+ * Memoize one opened value per conversation. A failed open is forgotten, so a
+ * later use retries instead of inheriting the failure.
+ */
+export const memoizeOpen = <Key, Value>(
+  open: (key: Key, context: PiContext) => Promise<Value>,
+): MemoizedOpen<Key, Value> => {
+  const { memoized, forget } = openMemo(open);
+
+  return Object.assign(memoized, { forget });
+};
+
+/**
+ * Memoize one opened value per conversation, and ask the platform to refresh it
+ * on every use. A lease can leave the state it was opened in — E2B pauses a
+ * sandbox when idle and Daytona stops or archives one — so a resolved handle is
+ * not a promise that the next use can reach it.
+ *
+ * `refresh` runs on every call. If it throws a cause `stale` recognizes, the
+ * memo is dropped and `open` runs again; a fresh open is shared by concurrent
+ * callers, exactly as `memoizeOpen` shares one.
+ */
+export interface MemoizedLease<Key, Value> extends MemoizedOpen<Key, Value> {}
+
+export const memoizeLease = <Key, Value>(
+  open: (key: Key, context: PiContext) => Promise<Value>,
+  refresh: (value: Value, key: Key, context: PiContext) => Promise<Value>,
+  stale: (cause: unknown) => boolean,
+): MemoizedLease<Key, Value> => {
+  const { opened, memoized, forget } = openMemo(open);
+
+  return Object.assign(
+    (key: Key, context: PiContext) => {
+      const current = memoized(key, context);
+
+      return current.then(async (value) => {
+        try {
+          return await refresh(value, key, context);
+        } catch (cause) {
+          if (!stale(cause)) throw cause;
+
+          // Another caller may already have replaced this entry; only drop the
+          // promise this caller revalidated.
+          if (opened.get(key) === current) opened.delete(key);
+
+          return memoized(key, context);
+        }
+      });
     },
-  });
+    { forget },
+  );
 };

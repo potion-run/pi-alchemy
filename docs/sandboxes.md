@@ -23,7 +23,8 @@ of deriving a second one.
 one sandbox per conversation: the adapter stamps the conversation id, resumes
 the sandbox it finds, and only creates one when the conversation has none. The
 sandbox outlives the process; a paused, stopped, or archived sandbox is resumed
-on the next use.
+on the next use. `envOf` revalidates the conversation's lease on every use:
+E2B `connect`s to the sandbox again, and Daytona runs its ensure-started check.
 
 ## Compose a provider
 

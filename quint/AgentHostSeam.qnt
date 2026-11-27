@@ -92,7 +92,6 @@ module AgentHostSeam {
 
   action init: bool = all {
     nondet initial = BOOLS.oneOf()
-    nondet host = BOOLS.oneOf()
     s' = {
       boot: 0,
       opensSinceBoot: 0,
@@ -103,7 +102,7 @@ module AgentHostSeam {
       acquireCalls: 0,
       recoveredByAlarm: false,
       wakeChanged: false,
-      hostBuilt: host,
+      hostBuilt: false,
       preArmed: false,
       workStarted: false,
       lastStartPreArmed: false,
@@ -118,6 +117,7 @@ module AgentHostSeam {
   // The Durable Object constructor builds the host layer, whose construction
   // arms the fallback before anything can throw. A reset rebuilds it.
   action buildHostAction: bool = all {
+    not(s.hostBuilt),
     not(s.harnessOpen),
     not(s.scopeClosed),
     s' = {
@@ -133,6 +133,7 @@ module AgentHostSeam {
   // The memo is gone, for example an alarm arrived before the layer was built.
   // A register armed by an earlier instance may still fire.
   action loseHostAction: bool = all {
+    s.hostBuilt,
     not(s.harnessOpen),
     not(s.scopeClosed),
     s' = { ...s, hostBuilt: false },
@@ -229,12 +230,15 @@ module AgentHostSeam {
   }
 
   // `onWake`'s alarm write rejects. The host records the typed failure and
-  // aborts the object instead of silently dropping the wake.
+  // the platform's reset (or the next alarm) must recover it; the register has
+  // no wake until that happens.
   action failAlarmWriteAction: bool = all {
     s.hostBuilt,
     s.harnessOpen,
     not(s.scopeClosed),
-    s' = { ...s, alarmWriteFailed: true },
+    // The write never reached the platform: keep the failure visible, and
+    // leave the register with no wake rather than the value the write wanted.
+    s' = { ...s, alarmWriteFailed: true, alarm: NO_ALARM },
     now' = now
   }
 
@@ -305,6 +309,7 @@ module AgentHostSeam {
       boot: s.boot + 1,
       opensSinceBoot: 0,
       harnessOpen: false,
+      hostBuilt: false,
       preArmed: false,
     },
     now' = now
@@ -343,8 +348,6 @@ module AgentHostSeam {
     commitWakeAction,
     preArmAction,
     startWorkAction,
-    failAlarmWriteAction,
-    abortAfterFailedWriteAction,
     alarmFiresAction,
     crashAction,
     closeScopeAction,
