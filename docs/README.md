@@ -50,6 +50,9 @@ comment carries no code at all, only the module that shows it.
   shared definition.
 - [`snippets/alchemy-run.ts`](./snippets/alchemy-run.ts) — the composition root
   that deploys that Worker.
+- [`snippets/agent-platform.ts`](./snippets/agent-platform.ts) — the platform
+  module: `CloudflareAgentPlatform` and `RivetAgentPlatform` behind one
+  `ChatPlatformOf` type, plus `MemoryAgentPlatform` for the test.
 - [`snippets/cloudflare-agent-tag.ts`](./snippets/cloudflare-agent-tag.ts) — the
   tagged Durable Object, `agentDurableObject`, and `ChatAgent.from(Host)` for a
   second Worker.
@@ -66,3 +69,6 @@ comment carries no code at all, only the module that shows it.
   the host contract with a test runner.
 - [`snippets/failpoint.ts`](./snippets/failpoint.ts) — crashing a host at a named
   seam step.
+- [`snippets/sandbox-env.ts`](./snippets/sandbox-env.ts) — the conversation's
+  `ExecutionEnv`: an E2B template, `envOf`, and the definition that runs tools
+  in it.

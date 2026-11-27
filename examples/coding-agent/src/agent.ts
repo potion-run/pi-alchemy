@@ -25,7 +25,7 @@ const listFilesTool = defineTool({
       };
     }
 
-    const listed = await listWorkspace(env, args.path ?? WORKSPACE_ROOT, context);
+    const listed = await listWorkspace(env, args.path ?? ".", context);
 
     if (!listed.ok) {
       return {

@@ -12,11 +12,12 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { describe, expect, it } from "vitest";
 import { codingRegistry } from "../src/agent.ts";
+import { AGENT_PATH, routes } from "../src/routes.ts";
+import { workerFetch } from "../src/worker-fetch.ts";
 import { WorkspaceFileResult, WorkspaceListingResult } from "../src/workspace-wire.ts";
 import { workspaceResponse } from "../src/workspace.ts";
 
@@ -97,7 +98,7 @@ describe("coding agent", () => {
             fetch: (request, session) => workspaceResponse(request, { session }),
           });
 
-          const client = yield* AgentApi.clientHttp("https://agent.test/api/agent").pipe(
+          const client = yield* AgentApi.clientHttp(`https://agent.test${AGENT_PATH}`).pipe(
             Effect.provide(Layer.succeed(HttpClient.HttpClient, objectClient(core.fetch))),
           );
 
@@ -135,21 +136,16 @@ describe("coding agent", () => {
           const conversations = yield* MemoryAgentPlatform(coder, {
             fetch: (request, session) => workspaceResponse(request, { session }),
           });
-          const serve = AgentApi.serve(conversations, {
-            conversationOf: () => "demo",
-            path: "/api/agent",
-            forward: (request) =>
-              new URL(request.url, "http://worker").pathname.endsWith("/api/workspace/files")
-                ? Option.some("/api/workspace/files")
-                : Option.none(),
-          });
+          const fetch = workerFetch(conversations);
           const scope = yield* Effect.scope;
 
-          const response = yield* serve.pipe(
+          const response = yield* fetch.pipe(
             Effect.provideService(
               HttpServerRequest.HttpServerRequest,
               HttpServerRequest.fromWeb(
-                new Request("https://agent.test/api/sessions/demo/api/workspace/files?path=."),
+                new Request(
+                  `https://agent.test${routes.app("demo", "/api/workspace/files?path=.")}`,
+                ),
               ),
             ),
             Effect.provideService(Scope.Scope, scope),

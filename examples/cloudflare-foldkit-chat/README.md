@@ -11,8 +11,8 @@ watch the live Activity graph.
 The difference is the seam:
 
 - **alchemy** declares and deploys the whole app in [`alchemy.run.ts`](./alchemy.run.ts).
-  `Cloudflare.Website.Foldkit` builds the client and derives the SPA fallback
-  from Foldkit's own build metadata; only `/api` is routed to the Worker first.
+  `Cloudflare.Website.Foldkit` builds the client and defaults a client-only
+  build to an SPA fallback; only `/api` is routed to the Worker first.
   There is no `wrangler.jsonc` in the deploy path and no compatibility block.
 - **pi-alchemy** hosts the agent. `CloudflareAgentObject` owns the constructor,
   the session scope, the single alarm, the published `AgentApi`, and the
@@ -100,11 +100,11 @@ Activity toggle.
 and the suite.
 
 `wrangler.test.jsonc` is the Workerd suite's harness, not a deployment:
-`@cloudflare/vitest-plugin` can only read a Wrangler file, while
-`alchemy.run.ts` declares the class, the namespace binding, and the SQLite
-migration. The suite is the parity guard: `env.SESSIONS` must name the binding
-and the class must answer to `Session` with the SQLite migration applied, or
-every test fails.
+`@cloudflare/vitest-plugin` can only read a Wrangler file, so that file declares
+the class and its SQLite migration for the local runtime, while `alchemy.run.ts`
+declares the class and the namespace binding for the deploy. The suite is the
+parity guard: `env.SESSIONS` must name the binding and the class must answer to
+`Session` with the SQLite migration applied, or every test fails.
 
 The real-browser suite drives the actual page:
 

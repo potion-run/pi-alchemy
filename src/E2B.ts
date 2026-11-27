@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/async-function -- `ExecutionEnv` is pi-durable's Promise contract for files and processes, so this module exists to enter and leave Effect at that boundary; every `async` here is that boundary, not un-Effect control flow.
 // oxlint-disable enfect/prefer-option-over-null -- these types are structural views of E2B's and pi-durable's own interfaces, which model absence with `undefined`; `Option` here would break assignability with the peer and change no behaviour.
 import type { CreateSandboxOptions, ListSandboxesOptions } from "@alchemy.run/e2b";
-import type { Context as PiContext } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context as PiContext } from "@earendil-works/chord/context";
 import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
 import {
   err,
@@ -26,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SandboxEnvError } from "./Errors.ts";
@@ -48,9 +49,9 @@ import { pollWatcherOf } from "./SandboxWatch.ts";
 /**
  * A failure the sandbox platform reported, read structurally.
  *
- * E2B's errors are `Schema.TaggedError` classes from a package this module
- * must not load at run time, so the adapter maps them by tag and message into
- * the portable `FileError` / `ExecutionError` the Harness speaks.
+ * E2B's errors are tagged error classes from packages this module must not
+ * load at run time, so the adapter maps them by tag and message into the
+ * portable `FileError` / `ExecutionError` the Harness speaks.
  */
 export interface SandboxFailure {
   // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-type -- E2B's tags are read structurally so this module never imports the peer's error classes; a Schema here would pull their schemas in.
@@ -155,6 +156,8 @@ export interface SandboxClient {
   list(
     options?: ListSandboxesOptions,
   ): Effect.Effect<ReadonlyArray<{ readonly sandboxID: string }>, SandboxFailure, RuntimeContext>;
+  /** Kills a sandbox. Killing one that is already gone succeeds. */
+  kill(sandboxId: string): Effect.Effect<void, SandboxFailure, RuntimeContext>;
 }
 
 /**
@@ -179,20 +182,38 @@ export type SandboxEnvTarget = Omit<EnvTarget, "read"> & {
 /** What `envOf` accepts: the sandbox's create options and where relative paths resolve. */
 export interface SandboxEnvOptions {
   /**
-   * Passed to `sandboxes.create()` verbatim. The adapter adds
-   * `metadata[CONVERSATION_METADATA_KEY]`; set `autoPause` (with `memory`) so
-   * E2B pauses the sandbox instead of killing it when `timeout` expires, or
-   * an idle conversation loses its files and boots a fresh sandbox.
+   * Passed to `sandboxes.create()` with the conversation tag merged into
+   * `metadata`. Set `autoPause` so E2B pauses the sandbox instead of killing
+   * it when `timeout` expires, and set `autoPauseMemory` to `false` for a
+   * disk-only pause; without `autoPause`, an idle conversation loses its
+   * files and boots a fresh sandbox.
    */
   readonly create?: CreateSandboxOptions;
-  /** A relative path resolves against this; default the sandbox user's home. */
+  /** Used when the target names no `cwd`; a relative value resolves against `home`. Default: `home`. */
   readonly cwd?: string;
-  /** What `~` expands to, and the default `cwd`. Default `/home/user`, E2B's `user` account. */
+  /** What `~` expands to, and the fallback for `cwd`. Default `/home/user`, E2B's `user` account. */
   readonly home?: string;
 }
 
+/** One conversation's sandbox: its identity, and a kill that drops the memo. */
+export interface ConversationSandbox {
+  readonly sandboxId: string;
+  /** Kill it; a later `env` call creates a new one. Succeeds when it is already gone. */
+  readonly kill: Effect.Effect<void, SandboxEnvError>;
+}
+
 /** The conversation's environment; `PiDurable({ env })` takes it unchanged. */
-export type SandboxEnv = (target: SandboxEnvTarget, context: PiContext) => Promise<ExecutionEnv>;
+export type SandboxEnv = ((
+  target: SandboxEnvTarget,
+  context: PiContext,
+) => Promise<ExecutionEnv>) & {
+  /** The conversation's sandbox, opened (or resumed) when it has none yet. */
+  readonly sandboxOf: (
+    conversationId: ConversationId,
+  ) => Effect.Effect<ConversationSandbox, SandboxEnvError>;
+  /** Kill the conversation's sandbox and forget it, so the next `env` call creates a new one. */
+  readonly kill: (conversationId: ConversationId) => Effect.Effect<void, SandboxEnvError>;
+};
 
 export { SandboxEnvError };
 
@@ -498,11 +519,12 @@ const sandboxError = (what: string, fix: string, failure?: SandboxFailure): Sand
  * The sandbox is found by `metadata[CONVERSATION_METADATA_KEY]` and resumed
  * with `connect`, so a restarted process joins the conversation's files
  * instead of booting a second sandbox; only a conversation without one gets
- * `create`. Inside this process the lookup is memoized, so concurrent uses of
- * one conversation share one sandbox and one create.
+ * `create`. Within one `envOf` result the lookup is memoized, so concurrent
+ * uses of one conversation share one sandbox and one create.
  *
- * The sandbox outlives the environment: `cleanup` kills nothing, because the
- * conversation resumes the same sandbox on its next wake.
+ * The sandbox outlives the environment: `ExecutionEnv.cleanup` removes the
+ * environment's temporary files and nothing else, because the conversation
+ * resumes the same sandbox on its next wake.
  *
  * @requires alchemy/RuntimeContext
  */
@@ -554,7 +576,7 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
       return attempt(
         sandboxes.connect(existing.sandboxID),
         `could not resume sandbox ${existing.sandboxID}`,
-        "kill the stale sandbox with `sandboxes.kill(id)` and let the next `env` call create a new one",
+        "kill the stale sandbox with `env.kill(conversationId)` and let the next `env` call create a new one",
         context,
       );
     }
@@ -569,7 +591,57 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
 
   const sandboxFor = memoizeOpen(open);
 
-  return async (target, context) => {
+  const kill = (conversationId: ConversationId): Effect.Effect<void, SandboxEnvError> =>
+    Effect.tryPromise({
+      try: async () => {
+        const tag = { [CONVERSATION_METADATA_KEY]: String(conversationId) };
+
+        const found = await attempt(
+          sandboxes.list({ metadata: tag, state: ["running", "paused"] }),
+          "could not list its sandboxes",
+          "check that the `E2B.CreateSandboxHttp` layer is provided and that the E2B binding's key is valid",
+          BACKGROUND_CONTEXT,
+        );
+
+        for (const sandbox of found) {
+          await attempt(
+            sandboxes.kill(sandbox.sandboxID),
+            `could not kill sandbox ${sandbox.sandboxID}`,
+            "retry `env.kill(conversationId)`, or delete the sandbox in the E2B dashboard",
+            BACKGROUND_CONTEXT,
+          );
+        }
+
+        sandboxFor.forget(conversationId);
+      },
+      catch: (cause) =>
+        Schema.is(SandboxEnvError)(cause)
+          ? cause
+          : sandboxError(
+              "could not be killed",
+              "retry `env.kill(conversationId)` and check the E2B binding's key",
+            ),
+    });
+
+  const sandboxOf = (
+    conversationId: ConversationId,
+  ): Effect.Effect<ConversationSandbox, SandboxEnvError> =>
+    Effect.tryPromise({
+      try: () =>
+        sandboxFor(conversationId, BACKGROUND_CONTEXT).then((sandbox) => ({
+          sandboxId: sandbox.sandboxId,
+          kill: kill(conversationId),
+        })),
+      catch: (cause) =>
+        Schema.is(SandboxEnvError)(cause)
+          ? cause
+          : sandboxError(
+              "could not be opened",
+              "check that the E2B binding's key is valid and that the bound template exists",
+            ),
+    });
+
+  const env = async (target: SandboxEnvTarget, context: PiContext) => {
     const sandbox = await sandboxFor(target.conversationId, context);
 
     const cwd = resolvePath(target.cwd ?? options.cwd ?? home, {
@@ -580,4 +652,6 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
 
     return sandboxEnvironmentOf(providerOf(sandbox, home, run), { cwd });
   };
+
+  return Object.assign(env, { sandboxOf, kill });
 });

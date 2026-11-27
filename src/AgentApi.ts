@@ -57,6 +57,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Str from "effect/String";
+import type { AgentRoutes } from "./AgentRoutes.ts";
 import {
   AgentApiConfigError,
   AgentPlatformError,
@@ -572,6 +573,19 @@ export interface AgentForwardOptions {
 /** A server request carries a path, not an absolute URL; this is the base for parsing it. */
 const requestBase = "http://agent.local";
 
+/**
+ * The public request's URL on a rewritten route. A route that names no query
+ * keeps the public one, so an app-owned route's `?path=...` still reaches the
+ * object; a route that carries its own query wins.
+ */
+const routeUrl = (current: URL, path: string): URL => {
+  const target = new URL(path, current);
+
+  if (!Str.includes("?")(path)) target.search = current.search;
+
+  return target;
+};
+
 /** The route an unrewritten public request maps to. */
 const forwardPathOf = (
   request: HttpServerRequest.HttpServerRequest,
@@ -610,7 +624,7 @@ export const agentApiForward = (
     // `modify({ url })` override is dropped by a fetch that forwards
     // `HttpServerRequest.toWeb`'s source request unchanged.
     const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
-    const rewritten = new Request(new URL(path, current), web);
+    const rewritten = new Request(routeUrl(current, path), web);
 
     return yield* stub.fetch(HttpServerRequest.fromWeb(rewritten));
   }).pipe(
@@ -836,8 +850,10 @@ type ServableRpcs<S> =
       : never;
 
 /**
- * The agent's published language, as an alchemy `Api` class: one value that
+ * The agent's published language, as a domain-shaped `Api` class: one value that
  * gives a typed client over any protocol, and a handler layer over any host.
+ * It follows `@alchemy.run/domain`'s `Api` conventions over `effect/rpc` rather
+ * than importing them, so the root carries no domain peer.
  *
  * `AgentApi` itself is the default instance (every call, no middleware);
  * `AgentApi.make(name, { serve, middleware })` builds another.
@@ -1876,9 +1892,7 @@ export interface AgentApiOptions<R = never> {
 }
 
 /** How a Worker serves the published Api over a platform's remote conversation. */
-export interface AgentServeOptions extends AgentApiOptions {
-  /** The conversation object a request belongs to. */
-  readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
+export type AgentServeOptions = AgentApiOptions & {
   /**
    * Refuse a live WebSocket upgrade before the Worker forwards it. The object's
    * own `live.authorizeUpgrade` still runs after the forward; use one of them.
@@ -1889,13 +1903,30 @@ export interface AgentServeOptions extends AgentApiOptions {
   /**
    * Forward an app-owned object route (a workspace read, a presence route)
    * instead of serving the Api. Return the object-local path, or `undefined`
-   * when the request belongs to the Api.
+   * when the request belongs to the Api. The rewrite keeps the public request's
+   * query unless the returned path carries its own.
    */
   readonly forward?: (
     request: HttpServerRequest.HttpServerRequest,
     stub: AgentConversationStub,
   ) => Option.Option<string>;
-}
+} & (
+    | {
+        /** The conversation object a request belongs to. */
+        readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
+        /**
+         * The public session URL shape. Supplying it defaults `conversationOf` to
+         * its parse, `path` to its `apiPath`, and an app-owned route to its
+         * `objectPathOf`; a request outside the session prefix answers 404.
+         */
+        readonly routes?: AgentRoutes;
+      }
+    | {
+        readonly conversationOf?: undefined;
+        /** The session URL shape: the conversation parse and the default routes. */
+        readonly routes: AgentRoutes;
+      }
+  );
 
 /**
  * The conversation operations an Api server needs. It is the server-side
@@ -2350,8 +2381,11 @@ export const agentProtocolHttp = (
  *
  * The Worker's middleware runs here; the conversation object still holds the
  * Harness and answers the remote client's calls. Live upgrades are forwarded
- * to the object's live route unchanged. The caller provides this against an
- * `AgentConversations` namespace (or the value a platform function yields).
+ * to the object's live route unchanged. With `routes`, this call also owns the
+ * session URL shape: it serves the Api at the session's route, forwards an
+ * app-owned object route, and answers 404 outside the prefix. The caller
+ * provides this against an `AgentConversations` namespace (or the value a
+ * platform function yields).
  */
 // oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the namespace and serve options are the whole input; a pipeable form would pick one arbitrarily.
 export const agentApiServe = (
@@ -2360,12 +2394,27 @@ export const agentApiServe = (
 ): HttpEffect =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const stub = conversations.getByName(options.conversationOf(request));
+    const routes = options.routes;
+    const objectPath = routes === undefined ? Option.none<string>() : routes.objectPathOf(request);
+
+    if (routes !== undefined && Option.isNone(objectPath)) {
+      return HttpServerResponse.jsonUnsafe({ error: "Not found" }, { status: 404 });
+    }
+
+    const conversationOf =
+      options.conversationOf !== undefined ? options.conversationOf : options.routes.conversationOf;
+
+    const stub = conversations.getByName(conversationOf(request));
     const current = new URL(request.url, requestBase);
     const pathname = current.pathname;
-    const livePath = stub.livePath;
+    const livePath = stub.livePath ?? routes?.livePath;
 
-    if (livePath !== undefined && (pathname === livePath || Str.endsWith(livePath)(pathname))) {
+    if (
+      livePath !== undefined &&
+      (routes === undefined
+        ? pathname === livePath || Str.endsWith(livePath)(pathname)
+        : Option.contains(objectPath, livePath))
+    ) {
       if (options.authorizeUpgrade !== undefined) {
         const refusal = yield* options.authorizeUpgrade(request).pipe(
           Effect.match({
@@ -2380,23 +2429,33 @@ export const agentApiServe = (
       }
 
       return yield* agentApiForward(conversations, {
-        conversationOf: options.conversationOf,
+        conversationOf,
         pathOf: () => livePath,
       });
     }
+
+    const path = (options.path ?? routes?.apiPath ?? stub.path) as HttpRouter.PathInput;
 
     if (options.forward !== undefined) {
       const forwardedPath = options.forward(request, stub);
 
       if (Option.isSome(forwardedPath)) {
         return yield* agentApiForward(conversations, {
-          conversationOf: options.conversationOf,
+          conversationOf,
           pathOf: () => forwardedPath.value,
         });
       }
+    } else if (
+      routes !== undefined &&
+      Option.isSome(objectPath) &&
+      objectPath.value !== path &&
+      objectPath.value !== livePath
+    ) {
+      return yield* agentApiForward(conversations, {
+        conversationOf,
+        pathOf: () => objectPath.value,
+      });
     }
-
-    const path = options.path ?? (stub.path as HttpRouter.PathInput);
 
     const served = yield* agentApiFetch(stub.remote, {
       ...options,
@@ -2408,7 +2467,7 @@ export const agentApiServe = (
     // The Worker's public path names the session; the Api server answers its
     // own route. Rebuild the native request so the router and the body agree.
     const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
-    const rewritten = HttpServerRequest.fromWeb(new Request(new URL(path, current), web));
+    const rewritten = HttpServerRequest.fromWeb(new Request(routeUrl(current, path), web));
 
     return yield* served.pipe(
       Effect.provideService(HttpServerRequest.HttpServerRequest, rewritten),

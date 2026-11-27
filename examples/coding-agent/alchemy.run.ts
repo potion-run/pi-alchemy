@@ -4,13 +4,13 @@ import * as Alchemy from "alchemy";
 import { Config, Effect, Layer } from "effect";
 
 /**
- * One alchemy Foldkit site hosting the client and the Worker. Alchemy derives
- * the SPA fallback from Foldkit's build metadata, so only the API prefix is
- * routed to the Worker; every other path is a static asset.
+ * One alchemy Foldkit site hosting the client and the Worker. The site is a
+ * client-only build, so alchemy defaults asset routing to an SPA fallback and
+ * `runWorkerFirst` sends only the API prefix to the Worker.
  *
- * The Worker's `CloudflareAgent` declaration derives the Durable Object class,
- * the namespace binding, and the SQLite migration. The E2B binding derives the
- * host key and the workspace template, so this file names neither.
+ * The Worker's `CloudflareAgentPlatform` call declares the Durable Object class
+ * and its namespace binding. The E2B `CreateSandbox(WorkspaceTemplate)` binding
+ * mints the host key around the template `src/workspace.ts` declares.
  */
 export const CodingSite = Cloudflare.Website.Foldkit("CodingSite", {
   main: "./src/worker.ts",

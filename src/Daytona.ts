@@ -1,8 +1,8 @@
 import type { Command, CreateSandboxClient, CreateSandboxInput } from "@alchemy.run/daytona";
 // oxlint-disable effecttsgo/async-function -- pi-durable's `ExecutionEnv` is promise-based: every method must return a Promise, and this adapter enters the Effect runtime once per call through `runPromiseExitWith`.
 // oxlint-disable effecttsgo/prefer-effect-string -- path arithmetic and shell quoting are plain string work; Effect's data-last `String` helpers (with `Option`-returning `indexOf`/`lastIndexOf`) add indirection, not safety, here.
-import type { Context } from "@earendil-works/chord/context";
-import type { EnvTarget } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
 import {
   err,
   ExecutionError,
@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SandboxEnvError } from "./Errors.ts";
@@ -45,7 +46,7 @@ import { pollWatcherOf } from "./SandboxWatch.ts";
 
 /**
  * The alchemy runtime a sandbox client needs, read from the peer's own
- * signature so this module names no alchemy type and loads no alchemy code.
+ * signature so this module need not name `RuntimeContext` or load alchemy code.
  */
 export type SandboxRuntime = Effect.Services<ReturnType<CreateSandboxClient["create"]>>;
 
@@ -57,7 +58,7 @@ export interface SandboxFault {
 /** A command for the sandbox: a shell line, or a non-empty argument vector run without a shell. */
 export type SandboxCommand = Command;
 
-/** The create options this adapter applies; the rest of Daytona's exec options it does not use. */
+/** The start options this adapter applies; the rest of Daytona's exec options it does not use. */
 export interface SandboxCommandOptions {
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string>>;
@@ -156,7 +157,7 @@ export interface SandboxHandle {
   };
   /** Reads the sandbox's record; `state` and `recoverable` drive resume. */
   readonly getSandbox: () => Effect.Effect<SandboxRecord, SandboxFault, SandboxRuntime>;
-  /** Resumes a stopped or archived sandbox. */
+  /** Starts a stopped or archived sandbox, or resumes a paused one. */
   readonly startSandbox: () => Effect.Effect<SandboxRecord, SandboxFault, SandboxRuntime>;
   /** Recovers a sandbox Daytona reports as failed and recoverable. */
   readonly recoverSandbox: () => Effect.Effect<SandboxRecord, SandboxFault, SandboxRuntime>;
@@ -189,12 +190,26 @@ export interface SandboxEnvOptions {
    * conversation — and is rejected here.
    */
   readonly create?: CreateSandboxInput;
-  /** The conversation's working directory. Default: the sandbox's own working directory. */
+  /** Used when the target names no `cwd`; a relative value resolves against the sandbox's working directory. Default: the sandbox's own working directory. */
   readonly cwd?: string;
 }
 
+/** One conversation's sandbox: its identity, and a kill that drops the memo. */
+export interface ConversationSandbox {
+  readonly sandboxId: string;
+  /** Kill it; a later `env` call creates a new one. Succeeds when it is already gone. */
+  readonly kill: Effect.Effect<void, SandboxEnvError>;
+}
+
 /** The conversation's environment, as `PiDurable({ env })` accepts it. */
-export type SandboxEnv = (target: EnvTarget, context: Context) => Promise<ExecutionEnv>;
+export type SandboxEnv = ((target: EnvTarget, context: Context) => Promise<ExecutionEnv>) & {
+  /** The conversation's sandbox, opened (or resumed) when it has none yet. */
+  readonly sandboxOf: (
+    conversationId: ConversationId,
+  ) => Effect.Effect<ConversationSandbox, SandboxEnvError>;
+  /** Kill the conversation's sandbox and forget it, so the next `env` call creates a new one. */
+  readonly kill: (conversationId: ConversationId) => Effect.Effect<void, SandboxEnvError>;
+};
 
 export { SandboxEnvError };
 
@@ -259,6 +274,14 @@ const environmentFailure = (what: string, cause: unknown): SandboxEnvError =>
     `The agent ${what}`,
     `${faultMessage(cause)}.`,
     "check that the Daytona binding is available and that conversation's sandbox has not been deleted; `envOf(sandboxes, options)` opens one sandbox per conversation.",
+    cause,
+  );
+
+const killFailure = (name: string, cause: unknown): SandboxEnvError =>
+  sandboxEnvError(
+    `The conversation's Daytona sandbox \`${name}\` could not be deleted`,
+    `${faultMessage(cause)}.`,
+    "retry `env.kill(conversationId)`, or delete the sandbox in the Daytona dashboard",
     cause,
   );
 
@@ -621,10 +644,12 @@ const ensureSandbox = Effect.fn("Daytona.ensureSandbox")(function* (
 /**
  * The conversation's environment, over one Daytona sandbox per conversation.
  *
- * Also the effect that opens the sandbox, resumes a stopped or archived one,
- * and captures the alchemy runtime the sandbox calls need. A different
- * conversation gets its own sandbox. Closing the environment does not delete
- * the sandbox: it is the conversation's, and the conversation may wake again.
+ * The effect that captures the alchemy runtime the sandbox calls need; the
+ * returned `env` opens or resumes the conversation's one sandbox on first
+ * use. Within one `envOf` result the lookup is memoized, so concurrent uses
+ * share one open. A different conversation gets its own sandbox. Closing the
+ * environment does not delete the sandbox: it is the conversation's, and the
+ * conversation may wake again.
  */
 export const envOf = Effect.fn("Daytona.envOf")(function* (
   sandboxes: SandboxClient,
@@ -662,10 +687,49 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
     run(openSandbox(sandboxes, options, prefix, conversationId), callContext),
   );
 
-  const env: SandboxEnv = (target, callContext) =>
+  const kill = (conversationId: ConversationId): Effect.Effect<void, SandboxEnvError> => {
+    const name = sandboxName(prefix, String(conversationId));
+
+    return Effect.tryPromise({
+      try: async () => {
+        // Daytona's delete reports a missing sandbox as an error; `get` is the
+        // cheap existence check that makes `kill` idempotent like E2B's.
+        const existing = await run(sandboxes.get(name), BACKGROUND_CONTEXT);
+
+        if (existing !== undefined) {
+          await run(
+            sandboxes
+              .delete(name)
+              .pipe(Effect.mapError((cause: SandboxFault) => killFailure(name, cause))),
+            BACKGROUND_CONTEXT,
+          );
+        }
+
+        openFor.forget(String(conversationId));
+      },
+      catch: (cause) => (Schema.is(SandboxEnvError)(cause) ? cause : killFailure(name, cause)),
+    });
+  };
+
+  const sandboxOf = (
+    conversationId: ConversationId,
+  ): Effect.Effect<ConversationSandbox, SandboxEnvError> =>
+    Effect.tryPromise({
+      try: () =>
+        openFor(String(conversationId), BACKGROUND_CONTEXT).then(({ sandbox }) => ({
+          sandboxId: sandbox.sandboxId,
+          kill: kill(conversationId),
+        })),
+      catch: (cause) =>
+        Schema.is(SandboxEnvError)(cause)
+          ? cause
+          : environmentFailure("could not open the conversation's sandbox", cause),
+    });
+
+  const env = (target: EnvTarget, callContext: Context) =>
     openFor(String(target.conversationId), callContext).then(({ sandbox, workdir, home }) =>
       sandboxEnvironmentOf(providerOf(sandbox, home, workdir, run), {
-        cwd: resolvePath(options.cwd ?? target.cwd ?? ".", {
+        cwd: resolvePath(target.cwd ?? options.cwd ?? ".", {
           home,
           cwd: workdir,
           mode: "relative",
@@ -674,7 +738,7 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
       }),
     );
 
-  return env;
+  return Object.assign(env, { sandboxOf, kill });
 });
 
 interface OpenedSandbox {

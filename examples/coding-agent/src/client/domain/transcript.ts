@@ -1,23 +1,42 @@
-import { ConversationTranscript } from "@earendil-works/pi-durable";
+import { AgentApi, makeTranscriptStore, type TranscriptStore } from "@potion.run/pi-alchemy";
+import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { sessionAgentPath } from "../../routes.ts";
+
+export type { PageLoader, TranscriptGap, TranscriptStore } from "@potion.run/pi-alchemy";
 
 /**
- * The page's whole transcript for one session. The live watch sends a window,
- * and this keeps the entries the window has dropped, so a long coding session
- * still renders from the first prompt. Paging is deliberately absent: the
- * session page is one conversation, and the sandbox is the durable artifact.
+ * The store behind one session page's transcript. The live watch sends a
+ * window, and the store keeps every entry the window drops, so a long coding
+ * session still renders from the first prompt; `loadEarlier` fetches the pages
+ * before it over the published AgentApi, while the live view keeps riding the
+ * session's hibernating socket. The page has one store, so module scope is the
+ * page's lifetime.
  */
-const stores = new Map<string, ConversationTranscript>();
+const stores = new Map<string, TranscriptStore>();
 
-export const transcriptFor = (sessionId: string): ConversationTranscript => {
+export const transcriptStoreFor = (sessionId: string): TranscriptStore => {
   const existing = stores.get(sessionId);
 
   if (existing !== undefined) return existing;
 
-  // An empty page loader: the live window is the whole transcript this demo
-  // shows, and `merge` still keeps every entry it has seen.
-  const transcript = new ConversationTranscript(async () => ({ items: [] }));
+  const url = sessionAgentPath(sessionId);
 
-  stores.set(sessionId, transcript);
+  const store = makeTranscriptStore((conversationId, query, limit) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* AgentApi.clientHttp(url).pipe(
+            Effect.provide(FetchHttpClient.layer),
+          );
 
-  return transcript;
+          return yield* client.conversation(conversationId).entries({ ...query, take: limit });
+        }),
+      ),
+    ),
+  );
+
+  stores.set(sessionId, store);
+
+  return store;
 };

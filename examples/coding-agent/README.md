@@ -12,10 +12,10 @@ next message resumes the same files.
 The seam is small:
 
 - **pi-alchemy** hosts the agent. `CloudflareAgentPlatform` declares the Durable
-  Object class, its namespace binding, and its SQLite migration inside the
-  Worker. `AgentApi.serve` runs the published Api and its middleware in the
-  Worker, forwards the live route, and forwards the object's workspace route.
-  `envOf(E2B)` turns one conversation into one sandbox.
+  Object class and its namespace binding inside the Worker. `AgentApi.serve`
+  runs the published Api and its middleware in the Worker, forwards the live
+  route, and forwards the object's workspace route. `envOf(E2B)` turns one
+  conversation into one sandbox.
 - **alchemy** declares and deploys the Worker, the Foldkit site, the E2B
   template, and the model secret. There is no `wrangler.jsonc` in the deploy
   path, and no `env` type.
@@ -33,7 +33,8 @@ The seam is small:
 
 ```text
 src/
-  worker.ts             CloudflareAgentPlatform + AgentApi.serve + E2B sandbox, and the session router
+  worker.ts             CloudflareAgentPlatform + E2B sandbox
+  worker-fetch.ts       the public router: sessions, workspace route, Api, live socket
   agent.ts              the platform-free definition: CodingTools + list_files + prompt section
   workspace.ts          the E2B template, autoPause environment, and typed workspace route
   workspace-listing.ts  listFiles / read over an ExecutionEnv, with the bounded walk fallback
@@ -44,7 +45,7 @@ src/
     api.ts              agentFoldkit(AgentApi)
     domain/
       conversation.ts   view -> renderable transcript, tool progress, terminal
-      transcript.ts     keeps entries the live window drops
+      transcript.ts     the transcript store: live window + earlier pages
       workspace.ts      flat listing -> tree rows
       failure.ts        typed write failures as text
     page/
@@ -52,9 +53,10 @@ src/
       session/          model, message, command, update, subscription, view
 ```
 
-The object is one conversation and one sandbox. The Worker names it, serves the
-Api and its middleware, and forwards the live and workspace routes; the object
-never parses a session id. Workspace files are an HTTP read, because they are
+The object is one conversation and one sandbox. The Worker names it and hands
+every session request to `AgentApi.serve` with one `agentRoutes` value, which
+serves the Api and its middleware and forwards the live and workspace routes;
+the object never parses a session id. Workspace files are an HTTP read, because they are
 host state, not conversation state. The transcript and the live run ride the
 session's hibernating WebSocket, while commands stay on HTTP.
 
@@ -98,8 +100,11 @@ pnpm check
 
 The gate is credential-free. `test/agent.test.ts` runs the real coding tools
 against a local `NodeExecutionEnv` and drives the workspace route over the
-in-memory object; `test/workspace.test.ts` covers the listing, path safety, and
-preview limits; `test/foldkit.test.ts` exercises the update directly.
+in-memory object; `test/router.test.ts` drives `workerFetch` over
+`MemoryAgentPlatform` and pins session creation, the method and missing-session
+answers, the forwarded workspace query, and an Api call; `test/workspace.test.ts`
+covers the listing, path safety, and preview limits; `test/foldkit.test.ts`
+exercises the update, including loading the transcript's earlier page.
 
 The deployed sandbox path is the provider's own suite: the package root's
 `pnpm test:e2e` runs the `ExecutionEnv` conformance contract and the
@@ -111,9 +116,12 @@ call with a template and a model.
 
 - [`src/worker.ts`](./src/worker.ts) — the Worker layer form. `CodingWorker.make`
   builds the model catalog, the E2B sandbox client, and the conversation's
-  environment in one init; `CloudflareAgentPlatform` declares the object;
-  `AgentApi.serve` serves the Api, the live route, and app-owned workspace
-  routes under `/api/sessions/<id>/*`.
+  environment in one init; `CloudflareAgentPlatform` declares the object; and
+  `workerFetch` is the public handler.
+- [`src/worker-fetch.ts`](./src/worker-fetch.ts) — the router. It answers the
+  collection path with a new session, then hands every other request to
+  `AgentApi.serve(conversations, { routes })`, which serves the Api, forwards the
+  live socket, and forwards the workspace read.
 - [`src/workspace.ts`](./src/workspace.ts) — `E2B.Template` for the image,
   `envOf` with `autoPause` so a sandbox outlives the object, and
   `workspaceResponse`, the typed read the sidebar calls.
@@ -137,13 +145,14 @@ import { envOf } from "@potion.run/pi-alchemy/Daytona";
 import * as Daytona from "@alchemy.run/daytona";
 
 const sandboxes = yield* Daytona.CreateSandbox(WorkspaceSnapshot);
-const env = yield* envOf(sandboxes, { name: "coding", cwd: "/workspace" });
+const env = yield* envOf(sandboxes, { name: "coding" });
 ```
 
 Add `Daytona.providers()` to the stack, provide `Daytona.CreateSandboxHttp` in
 the Worker init, and declare a `Daytona.Snapshot` instead of the E2B template.
 The definition, the tools, the workspace route, and the client do not change:
-they see an `ExecutionEnv`.
+they see an `ExecutionEnv`. The definition's `agent.cwd` names the workspace
+root, so `envOf` does not need to repeat it.
 
 ## Notes
 
@@ -158,3 +167,6 @@ they see an `ExecutionEnv`.
   own `fetch`, not through the model and not through a second wire protocol.
   The tree refreshes when the conversation's tool state changes, and the
   Refresh button is always available.
+- **The transcript is paged.** The live socket sends a window; the page keeps
+  every entry it has seen and loads the pages before it on demand, so a long
+  session does not lose its first prompt on reload.

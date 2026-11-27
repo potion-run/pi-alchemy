@@ -62,7 +62,8 @@ defaults belong with the agent.
 - **The Harness, not a wrapper.** Each call on the handle is one pi-durable call
   with a typed failure in front of it. `handle.harness` is the escape hatch for
   everything the handle does not wrap.
-- **One published language.** `AgentApi` is an alchemy `Api`: one typed client
+- **One published language.** `AgentApi` is a domain-shaped `Api` — the
+  `@alchemy.run/domain` surface reimplemented over `effect/rpc`: one typed client
   over HTTP, a Durable Object `Fetcher`, or in process, with live reads on a
   hibernating WebSocket. Writes carry a `commandId`, so a retry is the same
   submission and not a second one.
@@ -116,11 +117,13 @@ pnpm add @potion.run/pi-alchemy effect @earendil-works/pi-durable @earendil-work
 The root entry carries no optional peer. Install the peer for a subpath you use:
 
 ```sh
-pnpm add @alchemy.run/cloudflare alchemy   # /CloudflareAgent, /CloudflareAgentObject
-pnpm add @alchemy.run/rivet                # /Rivet, /RivetAgentObject, /RivetAgentWorker
-pnpm add @alchemy.run/e2b alchemy          # /E2B
-pnpm add @alchemy.run/daytona              # /Daytona
-pnpm add foldkit                           # /AgentFoldkit
+pnpm add @alchemy.run/cloudflare                 # /CloudflareAgent
+pnpm add alchemy                                 # /CloudflareAgentLive, /CloudflareAgentObject
+pnpm add @alchemy.run/rivet                      # /Rivet
+pnpm add @alchemy.run/rivet alchemy              # /RivetAgentObject, /RivetAgentWorker
+pnpm add @alchemy.run/e2b alchemy                # /E2B
+pnpm add @alchemy.run/daytona                    # /Daytona
+pnpm add foldkit                                 # /AgentFoldkit
 ```
 
 [`docs/reference.md`](./docs/reference.md) lists the peer for every subpath.
@@ -128,7 +131,8 @@ pnpm add foldkit                           # /AgentFoldkit
 ## Publish the conversation
 
 The Harness is the source of truth; `AgentApi` is how a frontend reaches it. It
-is an alchemy `Api`: one typed client over any protocol, one server, and
+is a domain-shaped `Api` — the `@alchemy.run/domain` surface reimplemented over
+`effect/rpc`: one typed client over any protocol, one server, and
 middleware in front of both. A write carries a client-allocated `commandId`,
 which becomes the submission's durable `requestId`, so a retry returns the first
 result.
@@ -188,10 +192,13 @@ CLI and MCP surfaces.
 
 ## Deploy it
 
-`CloudflareAgent(definition, options)` declares the Durable Object class inside a
-`Cloudflare.Worker` init, so alchemy derives the class export, the namespace
-binding, and the migration. The app writes no `main`, `className`, `binding`,
-migration list, or `env` type. That is the whole deploy loop:
+`CloudflareAgentPlatform(definition, options)` declares the Durable Object class
+inside a `Cloudflare.Worker` init and returns the conversation namespace, so
+alchemy declares the class with SQLite storage in the Worker's `exports` map and
+derives the namespace binding; `RivetAgentPlatform` is the same call on Rivet.
+`CloudflareAgent(definition, options)` is the same declaration for a Worker that
+will not swap platforms. The app writes no class export, binding, storage
+setting, or `env` type. That is the whole deploy loop:
 
 ```sh
 pnpm exec alchemy dev
@@ -201,7 +208,7 @@ pnpm exec alchemy deploy
 [Deploying on Cloudflare](./docs/cloudflare.md) covers the tagged class another
 Worker binds and the app-owned class.
 [`examples/cloudflare-object`](./examples/cloudflare-object) is the runnable
-version.
+version of the platform form.
 
 ## Test it
 

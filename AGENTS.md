@@ -34,9 +34,9 @@ The host kernel is shared, like alchemy's `Domain`:
 fallback alarm; `AgentSession` opens one session and its single alarm;
 `agentObject` owns the live handlers and the failed-Harness policy; and
 `hibernatingAgentLive` is the transport. Each platform supplies an
-`AgentHostPlatform` (storage, alarm, reset) and `AgentLiveSockets` (accept,
-list, attachments); the Cloudflare and Rivet modules only adapt their
-constructor shape. Do not re-implement any of that per host.
+`AgentHostPlatform` (storage, alarm, reset) and `AgentLiveSockets` (`accept`,
+`all`, and an optional platform heartbeat); the Cloudflare and Rivet modules only
+adapt their constructor shape. Do not re-implement any of that per host.
 
 ## The gate
 
@@ -63,10 +63,10 @@ prose and are not part of the fence corpus.
 
 `pnpm fix` applies the safe lint and format fixes; `pnpm build` then `pnpm pack`
 proves the published tarball. A change is done when `pnpm check` and `pnpm build`
-are green. `.github/workflows/ci.yml` runs the same gate on every push and pull
-request, plus the Workerd suite, the local deploy-path suite, the seam model, the
-coverage floor, and every example. Its `sandbox` job is the one exception to the
-every-push rule: it provisions real E2B and Daytona sandboxes through
+are green. `.github/workflows/ci.yml` runs the same gate on every push to `main`
+and every pull request, plus the Workerd suite, the local deploy-path suite, the
+seam model, the coverage floor, and every example. Its `sandbox` job is the
+exception: it provisions real E2B and Daytona sandboxes through
 `pnpm test:e2e`, so it runs only on a manual dispatch or a push to `main`, and
 only reaches a provider whose key secret is set. The local deploy-path suite boots the inline
 `CloudflareAgent` declaration in local workerd through `@alchemy.run/test` with
@@ -83,9 +83,9 @@ deliberate exception. The checker trio moves together: `@effect/tsgo` ↔
 `tsrs` ↔ `typescript`. `@effect/tsgo` refuses a `tsrs` build it does not ship
 replacements for, so bump all three in one commit and re-run `pnpm install`.
 
-`prepare` runs `effect-tsgo patch --oxlint --tsrs --no-typescript`. That patch
-is what teaches Oxlint the `effecttsgo` plugin and gives `tsrs` the Effect
-language service. If lint fails with `Unknown plugin: 'effecttsgo'`, the patch
+`prepare` runs `effect-tsgo patch --oxlint --tsrs --no-typescript --skip-missing &&
+skills-npm`. That patch is what teaches Oxlint the `effecttsgo` plugin and gives
+`tsrs` the Effect language service. If lint fails with `Unknown plugin: 'effecttsgo'`, the patch
 has not run: `pnpm install`.
 
 ## Layout
@@ -118,8 +118,8 @@ has not run: `pnpm install`.
   publishes, `Middleware.ts` is the `@alchemy.run/domain` middleware adapter it
   applies, `Models.ts` holds the catalog plus the deploy-time lock
   (`ModelLock.ts` re-exports it for the root), and `TranscriptStore.ts`
-  (`makeTranscriptStore`) is the browser-side transcript pager both examples
-  use. `AgentStory.ts` and `Transcript.ts` are the test vocabulary every example
+  (`makeTranscriptStore`) is the browser-side transcript pager the examples use.
+  `AgentStory.ts` and `Transcript.ts` are the test vocabulary every example
   uses, so they ride in the barrel too.
 - `src/index.ts` — the barrel; every public name appears there. Modules that
   carry an optional peer (the Cloudflare and Rivet hosts, Domain tools, the E2B
@@ -138,14 +138,14 @@ has not run: `pnpm install`.
   published `AgentApi`, over `Registry.fromRpcGroup` and
   `AgentApi.clientInProcess`.
 - `examples/cloudflare-object/` — the minimal alchemy-first Cloudflare
-  deployment: one `CloudflareAgent` declared inside a `Cloudflare.Worker`, the
-  published Api, and no hand-written class, `env`, or migration. It has its own
-  install, typecheck, and test suite.
+  deployment: one `CloudflareAgentPlatform` yielded in a `Cloudflare.Worker`,
+  the published Api, and no hand-written class, `env`, or migration. It has its
+  own install, typecheck, and test suite.
 - `examples/coding-agent/` — a coding agent whose conversation owns an E2B
-  sandbox: `CloudflareAgent`, `envOf(E2B)`, the coding tools, a typed workspace
-  read, and a Foldkit client for the transcript, file tree, and terminal. Its
-  gate runs the real tools against a local `NodeExecutionEnv`; the deployed
-  path needs an OpenAI key and an E2B access token.
+  sandbox: `CloudflareAgentPlatform`, `envOf(E2B)`, the coding tools, a typed
+  workspace read, and a Foldkit client for the transcript, file tree, and
+  terminal. Its gate runs the real tools against a local `NodeExecutionEnv`; the
+  deployed path needs an OpenAI key and an E2B access token.
 - `examples/rivet-object/` — the same shared object behind
   `RivetAgentObject`, driven by a fake actor activation over `node:sqlite`, so
   the peer is proved without a pool. It has its own install, typecheck, and
@@ -190,9 +190,10 @@ has not run: `pnpm install`.
 
 ## API invariants
 
-- **One host, one conversation.** A host is scoped to the conversation it owns,
-  and the platform id is the conversation id, so the host opens `root`. Two
-  conversations need two hosts.
+- **One host, one conversation tree.** A host is scoped to the conversation the
+  platform names, and the platform id is that conversation's id, so the host
+  opens `root`; children created through `createConversation` or
+  `forkConversation` live in the same Harness. A second tenant is a second host.
 - **One definition, one host.** A host opens one Harness, and its registry and
   settings are Harness-wide. A second, different `AgentDefinition` fails with
   `AgentHostConflict`, never silently shares the first Harness. Anonymous
@@ -235,9 +236,9 @@ has not run: `pnpm install`.
   splits transports with `agentHybridClient`: calls over HTTP, live reads over
   the socket.
 - **The agent is a domain client.** Its tools come from the domain's published
-  Api (`DomainAi.toToolkit` + `Registry.fromToolkit` in process, or
-  `Registry.fromRpcGroup` over a network client), expose only the calls the
-  caller listed, and carry the caller's authorization context with the
+  Api (`@alchemy.run/domain`'s `Ai.toToolkit` + `Registry.fromToolkit` in
+  process, or `Registry.fromRpcGroup` over a network client), expose only the
+  calls the caller listed, and carry the caller's authorization context with the
   submission. The agent never writes a domain store directly.
 - **The host helper owns the ceremony.** `CloudflareAgentSession(state, config)`
   builds `CloudflareHost`, acquires the agent, and arms the alarm in one scoped
@@ -254,56 +255,58 @@ has not run: `pnpm install`.
   `HttpServerRequest` and the request scope, answers a failure through Effect's
   `causeResponse` boundary, and transfers a streamed body's scope to the body.
   The platform edge converts the response to a web `Response` once.
-- **One route translation, in the Worker.** `AgentObjectApiOptions.path` and
-  `HibernatingAgentLiveOptions.path` match exactly and take no parameters, so a
-  Worker that names the conversation rewrites its public path
-  (`/api/sessions/<id>/api/agent` → `/api/agent`) before forwarding. The object
-  never parses a session id, and the public URL shape lives in one module.
+- **One route translation, in the Worker.** `AgentRoutes` owns the public URL
+  shape: `AgentApi.serve(conversations, { routes })` parses the session, rewrites
+  the public path to the object's route, forwards the live socket, forwards an
+  app-owned object route, and answers 404 outside the prefix.
+  `AgentObjectApiOptions.path` and `HibernatingAgentLiveOptions.path` match
+  exactly and take no parameters, so the object never parses a session id.
 - **A deployed agent is mounted through a platform, not a hand-written route.**
   `CloudflareAgentPlatform(definition, options)` and
   `RivetAgentPlatform(actor, actorLive, options)` both yield the neutral
-  `AgentConversationNamespace` in the Worker init; the Worker forwards with
-  `AgentApi.serve(conversations, { conversationOf })` (or `AgentApi.forward`
-  for the raw proxy form). The platform module
-  owns the class/actor declaration and, on Rivet, the pool; the Worker never
-  names the class, binding, migration, or pool. On Rivet the actor resolves its
-  models from the pool's environment in its `config`; the Worker's definition is
-  not forwarded into the actor. The lower-level declaration forms
-  (`CloudflareAgent`, `CloudflareAgentObject`, the tagged class,
-  `RivetAgentObject`) remain for an app that owns its own HTTP or socket surface.
-  `MemoryAgentPlatform` returns the same namespace over `MemoryHost`, so the
-  same Worker handler runs in a test.
+  `AgentConversationNamespace` in the Worker init; the Worker serves it with
+  `AgentApi.serve(conversations, { conversationOf })`, or `{ routes }` when it
+  serves named sessions (or `AgentApi.forward` for the raw proxy form). The
+  platform module owns the class/actor declaration and, on Rivet, the pool; the
+  Worker never names the class, binding, storage setting, or pool. On Rivet the
+  actor resolves its models from the pool's environment in its `config`; the
+  Worker's definition is not forwarded into the actor. The lower-level
+  declaration forms (`CloudflareAgent`, `CloudflareAgentObject`, the tagged
+  class, `RivetAgentObject`) remain for an app that owns its own HTTP or socket
+  surface. `MemoryAgentPlatform` returns the same namespace over `MemoryHost`,
+  so the same Worker handler runs in a test.
 - **The Api server runs where its middleware runs.** `AgentApi.serve(namespace,
   options)` builds the published Api in the Worker over the stub's flat `remote`
   RPC surface, so the Worker's `RpcMiddleware` runs before the object; live
-  upgrades still forward. `AgentApi.forward` is the raw proxy form when the object serves the
-  Api. `AgentApi.fetch`/`handler`/`layer` accept an `AgentHandle` or an
-  `AgentRemote`.
-- **`AgentApi.forward` is the one route translation.** It names the conversation,
-  rewrites the public path to the object's route, and forwards the live upgrade
-  unchanged. Its default route mapping covers an object whose API and live paths
-  are already public; an app with a session prefix passes `pathOf`. The object
-  still never parses a session id.
+  upgrades still forward. `AgentApi.forward` is the raw proxy form when the
+  object serves the Api. `AgentApi.fetch`/`handler`/`layer` accept an
+  `AgentHandle` or an `AgentRemote`.
+- **`AgentApi.serve` and `AgentApi.forward` share the one translation.** The
+  rewrite keeps the public request's query unless the target path carries its
+  own, so an app-owned route that reads `?path=` receives it. `AgentApi.forward`
+  is the raw proxy form: it names the conversation, rewrites the public path,
+  and forwards the live upgrade unchanged; an app with a session prefix passes
+  `pathOf`. The object still never parses a session id.
 - **A deployed agent can also be declared directly in the Worker.**
-  `CloudflareAgent(definition, options)` yields the agent's Durable Object class
-  from a `Cloudflare.Worker` init, so alchemy derives the class export, the
-  namespace binding, and the SQLite migration. No `main`, `className`,
-  `binding`, migration list, compatibility block, or `env` type restates what
-  the declaration already says, and secrets come from `Config` in the same init
-  (`Models.fromConfig`). An app that owns its class (`CloudflareAgentObject`)
-  may pass a `Config` effect instead of a function over `env`; the factory
-  supplies the provider.
+  `CloudflareAgent(definition, options)` declares the agent's Durable Object
+  class from a `Cloudflare.Worker` init and yields its typed binding, so alchemy
+  declares the class with SQLite storage in the Worker's `exports` map and
+  derives the namespace binding. No `className`, `binding`, storage setting,
+  compatibility block, or `env` type restates what the declaration already says,
+  and secrets come from `Config` in the same init (`Models.fromConfig`). An app
+  that owns its class (`CloudflareAgentObject`) may pass a `Config` effect
+  instead of a function over `env`; the factory supplies the provider.
 - **A cross-script agent is a tagged Durable Object.** When another Worker must
   bind the agent, the class is a `Cloudflare.DurableObject` tag built with
   `agentDurableObject`; the host publishes it in `Deps`
   (`Cloudflare.Worker<Host, {}, ChatAgent>`) and a consumer uses
   `ChatAgent.from(Host)`. This is alchemy's cross-worker Durable Object
   binding: no `env` namespace, no `InferEnv`, and the host's implementation
-  Layer is tree-shaken out of the consumer. `getByName` mirrors alchemy's
-  Durable Object namespace (`get`, `idFromName`, `jurisdiction`, and
-  `locationHint`), and the returned stub carries `fetcher` (any `AgentApiClass`),
-  `client` (the default `AgentApi` client), and `root` (the object's root
-  conversation).
+  Layer is tree-shaken out of the consumer. The namespace mirrors alchemy's
+  Durable Object namespace (`getByName(name, { locationHint })`, `get`,
+  `idFromName`, `idFromString`, `newUniqueId`, `jurisdiction`), and the returned
+  stub carries `fetcher` (any `AgentApiClass`), `client` (the default `AgentApi`
+  client), and `root` (the object's root conversation).
 
 ## The lint fence
 

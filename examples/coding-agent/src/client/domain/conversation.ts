@@ -55,6 +55,10 @@ export interface ToolProgress {
 export interface ConversationSnapshot {
   readonly id: number;
   readonly entries: readonly TranscriptEntry[];
+  /** The transcript continues before the oldest entry the page has loaded. */
+  readonly earlier: boolean;
+  /** Ranges between loaded entries that are still missing, as after a reconnect. */
+  readonly gaps: number;
   readonly live: LiveConversation | null;
   readonly tools: readonly ToolProgress[];
   readonly agent?: Readonly<AgentState>;
@@ -83,6 +87,8 @@ export function conversationSnapshot(id: number, view: TranscriptView): Conversa
     entries: view.items.flatMap((item) =>
       item.kind === "entry" ? [transcriptEntry(item.entry)] : [],
     ),
+    earlier: view.items.some((item) => item.kind === "earlier"),
+    gaps: view.items.filter((item) => item.kind === "gap").length,
     live: liveConversation(live.run !== undefined, partial, live.generation?.retry),
     tools: (live.tools ?? []).map((slot) => ({
       callId: slot.callId,

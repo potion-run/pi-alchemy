@@ -6,8 +6,8 @@ rule works for your app.
 
 ## Start with the real thing
 
-One `MemoryHost` is one conversation, and its scope owns the Harness. Build it
-once per test. The credential-free example is
+One `MemoryHost` opens one Harness with one root conversation, and its scope
+owns the Harness. Build it once per test. The credential-free example is
 [`snippets/hello-agent.ts`](./snippets/hello-agent.ts): a definition, a
 `MemoryHost`, and an `ask`.
 
@@ -110,10 +110,10 @@ must be the ones the first activation committed.
 
 The fakes prove the host; the dev suite proves the packaging. `pnpm test:deploy`
 uses `@alchemy.run/test` with `dev: true` to boot
-`test/deploy/fixtures/Stack.ts` in local workerd: one `CloudflareAgent` declared
-inside the Worker init, the published Api, and the live route. It writes and
-reads an entry, opens a live snapshot, and destroys the local stage in
-`afterAll`. No credentials are needed.
+`test/deploy/fixtures/Stack.ts` in local workerd: one
+`CloudflareAgentPlatform` yielded in the Worker init, the published Api, and the
+live route. It writes and reads an entry, opens a live snapshot, and destroys the
+local stage in `afterAll`. No credentials are needed.
 
 `pnpm test:deploy:live` runs the same assertions against a real stage and is
 opt-in: without `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and
@@ -125,10 +125,10 @@ CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... OPENAI_API_KEY=... \
   pnpm test:deploy:live
 ```
 
-`PI_ALCHEMY_DEPLOY_STAGE` pins a stage, and `NO_DESTROY=1` keeps the deployed
-stack for inspection. The live suite destroys the stage before deploying too, so
-an interrupted run is reclaimed. Keep the live set small: a deploy costs minutes
-and a real account.
+`ALCHEMY_STAGE` pins the stage alchemy deploys to, and `NO_DESTROY=1` keeps the
+deployed stack for inspection. The live suite destroys the stage before deploying
+too, so an interrupted run is reclaimed. Keep the live set small: a deploy costs
+minutes and a real account.
 
 ## Enforce a coverage floor
 

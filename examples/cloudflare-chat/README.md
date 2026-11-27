@@ -52,8 +52,8 @@ imports the workspace package through its published export map.
 
 - [`alchemy.run.ts`](./alchemy.run.ts) — the stack. A
   `Cloudflare.Website.Vite` site owns the build, the `SESSIONS` namespace
-  binding to the app-owned `Session` class, the OpenAI secret, and the
-  `new_sqlite_classes` migration alchemy derives from the binding;
+  binding to the app-owned `Session` class, and the OpenAI secret; alchemy
+  declares the class with SQLite storage in the Worker's `exports` map, and
   `Models.validate` runs while the stack plans. [`src/env.ts`](./src/env.ts)
   derives `AgentEnv` from it with `Cloudflare.InferEnv`, so `env.SESSIONS` is a
   `DurableObjectNamespace<Session>` and the app never casts. The class is the

@@ -1,8 +1,10 @@
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { Command } from "foldkit";
 import { sessionWorkspaceFilePath, sessionWorkspaceFilesPath } from "../../../routes.ts";
 import { WorkspaceFileResult, WorkspaceListingResult } from "../../../workspace-wire.ts";
+import { transcriptStoreFor } from "../../domain/transcript.ts";
 import { Message } from "./message.ts";
 
 const requestFailure = (error: unknown): string =>
@@ -82,6 +84,22 @@ export const LoadFile = Command.define("LoadFile", {
           result.ok
             ? Message.ReceivedFile({ file: result.file })
             : Message.FailedFile({ reason: result.error }),
+      }),
+    ),
+});
+
+export const LoadEarlier = Command.define("LoadEarlier", {
+  args: { sessionId: Schema.String },
+  messages: [Message],
+  execute: ({ sessionId }) =>
+    Effect.tryPromise({
+      try: () => transcriptStoreFor(sessionId).loadEarlier(ROOT_CONVERSATION_ID),
+      catch: (error) =>
+        new Error(error instanceof Error ? error.message : "Loading earlier messages failed"),
+    }).pipe(
+      Effect.match({
+        onFailure: (error) => Message.FailedEarlier({ reason: error.message }),
+        onSuccess: (transcript) => Message.LoadedEarlier({ transcript }),
       }),
     ),
 });

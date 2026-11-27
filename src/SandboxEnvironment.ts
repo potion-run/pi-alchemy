@@ -44,12 +44,13 @@ import { listFilesOf } from "./SandboxListing.ts";
 /**
  * What one sandbox platform supplies to build a conversation's
  * `ExecutionEnv`: absolute-path file primitives, a process runner, and the
- * operations only that platform has. The shared builder owns everything a
- * `ExecutionEnv` member does on top of them — path resolution, readers, temp
+ * operations only that platform has. The shared builder owns the rest of an
+ * `ExecutionEnv` member — resolving paths through `resolve`, readers, temp
  * tracking, spill, and the shell contract — so a fix lands once.
  *
- * Every path passed to a provider is already absolute; the provider never
- * sees the caller's relative path or the environment's mutable `cwd`.
+ * Every path a file or process call receives is already absolute; only
+ * `resolve` sees the caller's relative path and the environment's mutable
+ * `cwd`.
  */
 export interface SandboxEnvironmentProvider {
   /** The filesystem namespace: equal ids see the same files at the same paths. */

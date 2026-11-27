@@ -1,11 +1,11 @@
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type TranscriptView } from "@earendil-works/pi-durable";
 import { next } from "@potion.run/pi-alchemy/AgentFoldkit";
 import { Command, type Update } from "foldkit";
 import { Coder, type CoderClient } from "../../api.ts";
 import { conversationSnapshot, workspaceSignatureOf } from "../../domain/conversation.ts";
 import { failureMessage } from "../../domain/failure.ts";
-import { transcriptFor } from "../../domain/transcript.ts";
-import { LoadFile, LoadWorkspace } from "./command.ts";
+import { transcriptStoreFor } from "../../domain/transcript.ts";
+import { LoadEarlier, LoadFile, LoadWorkspace } from "./command.ts";
 import { Message } from "./message.ts";
 import type { Model } from "./model.ts";
 
@@ -56,7 +56,10 @@ export const update = (model: Model, message: Message): Return =>
       };
     },
     ReceivedConversationView: ({ view }) => {
-      const snapshot = conversationSnapshot(root, transcriptFor(model.sessionId).merge(view));
+      const snapshot = conversationSnapshot(
+        root,
+        transcriptStoreFor(model.sessionId).merge(root, view),
+      );
       const signature = workspaceSignatureOf(snapshot);
       const changed = signature !== model.workspaceSignature;
       const loadWorkspace = changed && model.workspaceStatus !== "loading";
@@ -72,6 +75,19 @@ export const update = (model: Model, message: Message): Return =>
         commands: loadWorkspace ? [LoadWorkspace({ sessionId: model.sessionId })] : [],
       };
     },
+    RequestedEarlier: () => ({
+      model,
+      commands: [LoadEarlier({ sessionId: model.sessionId })],
+    }),
+    LoadedEarlier: ({ transcript }) => ({
+      model: {
+        ...model,
+        // History does not change the workspace, so the signature stays put and
+        // the Files panel is not refetched.
+        snapshot: conversationSnapshot(root, transcript as TranscriptView),
+      },
+    }),
+    FailedEarlier: ({ reason }) => ({ model: { ...model, error: reason } }),
     WatchFailed: ({ reason }) => ({ model: { ...model, error: reason } }),
     WatchEnded: ({ reason }) => ({
       model: { ...model, status: "failed", error: reason },

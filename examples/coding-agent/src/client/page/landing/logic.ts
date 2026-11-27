@@ -5,6 +5,7 @@ import { Command, type Update } from "foldkit";
 import type { Document, HtmlBuilder } from "foldkit/html";
 import { defineMessageUnion } from "foldkit/message";
 import * as Navigation from "foldkit/navigation";
+import { routes } from "../../../routes.ts";
 
 // MODEL
 
@@ -33,7 +34,7 @@ export const CreateSession = Command.define("CreateSession", {
   messages: [Message],
   execute: Effect.gen(function* () {
     const response = yield* Effect.tryPromise({
-      try: () => fetch("/api/sessions", { method: "POST" }),
+      try: () => fetch(routes.collectionPath, { method: "POST" }),
       catch: (error) => new Error(error instanceof Error ? error.message : "Network failure"),
     }).pipe(Effect.catch((error) => Effect.succeed(error)));
 

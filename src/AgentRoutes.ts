@@ -17,6 +17,12 @@ export interface AgentRouteOptions {
 
 /** One app's session URLs, and the request-to-session rule. */
 export interface AgentRoutes {
+  /** The collection a new session is POSTed to: the trimmed prefix. */
+  readonly collectionPath: string;
+  /** The object-local Api route. */
+  readonly apiPath: string;
+  /** The object-local live route. */
+  readonly livePath: string;
   readonly page: (sessionId: string) => string;
   readonly path: (sessionId: string) => string;
   readonly api: (sessionId: string) => string;
@@ -27,6 +33,14 @@ export interface AgentRoutes {
   readonly sessionOf: (request: HttpServerRequest.HttpServerRequest) => Option.Option<string>;
   /** The session a request names, or `""` when it names none. */
   readonly conversationOf: (request: HttpServerRequest.HttpServerRequest) => string;
+  /**
+   * The object-local route a request names: the remainder after its session
+   * segment, beginning with `/` and still percent-encoded. `None` outside the
+   * prefix, or when the remainder is empty.
+   */
+  readonly objectPathOf: (request: HttpServerRequest.HttpServerRequest) => Option.Option<string>;
+  /** The decoded session a page path names under `pagePrefix`, when it names exactly one. */
+  readonly pageSessionOf: (pathname: string) => Option.Option<string>;
 }
 
 const trim = (path: string): string =>
@@ -45,7 +59,8 @@ const decode = (value: string): Option.Option<string> => {
  *
  * `api`/`live` are the public URLs a browser dials; `path` is the session's
  * prefix; `app` adds an app-owned object route. `sessionOf` is the Worker's
- * one parse, and `conversationOf` is the callback `AgentApi.serve` expects.
+ * one parse, `objectPathOf` is the object-local route it forwards, and
+ * `conversationOf` is the callback `AgentApi.serve` expects.
  */
 export const agentRoutes = (options: AgentRouteOptions): AgentRoutes => {
   const prefix = trim(options.prefix);
@@ -54,13 +69,14 @@ export const agentRoutes = (options: AgentRouteOptions): AgentRoutes => {
   const livePath = options.livePath ?? "/api/agent/live";
   const prefixSegments = Arr.filter(Str.split("/")(prefix), (segment) => segment.length > 0);
 
-  const path = (sessionId: string): string => `${prefix}/${encodeURIComponent(sessionId)}`;
+  const pagePrefixSegments =
+    pagePrefix === undefined
+      ? undefined
+      : Arr.filter(Str.split("/")(pagePrefix), (segment) => segment.length > 0);
 
-  const sessionOf = (request: HttpServerRequest.HttpServerRequest): Option.Option<string> => {
-    const segments = Arr.filter(
-      Str.split("/")(new URL(request.url, "http://worker").pathname),
-      (segment) => segment.length > 0,
-    );
+  /** The pathname's segments once the API prefix matches, so callers can index the session. */
+  const segmentsUnderPrefix = (pathname: string): Option.Option<Array<string>> => {
+    const segments = Arr.filter(Str.split("/")(pathname), (segment) => segment.length > 0);
 
     if (segments.length <= prefixSegments.length) return Option.none();
 
@@ -68,10 +84,47 @@ export const agentRoutes = (options: AgentRouteOptions): AgentRoutes => {
       return Option.none();
     }
 
-    return Option.flatMap(Option.fromNullishOr(segments[prefixSegments.length]), decode);
+    return Option.some(segments);
+  };
+
+  const path = (sessionId: string): string => `${prefix}/${encodeURIComponent(sessionId)}`;
+
+  const sessionOf = (request: HttpServerRequest.HttpServerRequest): Option.Option<string> =>
+    Option.flatMap(
+      segmentsUnderPrefix(new URL(request.url, "http://worker").pathname),
+      (segments) => Option.flatMap(Option.fromNullishOr(segments[prefixSegments.length]), decode),
+    );
+
+  const objectPathOf = (request: HttpServerRequest.HttpServerRequest): Option.Option<string> =>
+    Option.flatMap(
+      segmentsUnderPrefix(new URL(request.url, "http://worker").pathname),
+      (segments) => {
+        const remainder = Arr.drop(segments, prefixSegments.length + 1);
+
+        return remainder.length === 0
+          ? Option.none()
+          : Option.some(trim(`/${Arr.join(remainder, "/")}`));
+      },
+    );
+
+  const pageSessionOf = (pathname: string): Option.Option<string> => {
+    if (pagePrefixSegments === undefined) return Option.none();
+
+    const segments = Arr.filter(Str.split("/")(pathname), (segment) => segment.length > 0);
+
+    if (segments.length !== pagePrefixSegments.length + 1) return Option.none();
+
+    if (!Arr.every(pagePrefixSegments, (segment, index) => segments[index] === segment)) {
+      return Option.none();
+    }
+
+    return Option.flatMap(Option.fromNullishOr(segments[pagePrefixSegments.length]), decode);
   };
 
   return {
+    collectionPath: prefix,
+    apiPath,
+    livePath,
     page: (sessionId) =>
       pagePrefix === undefined ? path(sessionId) : `${pagePrefix}/${encodeURIComponent(sessionId)}`,
     path,
@@ -80,5 +133,7 @@ export const agentRoutes = (options: AgentRouteOptions): AgentRoutes => {
     app: (sessionId, route) => `${path(sessionId)}${route}`,
     sessionOf,
     conversationOf: (request) => Option.getOrElse(sessionOf(request), () => ""),
+    objectPathOf,
+    pageSessionOf,
   };
 };

@@ -39,8 +39,9 @@ wrapper adds a typed failure or a durable guarantee.
 **Conversation**
 
 One durable transcript inside a Harness, identified by `ConversationId`. A host
-opens `root`; `createConversation` and `forkConversation` add children. One host
-serves one conversation by construction.
+opens `root`; `createConversation` and `forkConversation` add children to the
+same Harness. The host's _root_ conversation is the one its platform instance
+names, so a second tenant is a second host.
 
 **Submission**
 

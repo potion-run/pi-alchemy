@@ -1,4 +1,4 @@
-import type { ConversationView } from "@earendil-works/pi-durable";
+import type { ConversationView, TranscriptView } from "@earendil-works/pi-durable";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { describe, expect, it } from "vitest";
 import { init } from "../src/client/page/session/init.ts";
@@ -99,6 +99,40 @@ describe("foldkit session update", () => {
         },
       },
     });
+  });
+
+  it("asks for the earlier transcript and merges the page it returns", () => {
+    const asked = update(ready(), Message.RequestedEarlier());
+
+    expect(asked.commands?.[0]).toMatchObject({
+      name: "LoadEarlier",
+      args: { sessionId: "session-1" },
+    });
+
+    const transcript = {
+      conversation: { id: ROOT_CONVERSATION_ID },
+      docs: {},
+      items: [
+        { kind: "earlier" },
+        {
+          kind: "entry",
+          entry: {
+            id: 1,
+            conversationId: ROOT_CONVERSATION_ID,
+            kind: "user",
+            model: [{ role: "user", content: "an earlier prompt", timestamp: 0 }],
+          },
+        },
+      ],
+    } as unknown as TranscriptView;
+
+    const loaded = update(asked.model, Message.LoadedEarlier({ transcript }));
+
+    expect(loaded.model.snapshot?.entries.map((entry) => entry.text)).toContain(
+      "an earlier prompt",
+    );
+    expect(loaded.model.snapshot?.earlier).toBe(true);
+    expect(loaded.model.workspaceSignature).toBe(asked.model.workspaceSignature);
   });
 
   it("switches the sidebar without touching the conversation", () => {

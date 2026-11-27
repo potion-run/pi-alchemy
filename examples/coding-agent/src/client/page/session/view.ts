@@ -349,6 +349,18 @@ export const view = (model: Model, h: HtmlBuilder<Message>): Document => ({
                     ),
                   ]
                 : [
+                    ...(model.snapshot.earlier
+                      ? [
+                          h.button(
+                            [
+                              h.Type("button"),
+                              h.Class("text-button"),
+                              h.OnClick(Message.RequestedEarlier()),
+                            ],
+                            ["Load earlier"],
+                          ),
+                        ]
+                      : []),
                     model.snapshot.entries.length === 0
                       ? h.p(
                           [h.Class("empty")],

@@ -6,9 +6,9 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 /**
  * The deployment: one Worker whose init declares the agent's Durable Object.
- * Alchemy derives the class export, the namespace binding, and the SQLite
- * migration, so no `className`, `binding`, migration list, or `env` type
- * appears here.
+ * Alchemy declares the class with SQLite storage in the Worker's `exports` map
+ * and derives the namespace binding, so no `className`, `binding`, migration,
+ * or `env` type appears here.
  */
 // #region worker
 export class ChatWorker extends Cloudflare.Worker<ChatWorker>()(

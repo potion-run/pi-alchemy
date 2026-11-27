@@ -299,6 +299,9 @@ export const makeRealE2B = (options: {
       : Effect.succeed(options.templateId),
   );
 
+  const kill = (sandboxId: string) =>
+    authorize(sandboxes.deleteSandbox({ sandboxID: sandboxId })).pipe(Effect.asVoid);
+
   return {
     client: {
       create: (createOptions?: CreateSandboxOptions) =>
@@ -330,9 +333,9 @@ export const makeRealE2B = (options: {
         ).pipe(
           Effect.map((found) => Array.from(found, (sandbox) => ({ sandboxID: sandbox.sandboxID }))),
         ),
+      kill,
     },
-    kill: (sandboxId: string) =>
-      authorize(sandboxes.deleteSandbox({ sandboxID: sandboxId })).pipe(Effect.asVoid),
+    kill,
     list: (metadata: Readonly<Record<string, string>>) =>
       authorize(
         sandboxes.listSandboxes

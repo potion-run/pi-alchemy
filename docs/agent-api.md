@@ -1,7 +1,8 @@
 # The agent API
 
 The Harness is the source of truth; `AgentApi` is how a frontend reaches it. It
-is an alchemy `Api`: one typed client over any protocol, one server, and
+is a domain-shaped `Api` — the `@alchemy.run/domain` surface reimplemented over
+`effect/rpc`: one typed client over any protocol, one server, and
 middleware in front of both. Commands take a `commandId` for idempotent
 retries, live reads are streams, entries are a paged read, and every failure is
 one typed error.
@@ -11,8 +12,10 @@ one typed error.
 `AgentApi.fetch(agent)` serves one open `AgentHandle` in this process. When the
 conversation is hosted elsewhere, yield the platform namespace and use
 `AgentApi.serve`: the Api and its middleware run in the Worker, and the
-platform module is the only host-specific code. `AgentApi.forward` is the raw
-proxy form when the object itself serves the Api. See
+platform module is the only host-specific code. A multi-session Worker also
+passes `routes` from `agentRoutes`, so the session prefix, the live socket, and
+app-owned object routes are served by the one call. `AgentApi.forward` is the
+raw proxy form when the object itself serves the Api. See
 [Cloudflare: the platform form](./cloudflare.md#the-platform-form).
 
 Authentication is an `RpcMiddleware.Service`, the same way a domain declares

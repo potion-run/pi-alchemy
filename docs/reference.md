@@ -1,6 +1,8 @@
 # Package reference
 
-Every name this package publishes, grouped by what it does. The words are
+Every name this package publishes, grouped by what it does. The tables name
+the values an app calls; [The published types](#the-published-types) indexes
+the types those calls carry. The words are
 defined in [`../GLOSSARY.md`](../GLOSSARY.md); the deployment walk is in
 [`cloudflare.md`](./cloudflare.md), and the published surface in
 [`agent-api.md`](./agent-api.md).
@@ -27,19 +29,19 @@ call, so the wrapper adds a typed failure and nothing else.
 
 ## Hosts
 
-| Export                                   | Platform                                                                                                |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `AgentHost`                              | The service `PiDurable` reads. A host opens storage and owns the one Harness.                           |
-| `MemoryHost(options)`                    | In process. `options` adds `now`, `setTimer`, and `readOnly`.                                           |
-| `CloudflareHost(state)` `/Cloudflare`    | The Durable Object that owns the conversation, over its SQLite.                                         |
-| `CloudflareAlarm(state, definition)`     | That host's single alarm, armed from `onWake`.                                                          |
-| `CloudflareAgentSession(state, config)`  | `CloudflareHost` plus `PiDurable` plus the alarm, as one scoped effect.                                 |
-| `RivetHost` `/Rivet`                     | A Rivet actor, over its `DurableObjectState`.                                                           |
-| `RivetAgentSession(definition)` `/Rivet` | The session and its alarm for an actor.                                                                 |
-| `RivetAlarm(definition)` `/Rivet`        | The actor's single alarm, armed from `onWake`.                                                          |
-| `AgentHostPlatform`                      | What a custom host supplies to the shared kernel: storage, alarm, reset, and the test-only `failpoint`. |
-| `HostFailpointLocations`                 | The named seam steps where a test can defect.                                                           |
-| `HostConformance.hostConformance()`      | The host contract as runner-independent cases.                                                          |
+| Export                                                | Platform                                                                                                |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `AgentHost`                                           | The service `PiDurable` reads. A host opens storage and owns the one Harness.                           |
+| `MemoryHost(options)`                                 | In process. `options` adds `now`, `setTimer`, and `readOnly`.                                           |
+| `CloudflareHost(state)` `/Cloudflare`                 | The Durable Object that owns the conversation, over its SQLite.                                         |
+| `CloudflareAlarm(state, definition)` `/Cloudflare`    | That host's single alarm, armed from `onWake`.                                                          |
+| `CloudflareAgentSession(state, config)` `/Cloudflare` | `CloudflareHost` plus `PiDurable` plus the alarm, as one scoped effect.                                 |
+| `RivetHost` `/Rivet`                                  | A Rivet actor, over its `DurableObjectState`.                                                           |
+| `RivetAgentSession(definition)` `/Rivet`              | The session and its alarm for an actor.                                                                 |
+| `RivetAlarm(definition)` `/Rivet`                     | The actor's single alarm, armed from `onWake`.                                                          |
+| `AgentHostPlatform`                                   | What a custom host supplies to the shared kernel: storage, alarm, reset, and the test-only `failpoint`. |
+| `HostFailpointLocations`                              | The named seam steps where a test can defect.                                                           |
+| `HostConformance.hostConformance()`                   | The host contract as runner-independent cases.                                                          |
 
 `MemoryHost`, `CloudflareHost`, and `RivetHost` all pass the same conformance
 suite. A custom host supplies `AgentHostPlatform` and `AgentLiveSockets` to
@@ -47,28 +49,28 @@ suite. A custom host supplies `AgentHostPlatform` and `AgentLiveSockets` to
 
 ## The shared object core
 
-| Export                                     | What it does                                                                                                                     |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `AgentSession` / `agentSession`            | One session per platform instance, its single alarm, and the conversation's `environment` as `Option<ExecutionEnv>`.             |
-| `agentObject`                              | The Durable Object handlers: the published Api, the live route, and the failed-Harness policy.                                   |
-| `hibernatingAgentLive`                     | The live transport. Keeps a schema-versioned attachment and rebuilds its sockets from `all()`.                                   |
-| `AgentLiveSockets`                         | What a host supplies to that transport: `accept`, `all`, and `attachments`.                                                      |
-| `MemoryAgentObject` / `memoryAgentSockets` | The same ceremony over `MemoryHost` and fake sockets, so `fetch`, `api`, `live`, and the failed-Harness policy are normal tests. |
+| Export                                     | What it does                                                                                                                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentSession` / `agentSession`            | One session per platform instance, its single alarm, and the conversation's `environment` as `Option<ExecutionEnv>`.                        |
+| `agentObject`                              | The Durable Object handlers: the published Api, the live route, and the failed-Harness policy.                                              |
+| `hibernatingAgentLive`                     | The live transport. Keeps a schema-versioned attachment and rebuilds its sockets from `all()`.                                              |
+| `AgentLiveSockets`                         | What a host supplies to that transport: `accept`, `all`, `waitUntil`, and an optional heartbeat/abort. The attachment lives on each socket. |
+| `MemoryAgentObject` / `memoryAgentSockets` | The same ceremony over `MemoryHost` and fake sockets, so `fetch`, `api`, `live`, and the failed-Harness policy are normal tests.            |
 
 ## Platforms
 
-| Export                                                                      | What it does                                                                                                                                             |
-| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AgentConversationNamespace` / `AgentConversationStub`                      | The neutral namespace a Worker routes through: `getByName(name, options)` returns one conversation's `fetch`, `fetcher`, `client`, `root`, and `remote`. |
-| `AgentConversationGetOptions` / `AgentConversationLocationHint`             | A platform's placement hint for a new conversation object, mirroring a Durable Object's `locationHint`.                                                  |
-| `AgentConversations` / `AgentConversations.layer(namespace)`                | The same namespace as a service, for an app that provides the platform as a Layer.                                                                       |
-| `agentRootConversation(client)`                                             | Resolve a stub's root conversation through `Conversations.list`; every platform stub uses it.                                                            |
-| `agentRoutes(options)` / `AgentRoutes`                                      | One public session URL shape: `page`, `path`, `api`, `live`, `app`, `sessionOf`, and `conversationOf`.                                                   |
-| `MemoryAgentPlatform(definition, options)`                                  | Host one conversation over `MemoryHost`; the same Worker handler runs in a test.                                                                         |
-| `CloudflareAgentPlatform(definition, options)` `/CloudflareAgent`           | Declare the Durable Object class in the Worker init and yield the conversation namespace.                                                                |
-| `cloudflareAgentConversations(namespace)` `/CloudflareAgent`                | Adapt a declared `CloudflareAgent` binding to the neutral namespace.                                                                                     |
-| `cloudflareAgentObjectConversations(namespace, options)` `/CloudflareAgent` | Adapt an app-owned `Cloudflare.DurableObject<Session>` binding's flat remote methods.                                                                    |
-| `RivetAgentPlatform(actor, actorLive, options)` `/RivetAgentWorker`         | Build the actor class and its `.make` Layer, then yield the gateway namespace. `actorLive` is the `handler` the pool loads.                              |
+| Export                                                                      | What it does                                                                                                                                                                     |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentConversationNamespace` / `AgentConversationStub`                      | The neutral namespace a Worker routes through: `getByName(name, options)` returns one conversation's `fetch`, `fetcher`, `client`, `root`, and `remote`.                         |
+| `AgentConversationGetOptions` / `AgentConversationLocationHint`             | A platform's placement hint for a new conversation object, mirroring a Durable Object's `locationHint`.                                                                          |
+| `AgentConversations` / `AgentConversations.layer(namespace)`                | The same namespace as a service, for an app that provides the platform as a Layer.                                                                                               |
+| `agentRootConversation(client)`                                             | Resolve a stub's root conversation through `Conversations.list`; every platform stub uses it.                                                                                    |
+| `agentRoutes(options)` / `AgentRoutes`                                      | One public session URL shape: `page`, `path`, `api`, `live`, `app`, `collectionPath`, `apiPath`, `livePath`, `sessionOf`, `objectPathOf`, `pageSessionOf`, and `conversationOf`. |
+| `MemoryAgentPlatform(definition, options)`                                  | Host one conversation over `MemoryHost`; the same Worker handler runs in a test.                                                                                                 |
+| `CloudflareAgentPlatform(definition, options)` `/CloudflareAgent`           | Declare the Durable Object class in the Worker init and yield the conversation namespace.                                                                                        |
+| `cloudflareAgentConversations(namespace)` `/CloudflareAgent`                | Adapt a declared `CloudflareAgent` binding to the neutral namespace.                                                                                                             |
+| `cloudflareAgentObjectConversations(namespace, options)` `/CloudflareAgent` | Adapt an app-owned `Cloudflare.DurableObject<Session>` binding's flat remote methods.                                                                                            |
+| `RivetAgentPlatform(actor, actorLive, options)` `/RivetAgentWorker`         | Build the actor's live Layer in the init scope and yield the tag's gateway namespace; `actorLive` is that Layer.                                                                 |
 
 `CloudflareAgentPlatform` and `RivetAgentPlatform` are the two halves of the
 platform swap. Both return an `Effect` of the same neutral namespace, so the
@@ -80,16 +82,16 @@ raw forward form still needs the object's `api`. The stack still chooses the pro
 
 ## Deploying on Cloudflare
 
-| Export                                                                | What it does                                                                                                              |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `CloudflareAgent(definition, options)` `/CloudflareAgent`             | Declares the class, the binding, and the migration inside a `Cloudflare.Worker` init. Returns the conversation namespace. |
-| `agentDurableObject(definition, options)` `/CloudflareAgent`          | The `.make` body for a `Cloudflare.DurableObject` tag another Worker binds.                                               |
-| `CloudflareAgentBinding` `/CloudflareAgent`                           | `getByName`, `get`, `idFromName`, `jurisdiction`, and `locationHint`.                                                     |
-| `CloudflareAgentStub` `/CloudflareAgent`                              | `fetcher` for any `AgentApiClass`, `client` for the default Api, and `root` for the root conversation.                    |
-| `CloudflareAgentObject(definition, options)` `/CloudflareAgentObject` | The class factory for an app that owns its Durable Object class.                                                          |
-| `cloudflareAgentFetcher` / `cloudflareAgentStub` `/CloudflareAgent`   | The same typed stub over a `Fetcher` or a namespace.                                                                      |
+| Export                                                                | What it does                                                                                                         |
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `CloudflareAgent(definition, options)` `/CloudflareAgent`             | Declares the Durable Object class and its namespace binding in a `Cloudflare.Worker` init; yields the typed binding. |
+| `agentDurableObject(definition, options)` `/CloudflareAgent`          | The `.make` body for a `Cloudflare.DurableObject` tag another Worker binds.                                          |
+| `CloudflareAgentBinding` `/CloudflareAgent`                           | `getByName(name, { locationHint })`, `get`, `idFromName`, `idFromString`, `newUniqueId`, `jurisdiction`.             |
+| `CloudflareAgentStub` `/CloudflareAgent`                              | `fetcher` for any `AgentApiClass`, `client` for the default Api, and `root` for the root conversation.               |
+| `CloudflareAgentObject(definition, options)` `/CloudflareAgentObject` | The class factory for an app that owns its Durable Object class.                                                     |
+| `cloudflareAgentFetcher` / `cloudflareAgentStub` `/CloudflareAgent`   | The same typed stub over a `Fetcher` or a namespace.                                                                 |
 
-The app writes no `main`, `className`, `binding`, migration list,
+The app writes no `main`, `className`, `binding`, storage setting,
 `compatibility` block, or `env` type in the declaration form. See
 [`cloudflare.md`](./cloudflare.md) for the three forms and when to use each.
 
@@ -117,40 +119,43 @@ typed `AgentToolkitError` at construction.
 
 ## Sandboxes
 
-| Export             | What it does                                                                       |
-| ------------------ | ---------------------------------------------------------------------------------- |
-| `envOf` `/E2B`     | The conversation's files and shell on one E2B sandbox, paused and resumed with it. |
-| `envOf` `/Daytona` | The same on Daytona.                                                               |
+| Export             | What it does                                                                                                                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `envOf` `/E2B`     | The conversation's files and shell on one E2B sandbox; a paused sandbox is resumed. Pass `create.autoPause` to pause it instead of killing it. The result also carries `sandboxOf(conversationId)` and `kill(conversationId)`. |
+| `envOf` `/Daytona` | The same on Daytona, with the same `sandboxOf` and `kill`.                                                                                                                                                                     |
 
 Both return a pi-durable `ExecutionEnv` and keep one sandbox per conversation.
-See [`sandboxes.md`](./sandboxes.md) for the definition `env`, the lifecycle, and
+The returned value is also callable with `sandboxOf(conversationId)` (the
+sandbox id plus a kill effect) and `kill(conversationId)`, so an app route can
+purge a workspace without reaching around the adapter. See
+[`sandboxes.md`](./sandboxes.md) for the definition `env`, the lifecycle, and
 the provider swap.
 
 ## The published language
 
-| Export                                                                  | What it does                                                                                                                                     |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `AgentApi`                                                              | The conversation's Api: `Submit`, `Submission.status`, `Submission.wait`, `Agent.get`, `Conversation.configure`, the watches, and paged entries. |
-| `AgentApi.make(name, options)`                                          | A named Api, optionally publishing another group on the same surface.                                                                            |
-| `AgentApi.subset({ expose })`                                           | A narrower surface. An unknown tag fails at construction with `AgentApiConfigError`.                                                             |
-| `AgentApi.fetch(agent, options)`                                        | The same Api as an `HttpEffect`, for a host that answers requests in process. Takes an `AgentHandle` or an `AgentRemote`.                        |
-| `AgentApi.serve(namespace, options)`                                    | Serve the Api and its middleware in the Worker over the stub's flat remote RPC surface; live upgrades forward to the object.                     |
-| `AgentApi.forward(namespace, options)`                                  | The raw proxy form: forward the whole request to the object that serves the Api.                                                                 |
-| `AgentForwardOptions`                                                   | `conversationOf` and optional `pathOf`: the one public-route translation the Worker owns.                                                        |
-| `AgentServeOptions`                                                     | `AgentApi.serve`'s options: the Api's path/group/middleware, `conversationOf`, and an optional live `authorizeUpgrade`.                          |
-| `AgentRemote` / `agentRemoteOf(handle)` / `agentRemoteOfClient(client)` | The server-side operation set: the Harness-backed implementation and the platform-client implementation.                                         |
-| `AgentApiSubject`                                                       | An `AgentHandle` or an `AgentRemote`; every Api server accepts either.                                                                           |
-| `agentApiHandler(agent, options)`                                       | The `{ handler, dispose }` pair a Worker's async `fetch` needs. Takes an `AgentHandle` or an `AgentRemote`.                                      |
-| `AgentApi.clientHttp`                                                   | A typed client over a URL.                                                                                                                       |
-| `AgentApi.clientFetcher`                                                | A typed client over a `Fetcher`, with no URL and no CORS.                                                                                        |
-| `AgentApi.clientInProcess`                                              | A typed client that writes straight into an in-process server.                                                                                   |
-| `agentProtocolHttp` / `agentProtocolFetcher` / `agentProtocolInProcess` | The protocol an atoms client is built on.                                                                                                        |
-| `agentHybridClient(http, live)`                                         | One client: one-shot calls over HTTP, live reads over the socket. A custom Api passes its extra stream tags.                                     |
-| `makeAgentChat(api, protocol)`                                          | The high-level atoms client: folded live views and typed write atoms.                                                                            |
-| `makeAgentAtoms(api, protocol)`                                         | The lower-level tag surface, so React can read it without this package depending on React.                                                       |
-| `resumableConversation`                                                 | Reconnects a dropped watch from the newest entry it has seen.                                                                                    |
-| `makeTranscriptStore(loadPage)`                                         | The whole transcript the client has seen, with earlier pages and the gaps a reconnect left.                                                      |
-| `Middleware`                                                            | The `RpcMiddleware` adapter `AgentApi` applies, shaped like a domain's.                                                                          |
+| Export                                                                  | What it does                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `AgentApi`                                                              | The conversation's Api: `Submit`, `Submission.status`, `Submission.wait`, `Agent.get`, `Conversation.configure`, the watches, and paged entries.                                                                                                       |
+| `AgentApi.make(name, options)`                                          | A named Api, optionally publishing another group on the same surface.                                                                                                                                                                                  |
+| `AgentApi.subset({ expose })`                                           | A narrower surface. An unknown tag fails at construction with `AgentApiConfigError`.                                                                                                                                                                   |
+| `AgentApi.fetch(agent, options)`                                        | The same Api as an `HttpEffect`, for a host that answers requests in process. Takes an `AgentHandle` or an `AgentRemote`.                                                                                                                              |
+| `AgentApi.serve(namespace, options)`                                    | Serve the Api and its middleware in the Worker over the stub's flat remote RPC surface; live upgrades forward. With `routes`, it also owns the session URL shape: 404 outside the prefix, the Api route, the live socket, and app-owned object routes. |
+| `AgentApi.forward(namespace, options)`                                  | The raw proxy form: forward the whole request to the object that serves the Api.                                                                                                                                                                       |
+| `AgentForwardOptions`                                                   | `conversationOf` and optional `pathOf`: the one public-route translation the Worker owns.                                                                                                                                                              |
+| `AgentServeOptions`                                                     | `AgentApi.serve`'s options: the Api's path/group/middleware, `conversationOf` or `routes`, and an optional live `authorizeUpgrade`/`forward`.                                                                                                          |
+| `AgentRemote` / `agentRemoteOf(handle)` / `agentRemoteOfClient(client)` | The server-side operation set: the Harness-backed implementation and the platform-client implementation.                                                                                                                                               |
+| `AgentApiSubject`                                                       | An `AgentHandle` or an `AgentRemote`; every Api server accepts either.                                                                                                                                                                                 |
+| `agentApiHandler(agent, options)`                                       | The `{ handler, dispose }` pair a Worker's async `fetch` needs. Takes an `AgentHandle` or an `AgentRemote`.                                                                                                                                            |
+| `AgentApi.clientHttp`                                                   | A typed client over a URL.                                                                                                                                                                                                                             |
+| `AgentApi.clientFetcher`                                                | A typed client over a `Fetcher`, with no URL and no CORS.                                                                                                                                                                                              |
+| `AgentApi.clientInProcess`                                              | A typed client that writes straight into an in-process server.                                                                                                                                                                                         |
+| `agentProtocolHttp` / `agentProtocolFetcher` / `agentProtocolInProcess` | The protocol an atoms client is built on.                                                                                                                                                                                                              |
+| `agentHybridClient(http, live)`                                         | One client: one-shot calls over HTTP, live reads over the socket. A custom Api passes its extra stream tags.                                                                                                                                           |
+| `makeAgentChat(api, protocol)`                                          | The high-level atoms client: folded live views and typed write atoms.                                                                                                                                                                                  |
+| `makeAgentAtoms(api, protocol)`                                         | The lower-level tag surface, so React can read it without this package depending on React.                                                                                                                                                             |
+| `resumableConversation`                                                 | Reconnects a dropped watch from the newest entry it has seen.                                                                                                                                                                                          |
+| `makeTranscriptStore(loadPage)`                                         | The whole transcript the client has seen, with earlier pages and the gaps a reconnect left.                                                                                                                                                            |
+| `Middleware`                                                            | The `RpcMiddleware` adapter `AgentApi` applies, shaped like a domain's.                                                                                                                                                                                |
 
 `/AgentWebSocket` carries the live transport: `agentWebSocketClient`,
 `agentSocketUrl`, `agentWebSocketHandler`, `agentWebSocketRoute`, and
@@ -183,6 +188,25 @@ and the fix. The barrel exports `AgentApiConfigError`, `AgentHostConflict`,
 `SandboxEnvError`, plus the `AgentError` union and the client-facing
 `AgentFailure` and `AgentReadFailure`.
 
+## The published types
+
+These are exported so an app can annotate a boundary (a payload, a client, a
+handler) without importing an internal module. They are grouped by the area that
+owns them, not by the module they happen to live in.
+
+| Group                           | Names                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Definitions and handles         | `AgentDefinition`, `AgentDefinitionRef`, `AgentConfig`, `PiDurableInput`, `PiDurableOptions`, `UserInput`, `RunningAgent`                                                                                                                                                                                                                                      |
+| Hosts                           | `AgentHostService`, `AgentHostKind`, `AgentHostAlarm`, `AgentHostErrors`, `MemoryHostOptions`, `HostFailpointHandler`                                                                                                                                                                                                                                          |
+| Api failures and caller options | `AgentApiError`, `AgentApiDescriptions`, `AgentApiTag`, `AgentClientFailure`, `MiddlewareErrors`, `AgentCallOptions`, `AgentSubmitOptions`, `ResumableConversationOptions`, `AgentApiMakeOptions`, `AgentApiSubsetOptions`, `AgentApiServed`, `AgentOneShotTag`, `AgentOneShotTags`, `ClientKey`, `AgentClient`, `AgentRemoteRpc`, `FetcherLike`, `WebHandler` |
+| Api payloads                    | `SubmitPayload`, `SubmissionPayload`, `EntriesPayload`, `CreateConversationPayload`, `ForkConversationPayload`, `ConfigureConversationPayload`, `GetAgentPayload`, `ConversationWatchPayload`, `EntriesQueryFields`, `ConfigureConversationFields`                                                                                                             |
+| Api server helpers              | `agentApiFetch`, `agentApiServe`, `agentApiForward`, `agentApiLayer`, `makeAgentApi`, `agentRemoteOfRpc`, `remoteHandlersOf`, `isAgentOneShotTag`                                                                                                                                                                                                              |
+| Atoms, chat, and Foldkit        | `AgentAtomsOptions`, `AgentChatOptions`, `AgentChatConversation`, `AgentChatSubmitInput`, `AgentChatCreateConversationInput`, `AgentChatForkConversationInput`, `AgentChatConfigureConversationInput`                                                                                                                                                          |
+| Object and live transport       | `AgentObjectOptions`, `AgentObjectCore`, `AgentObjectError`, `AgentObjectFetch`, `AgentObjectRuntime`, `HibernatingAgentLive`, `HibernatingAgentLiveOptions`, `MemoryAgentObjectOptions`, `MemoryAgentSocketHandlers`, `MemoryAgentSocketPair`, `MemoryAgentSockets`                                                                                           |
+| Wire schemas                    | `Accepted`, `AgentInfo`, `SubmissionSnapshot`, `ConversationFrame`, `ConversationListFrame`, `ConversationViewSchema`                                                                                                                                                                                                                                          |
+| Routing                         | `AgentRouteOptions`                                                                                                                                                                                                                                                                                                                                            |
+| Telemetry, transcript, models   | `AgentTelemetryOptions`, `PageLoader`, `TranscriptGap`, `ModelSecret`, `ModelLockOptions`, `ModelsFromSecrets`                                                                                                                                                                                                                                                 |
+
 ## Tests
 
 `AgentStory.make(definition)` then `AgentStory.given`, `when`, `replied`,
@@ -199,14 +223,16 @@ a committed entry without coupling a test to the model. `MemoryAgentObject`,
 
 The root carries no optional peer. Install the peer for a subpath you use.
 
-| Subpath                                            | Peer                                    |
-| -------------------------------------------------- | --------------------------------------- |
-| `/CloudflareAgent`, `/CloudflareAgentLive`         | `@alchemy.run/cloudflare`               |
-| `/CloudflareAgentObject`                           | `@alchemy.run/cloudflare` and `alchemy` |
-| `/Rivet`, `/RivetAgentObject`, `/RivetAgentWorker` | `@alchemy.run/rivet`                    |
-| `/E2B`                                             | `@alchemy.run/e2b` and `alchemy`        |
-| `/Daytona`                                         | `@alchemy.run/daytona`                  |
-| `/AgentFoldkit`                                    | `foldkit`                               |
+| Subpath                                  | Peer                               |
+| ---------------------------------------- | ---------------------------------- |
+| `/CloudflareAgent`                       | `@alchemy.run/cloudflare`          |
+| `/CloudflareAgentLive`                   | `alchemy`                          |
+| `/CloudflareAgentObject`                 | `alchemy`                          |
+| `/Rivet`                                 | `@alchemy.run/rivet`               |
+| `/RivetAgentObject`, `/RivetAgentWorker` | `@alchemy.run/rivet` and `alchemy` |
+| `/E2B`                                   | `@alchemy.run/e2b` and `alchemy`   |
+| `/Daytona`                               | `@alchemy.run/daytona`             |
+| `/AgentFoldkit`                          | `foldkit`                          |
 
 `/Cloudflare` types the object's state structurally, so it needs no peer.
 
@@ -227,8 +253,10 @@ An agent is another client of the published language, not a second backend.
 - One definition, one host. A host opens one Harness, and its registry and
   settings are Harness-wide, so a second, different definition fails with
   `AgentHostConflict`. Give it another host, object, or actor.
-- One host, one conversation, one alarm owner. A Durable Object that hosts a
-  domain model through `makeCallback` must not also host the agent.
+- One host, one root conversation, one alarm owner. Conversations created
+  through `createConversation` or `forkConversation` live in that same Harness;
+  a Durable Object that hosts a domain model through `makeCallback` must not
+  also host the agent.
 - Keep composition platform-free: the definition holds models, registry,
   extensions, and prompt sections; one file owns the host and the alarm; the web
   imports `AgentApi`, never the Harness.

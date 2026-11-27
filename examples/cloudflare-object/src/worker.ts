@@ -6,9 +6,9 @@ import { AssistantPlatform } from "./platform.ts";
 
 /**
  * The whole deployment in one alchemy `Worker`. The platform module declares
- * the Durable Object class inline, so alchemy derives the class export, the
- * namespace binding, and the SQLite migration — there is no `className`,
- * `binding`, `main` binding map, migration list, or `env` type.
+ * the Durable Object class inline, so alchemy declares it with SQLite storage in
+ * the Worker's `exports` map and derives the namespace binding — there is no
+ * `className`, `binding`, `main` binding map, migration list, or `env` type.
  *
  * The OpenAI key is read with `Config` in the same init. Alchemy binds it as a
  * Worker secret while it plans and re-reads it from the object's environment at

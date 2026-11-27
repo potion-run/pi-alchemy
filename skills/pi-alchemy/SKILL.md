@@ -230,6 +230,8 @@ An agent can be another agent's tool through the same surface: `Registry.fromRpc
 Pass the caller's authorization context with the submission, not from the process:
 
 ```ts
+import * as DomainAi from "@alchemy.run/domain/Ai";
+
 const { toolkit, layer } = DomainAi.toToolkit(CustomerApi, {
   expose: ["TransferMoney", "AccountSummary.get"],
   headers: Effect.map(CurrentSession, (session) => ({ authorization: `Bearer ${session.token}` })),
@@ -243,7 +245,7 @@ An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so
 - `Agent.define("Assistant", { ... })` is platform-free: models, registry, extensions, prompt sections. It imports pi-durable and effect, not Cloudflare.
 - One definition, one host. Give a second definition its own host context, Durable Object, or actor; do not merge two `AgentHost` layers in one context.
 - `AgentApi.api.ts` publishes the surface. The web imports this, never the Harness.
-- The platform module owns the host: `CloudflareAgentPlatform` on Cloudflare, `RivetAgentPlatform` on Rivet, `MemoryAgentPlatform` in tests. It returns the conversation namespace; the Worker serves with `AgentApi.serve` and never names the class, binding, pool, or migration.
+- The platform module owns the host: `CloudflareAgentPlatform` on Cloudflare, `RivetAgentPlatform` on Rivet, `MemoryAgentPlatform` in tests. It returns the conversation namespace; the Worker serves with `AgentApi.serve` and never names the class, binding, storage setting, or pool.
 - `Session.ts` owns an app-owned object surface: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm. Prefer the platform form unless the app needs its own Durable Object class.
 - `web/Agent.ts` owns the client: `makeAgentChat` for live views and writes
   (or `makeAgentAtoms`/`ChatApi.clientHttp` for the lower-level tag form), a
@@ -350,7 +352,7 @@ export default Alchemy.Stack(
 );
 ```
 
-No `className`, `binding`, migration, compatibility setting, or `env` type appears: the declaration names the Durable Object class after the definition, alchemy derives the SQLite migration from it, and `Models.fromConfig` binds each `Config` key as a Worker secret while the stack plans. The object id is the conversation id, so the app names the conversation and the host opens `root`. The model lock runs at plan time; there is no opt-out to forget. A Worker may yield several `CloudflareAgent` declarations (one conversation namespace each); they share the Worker's one migration.
+No `className`, `binding`, migration, compatibility setting, or `env` type appears: the declaration names the Durable Object class after the definition, alchemy declares it with SQLite storage in the Worker's `exports` map, and `Models.fromConfig` binds each `Config` key as a Worker secret while the stack plans. The object id is the conversation id, so the app names the conversation and the host opens `root`. The model lock runs at plan time; there is no opt-out to forget. A Worker may yield several `CloudflareAgent` declarations (one conversation namespace each); each class is declared in the same `exports` map.
 
 When another Worker must bind the agent by identity, declare a tag and build it with `agentDurableObject`. This is alchemy's cross-script Durable Object pattern: the host publishes the tag in `Deps`, a consumer calls `.from(Host)`, and no `env` namespace or `InferEnv` is written:
 

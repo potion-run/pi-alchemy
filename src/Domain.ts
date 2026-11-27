@@ -299,9 +299,10 @@ export type RpcFlat<Rpcs extends Rpc.Any = Rpc.Any> = (
  * An RPC group plus a client for it, rather than a toolkit.
  *
  * Use this when the agent runs in its own process and the domain (or another
- * Api) is reached over the network: `DomainAi.toToolkit` calls its Api with
- * `clientInProcess`, which needs the hosted model in the same process. A flat
- * client from `RpcClient.make(group, { flatten: true })` works from anywhere.
+ * Api) is reached over the network: `Registry.fromToolkit` builds a toolkit's
+ * handlers in the agent's process, so the domain's hosted service must live
+ * there too. A flat client from `RpcClient.make(group, { flatten: true })`
+ * works from anywhere.
  *
  * `expose` names the RPC tags to publish; nothing is exposed unless listed, so
  * a call the Api later adds never reaches an agent by accident.

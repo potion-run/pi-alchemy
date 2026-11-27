@@ -37,9 +37,9 @@ session, and keeps one object per conversation.
 
 - `CloudflareAgentPlatform(Agent.define(...), { api, live })` is the platform:
   it declares the Durable Object class inside the Worker's init, and alchemy
-  derives the class export, the namespace binding, and the SQLite migration
-  from that one call. The app writes no `className`, `binding`, `main`
-  binding map, migration list, `compatibility` block, or `env` type.
+  declares the class with SQLite storage in the Worker's `exports` map and
+  derives the namespace binding from that one call. The app writes no
+  `className`, `binding`, storage setting, `compatibility` block, or `env` type.
 - `AgentApi.serve(conversations, { conversationOf, path })` is the Worker surface:
   the Api and its middleware run in the Worker, over a neutral namespace from
   the platform, not an `env` binding. The same handler runs with

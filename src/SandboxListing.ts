@@ -186,7 +186,7 @@ const ignoreFileOf = async (
 const linesOf = (content: string): ReadonlyArray<string> =>
   content.replace(/^\ufeff/, "").split(/\r?\n/);
 
-/** The same rules with every polarity flipped, so a `false` verdict names a `!` re-include. */
+/** The same rules with every polarity flipped, so a match here names a `!` re-include. */
 const invertedLines = (lines: ReadonlyArray<string>): ReadonlyArray<string> =>
   lines.flatMap((line) => {
     const text = line.trim();
@@ -276,8 +276,9 @@ const workTreeOf = async (
  * The ignore files a listing obeys, lowest precedence first: `.git/info/exclude`,
  * then each `.gitignore` from the work tree's top down to the walk root's parent.
  * A directory's own `.gitignore` joins the stack when the walk enters it.
- * `undefined` means git ignores nothing here, because no work tree sits above the
- * root: outside one, `.gitignore` files have no effect at any depth.
+ * `undefined` means git ignores nothing here: `gitignore` is off, or no work
+ * tree sits above the root, where `.gitignore` files have no effect at any
+ * depth.
  */
 const scopesOf = async (
   source: SandboxListingSource,

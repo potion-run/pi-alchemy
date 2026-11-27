@@ -120,7 +120,7 @@
     {
       "module": "src/CloudflareAgent.ts",
       "adaptation": "The inline Durable Object declaration: the tag helper, the namespace and stub types (`getByName`, `idFromName`, `jurisdiction`, `locationHint`), and the fetch-based stub.",
-      "review": "Confirm the namespace surface and stub options still match alchemy's `DurableObject` tag, and that a declared agent still yields the class export, binding, and SQLite migration with no hand-written config.",
+      "review": "Confirm the namespace surface and stub options still match alchemy's `DurableObject` tag, and that a declared agent still declares its class with SQLite storage and the namespace binding with no hand-written config.",
       "sources": [
         {
           "package": "@alchemy.run/cloudflare",

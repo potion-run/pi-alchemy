@@ -34,14 +34,15 @@ import { SandboxEnvError } from "./Errors.ts";
 /**
  * The pieces E2B and Daytona genuinely share, so a fix to path arithmetic,
  * argument validation, or spill measurement lands once. Provider semantics —
- * error classification, file kinds, readers, and how a spill is written — stay
+ * error classification, file kinds, and the platform calls themselves — stay
  * in each adapter because the platforms report them differently.
  */
 
 /**
  * How `normalizePath` treats a relative input: `rooted` plants it at `/`
- * (E2B addresses every sandbox path absolutely), `relative` keeps POSIX
- * relativity and leading `..` (Daytona resolves against its own cwd).
+ * (the E2B adapter resolves every path before calling the sandbox), `relative`
+ * keeps POSIX relativity and leading `..` (the Daytona adapter resolves against
+ * the sandbox's own cwd).
  */
 export type PathMode = "relative" | "rooted";
 
@@ -81,7 +82,7 @@ export const dirnameOf = (path: string): string =>
     onSome: (index) => (index === 0 ? "/" : S.slice(0, index)(path)),
   });
 
-/** The last path segment, without normalizing the rest. */
+/** The last segment after normalizing `path` as a rooted sandbox path. */
 export const nameOf = (path: string): string => {
   const normalized = normalizePath(path, "rooted");
 
@@ -226,16 +227,15 @@ export const abortedResult = <A>(
   return failure === undefined ? undefined : err<A, FileError>(failure);
 };
 
-/** The `is_directory` answer a sandbox gives when a file operation is handed a directory. */
+/** The `is_directory` failure a file operation returns when handed a directory. */
 export const directoryError = (operation: string, path: string): Result<never, FileError> =>
   err(
     new FileError("is_directory", `EISDIR: illegal operation on a directory, ${operation}`, path),
   );
 
 /**
- * A command as a shell line or a non-empty argument vector. Both providers run
- * a vector without a shell, so an empty vector is refused before the platform
- * ever sees it.
+ * A command as a shell line or a non-empty argument vector; an empty vector is
+ * refused before the platform ever sees it.
  */
 export const commandOf = (
   command: string | readonly string[],
@@ -612,10 +612,6 @@ export type SandboxRunExit<R = never> = <A, E>(
 ) => Promise<Exit.Exit<A, E>>;
 
 /**
- * Memoize one opened value per conversation. A failed open is forgotten, so a
- * later use retries instead of inheriting the failure.
- */
-/**
  * A sandbox lifecycle failure, worded by the platform: `subject` names the
  * sandbox and `detail` carries the platform's own message.
  */
@@ -630,12 +626,27 @@ export const sandboxEnvError = (
     cause,
   });
 
+/**
+ * One memo of opened values, with a way to drop an entry so the next call opens
+ * again. A failed open is forgotten, so a later use retries instead of
+ * inheriting the failure.
+ */
+export interface MemoizedOpen<Key, Value> {
+  (key: Key, context: PiContext): Promise<Value>;
+  /** Drop the memo for `key`; the next call opens again. */
+  forget(key: Key): void;
+}
+
+/**
+ * Memoize one opened value per conversation. A failed open is forgotten, so a
+ * later use retries instead of inheriting the failure.
+ */
 export const memoizeOpen = <Key, Value>(
   open: (key: Key, context: PiContext) => Promise<Value>,
-): ((key: Key, context: PiContext) => Promise<Value>) => {
+): MemoizedOpen<Key, Value> => {
   const opened = new Map<Key, Promise<Value>>();
 
-  return (key, context) => {
+  const memoized = (key: Key, context: PiContext) => {
     const pending = opened.get(key);
 
     if (pending !== undefined) return pending;
@@ -652,4 +663,10 @@ export const memoizeOpen = <Key, Value>(
 
     return opening;
   };
+
+  return Object.assign(memoized, {
+    forget: (key: Key) => {
+      opened.delete(key);
+    },
+  });
 };

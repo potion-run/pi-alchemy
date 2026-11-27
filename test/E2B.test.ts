@@ -57,6 +57,7 @@ interface FakeE2B {
   readonly sandboxes: Map<string, FakeSandbox>;
   readonly creates: Array<CreateSandboxOptions>;
   readonly connects: string[];
+  readonly kills: string[];
   readonly commands: Array<{ readonly command: string | readonly string[]; readonly cwd: string }>;
   readonly starts: FakeStart[];
   readonly manual: { value: boolean };
@@ -288,6 +289,7 @@ const makeFakeE2B = (): FakeE2B => {
   const sandboxes = new Map<string, FakeSandbox>();
   const creates: FakeE2B["creates"] = [];
   const connects: string[] = [];
+  const kills: string[] = [];
   const commands: FakeE2B["commands"] = [];
   const starts: FakeE2B["starts"] = [];
   const manual = { value: false };
@@ -334,6 +336,11 @@ const makeFakeE2B = (): FakeE2B => {
           return matches ? [{ sandboxID: sandbox.id }] : [];
         }),
       ),
+    kill: (sandboxId) =>
+      Effect.sync(() => {
+        sandboxes.delete(sandboxId);
+        kills.push(sandboxId);
+      }),
   };
 
   return {
@@ -341,6 +348,7 @@ const makeFakeE2B = (): FakeE2B => {
     sandboxes,
     creates,
     connects,
+    kills,
     commands,
     starts,
     manual,
@@ -506,6 +514,74 @@ describe("E2B envOf", () => {
       expect(other.id).not.toBe(first.id);
       expect(fake.creates).toHaveLength(2);
       expect(fake.connects).toStrictEqual(["sandbox-1"]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("returns the conversation's sandbox from sandboxOf", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+      const sandbox = yield* env.sandboxOf(alice);
+
+      expect(sandbox.sandboxId).toBe("sandbox-1");
+      expect(fake.creates).toHaveLength(1);
+      expect(fake.sandboxes.get("sandbox-1")?.metadata[CONVERSATION_METADATA_KEY]).toBe("1");
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("kills a conversation's sandbox and opens a replacement on the next use", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+
+      yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+      yield* env.kill(alice);
+
+      expect(fake.kills).toStrictEqual(["sandbox-1"]);
+      expect(fake.sandboxes.has("sandbox-1")).toBe(false);
+
+      const second = yield* Effect.promise(() =>
+        env({ conversationId: alice }, BACKGROUND_CONTEXT),
+      );
+
+      expect(second.id).toBe("e2b:sandbox-2");
+      expect(fake.creates).toHaveLength(2);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("kills a conversation's sandbox when it does not exist", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+
+      yield* env.kill(alice);
+
+      expect(fake.kills).toStrictEqual([]);
+      expect(fake.creates).toStrictEqual([]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reports a provider failure from kill as SandboxEnvError and keeps the memo", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+
+      const client: SandboxClient = {
+        ...fake.client,
+        kill: () => Effect.fail(SandboxRefused.make({ message: "kill refused" })),
+      };
+
+      const env = yield* envOf(client);
+      const first = yield* env.sandboxOf(alice);
+
+      const failure = yield* Effect.flip(env.kill(alice));
+
+      expect(failure._tag).toBe("SandboxEnvError");
+      expect(failure.message).toContain("kill refused");
+
+      const again = yield* env.sandboxOf(alice);
+
+      expect(again.sandboxId).toBe(first.sandboxId);
+      expect(fake.creates).toHaveLength(1);
     }).pipe(Effect.provide(TestRuntime)),
   );
 

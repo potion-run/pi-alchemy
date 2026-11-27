@@ -532,6 +532,86 @@ describe("Daytona envOf", () => {
     ),
   );
 
+  it.effect("returns the conversation's sandbox from sandboxOf", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+        const sandbox = yield* env.sandboxOf(ROOT_CONVERSATION_ID);
+
+        expect(sandbox.sandboxId).toBe(`fake-agent-${String(ROOT_CONVERSATION_ID)}`);
+        expect(fake.creates.length).toBe(1);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("kills a conversation's sandbox and opens a replacement on the next use", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+        yield* env.kill(ROOT_CONVERSATION_ID);
+
+        expect(fake.deletes).toStrictEqual([name]);
+        expect(fake.sandboxes.has(name)).toBe(false);
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        expect(fake.creates.length).toBe(2);
+        expect(fake.sandboxes.get(name)?.state.value).toBe("started");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("succeeds when the conversation has no sandbox to kill", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* env.kill(SECOND_CONVERSATION);
+
+        // Daytona's delete reports a missing sandbox as an error, so kill checks
+        // first and calls nothing; opening one afterwards is still the caller's call.
+        expect(fake.deletes).toStrictEqual([]);
+        expect(fake.creates).toStrictEqual([]);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("reports a provider failure from kill as SandboxEnvError and keeps the memo", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+
+        const client: SandboxClient = {
+          ...fake.client,
+          delete: () => Effect.fail(FakeBadRequest.make({ message: "delete refused" })),
+        };
+
+        const env = yield* envOf(client, { name: "agent" });
+        const first = yield* env.sandboxOf(ROOT_CONVERSATION_ID);
+
+        const failure = yield* Effect.flip(env.kill(ROOT_CONVERSATION_ID));
+
+        expect(failure._tag).toBe("SandboxEnvError");
+        expect(failure.message).toContain("delete refused");
+
+        const again = yield* env.sandboxOf(ROOT_CONVERSATION_ID);
+
+        expect(again.sandboxId).toBe(first.sandboxId);
+        expect(fake.creates.length).toBe(1);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
   it.effect("passes the create options through verbatim and rejects a name it owns", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -890,6 +970,24 @@ describe("Daytona envOf", () => {
 
         expect(written.ok).toBe(true);
         expect(readBack).toBe("hello");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("prefers the conversation's cwd over the adapter's", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const env = yield* envOf(fake.client, { name: "agent", cwd: "default" });
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID, "work/one"), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = present(fake.sandboxes.get(name));
+
+        expect(present(opened).cwd).toBe(join(sandbox.root, "work/one"));
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );

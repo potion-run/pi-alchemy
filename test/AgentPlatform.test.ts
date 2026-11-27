@@ -14,9 +14,11 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
+import * as Str from "effect/String";
 import * as Agent from "../src/Agent.ts";
 import { AgentApi, AgentApiError, type HttpEffect } from "../src/AgentApi.ts";
 import { AgentConversations } from "../src/AgentConversations.ts";
+import { agentRoutes } from "../src/AgentRoutes.ts";
 import { agentWebSocketClient } from "../src/AgentWebSocket.ts";
 import { AgentPlatformError } from "../src/Errors.ts";
 import {
@@ -32,6 +34,13 @@ const Assistant = Agent.define("Assistant", { models });
 const options: MemoryAgentObjectOptions = { live: {} };
 
 const withApi: MemoryAgentObjectOptions = { ...options, api: {} };
+
+const routes = agentRoutes({
+  prefix: "/api/sessions",
+  pagePrefix: "/sessions",
+  apiPath: "/api/agent",
+  livePath: "/api/agent/live",
+});
 
 class Unauthorized extends Schema.TaggedError<Unauthorized, { readonly brand: unique symbol }>()(
   "Unauthorized",
@@ -281,7 +290,7 @@ describe("Agent platform", () => {
           conversationOf: () => "demo",
           path: "/api/agent",
           forward: (request) =>
-            /\/api\/workspace\/files$/.test(new URL(request.url, "http://worker").pathname)
+            Str.endsWith("/api/workspace/files")(new URL(request.url, "http://worker").pathname)
               ? Option.some("/api/workspace/files")
               : Option.none(),
         });
@@ -302,6 +311,176 @@ describe("Agent platform", () => {
 
         expect(response.status).toBe(200);
         expect(body).toBe("workspace");
+      }),
+    ),
+  );
+
+  it.effect("keeps the public query on a forwarded app-owned route", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const seen: Array<string> = [];
+
+        const conversations = yield* MemoryAgentPlatform(Assistant, {
+          ...options,
+          fetch: (request) => {
+            seen.push(request.url);
+
+            return Effect.succeed(HttpServerResponse.text("workspace"));
+          },
+        });
+
+        const serve = AgentApi.serve(conversations, {
+          routes,
+        });
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(
+              new Request("https://agent.test/api/sessions/demo/api/workspace/file?path=README.md"),
+            ),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        expect(response.status).toBe(200);
+
+        const forwarded = new URL(seen[0] ?? "http://agent.test");
+
+        expect(forwarded.pathname).toBe("/api/workspace/file");
+        expect(forwarded.search).toBe("?path=README.md");
+      }),
+    ),
+  );
+
+  it.effect("serves the Api at a session-prefixed public path", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* MemoryAgentPlatform(Assistant, options);
+
+        const serve = AgentApi.serve(conversations, { routes });
+
+        const http = yield* platformClient(serve);
+
+        const client = yield* AgentApi.clientHttp(
+          "https://agent.test/api/sessions/demo/api/agent",
+        ).pipe(Effect.provideService(HttpClient.HttpClient, http));
+
+        yield* client.conversation(ROOT_CONVERSATION_ID).submit(
+          {
+            type: "write",
+            entry: { kind: "app.note", data: { text: "through the session routes" } },
+          },
+          { commandId: "routes-write-1" },
+        );
+
+        const page = yield* client.conversation(ROOT_CONVERSATION_ID).entries();
+
+        expect(page.items[0]?.kind).toBe("app.note");
+        expect(page.items[0]?.data).toStrictEqual({ text: "through the session routes" });
+      }),
+    ),
+  );
+
+  it.effect("answers 404 outside the session prefix without naming an object", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* MemoryAgentPlatform(Assistant, options);
+        const named: Array<string> = [];
+
+        const serve = AgentApi.serve(
+          {
+            getByName: (name, getOptions) => {
+              named.push(name);
+
+              return conversations.getByName(name, getOptions);
+            },
+          },
+          { routes },
+        );
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(new Request("https://agent.test/health")),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        const body = yield* Effect.promise(() => HttpServerResponse.toWeb(response).text());
+
+        expect(response.status).toBe(404);
+        expect(body).toBe('{"error":"Not found"}');
+        expect(named).toStrictEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("forwards the live route to the object's live path", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sockets = memoryAgentSockets();
+
+        const conversations = yield* MemoryAgentPlatform(Assistant, { ...options, sockets });
+
+        const serve = AgentApi.serve(conversations, { routes });
+
+        const scope = yield* Effect.scope;
+
+        yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(
+              new Request("https://agent.test/api/sessions/demo/api/agent/live", {
+                headers: { Upgrade: "websocket" },
+              }),
+            ),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        expect(sockets.accepted()).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("lets an explicit forward override the session routes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const seen: Array<string> = [];
+
+        const conversations = yield* MemoryAgentPlatform(Assistant, {
+          ...options,
+          fetch: (request) => {
+            seen.push(request.url);
+
+            return Effect.succeed(HttpServerResponse.text("override"));
+          },
+        });
+
+        const serve = AgentApi.serve(conversations, {
+          routes,
+          forward: () => Option.some("/api/workspace/override"),
+        });
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(
+              new Request("https://agent.test/api/sessions/demo/api/workspace/file"),
+            ),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        expect(response.status).toBe(200);
+        expect(new URL(seen[0] ?? "http://agent.test").pathname).toBe("/api/workspace/override");
       }),
     ),
   );

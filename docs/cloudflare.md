@@ -5,7 +5,7 @@ One definition, two hosts. Pick the one that matches what you own.
 | You own                      | Host                                                            | Use when                                                                                                 |
 | ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | only the platform choice     | `CloudflareAgentPlatform` yielded in a `Cloudflare.Worker` init | the same Worker must also run on Rivet: swap the platform module, not the Worker                         |
-| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init             | the default: alchemy derives the class, the binding, and the migration                                   |
+| only the agent's definition  | `CloudflareAgent` inside a `Cloudflare.Worker` init             | the default: alchemy declares the class with SQLite storage and derives the binding                      |
 | a class another Worker binds | `Cloudflare.DurableObject` tag built with `agentDurableObject`  | a second Worker needs `ChatAgent.from(Host)`, or the class identity must be importable by another script |
 | the Durable Object class     | `CloudflareAgentObject` + a `Cloudflare.DurableObject` binding  | the class extends the platform base, runs under `wrangler`, or is driven directly by a Workerd test      |
 
@@ -72,10 +72,12 @@ export const RivetChatPlatform: ChatPlatformOf = (_definition) =>
 
 `AgentApi.serve` runs the Api and its middleware in the Worker, resolves the
 conversation (`conversationOf`), and reaches it through the platform's remote
-client. Live upgrades still forward to the object's live route. The Api server
-rewrites a session-prefixed public path to its own route before the router sees
-it. `AgentApi.forward` is the raw proxy form for an app that lets the object
-serve the Api; both share the same conversation lookup.
+client. A Worker that serves named sessions passes `routes` from `agentRoutes`
+instead: `AgentApi.serve` then owns the session parse, the Api route, the live
+socket, the app-owned routes, and the 404 outside the session prefix, so the
+Worker has no route table of its own. Live upgrades still forward to the
+object's live route. `AgentApi.forward` is the raw proxy form for an app that
+lets the object serve the Api; both share the same conversation lookup.
 
 The object needs no Api route: `AgentApi.serve` reaches its flat remote methods
 through the platform stub, and only the live route is forwarded. An app that
@@ -85,7 +87,11 @@ middleware; the object only exposes the internal RPC methods. A live upgrade
 can be refused in the Worker with `AgentApi.serve(..., { authorizeUpgrade })`,
 before the forward; the object's `live.authorizeUpgrade` still runs after it.
 An app-owned object route (a workspace read, a presence route) is forwarded
-with `AgentApi.serve(..., { forward })`, which returns the object-local path.
+with `AgentApi.serve(..., { forward })`, which returns the object-local path;
+with `routes` the default is the parsed remainder, so only an explicit override
+needs `forward`. The rewrite keeps the public request's query string unless the
+returned path carries its own, so an app route that reads `?path=` still
+receives it.
 
 In tests, `MemoryAgentPlatform(definition, options)` returns the same namespace
 over `MemoryHost`, so the same Worker handler runs without credentials:
@@ -158,9 +164,9 @@ export default Alchemy.Stack(
 ```
 
 Because the class is declared, the app writes no `main` binding map,
-`className`, `binding`, `new_sqlite_classes` migration, `compatibility` block,
-or `env` type. The object id is the conversation id: the app names the
-conversation, and the host opens `root`.
+`className`, `binding`, storage setting, `compatibility` block, or `env` type.
+The object id is the conversation id: the app names the conversation, and the
+host opens `root`.
 
 `CloudflareAgent` accepts a platform-free `Agent.define(...)` definition or the
 options that name one (`{ name, models, registry, ... }`), so a test and the

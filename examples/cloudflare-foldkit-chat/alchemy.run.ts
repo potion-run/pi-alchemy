@@ -8,9 +8,9 @@ import type { Session } from "./src/session.ts";
 
 /**
  * One alchemy Foldkit site hosting the client and the app-owned `Session`
- * Durable Object class. Alchemy derives the SPA fallback from Foldkit's build
- * metadata, so only the API prefix is routed to the Worker first; every other
- * path is a static asset.
+ * Durable Object class. The site is a client-only build, so alchemy defaults
+ * asset routing to an SPA fallback and `runWorkerFirst` sends only the API
+ * prefix to the Worker before a static asset.
  *
  * The class is the app's own because presence needs this instance's `ctx`;
  * `CloudflareAgent` is the declaration an app uses when it does not own the
