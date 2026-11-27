@@ -97,7 +97,11 @@ has not run: `pnpm install`.
   The sandbox execution kernel is `SandboxEnv.ts` (paths, readers, spill) plus
   `SandboxEnvironment.ts` (the one `ExecutionEnv` builder over a provider),
   `SandboxListing.ts` (the listing walk), and `SandboxWatch.ts` (polling).
-  Platform surfaces stay out of the barrel and ship from subpaths:
+  `Sandbox.ts` is the neutral provider vocabulary (`SandboxPolicy`,
+  `SandboxWorkspace`, `SandboxEnv`, `ConversationSandbox`); the provider
+  modules' `workspace(base, policy)` factories in `E2B.ts` and `Daytona.ts`
+  return `{ env, providers, cwd }`. Platform surfaces stay out of the barrel and
+  ship from subpaths:
   `Cloudflare.ts`, `CloudflareAgent.ts` (the inline declaration, the
   `agentDurableObject` tag helper, `CloudflareAgentBinding`, and the typed
   `CloudflareAgentStub` with `cloudflareAgentFetcher`/`cloudflareAgentStub`),
@@ -142,8 +146,8 @@ has not run: `pnpm install`.
   the published Api, and no hand-written class, `env`, or migration. It has its
   own install, typecheck, and test suite.
 - `examples/coding-agent/` — a coding agent whose conversation owns an E2B
-  sandbox: `CloudflareAgentPlatform`, `envOf(E2B)`, the coding tools, a typed
-  workspace read, and a Foldkit client for the transcript, file tree, and
+  sandbox: `CloudflareAgentPlatform`, `E2B.workspace`, the coding tools, a
+  typed workspace read, and a Foldkit client for the transcript, file tree, and
   terminal. Its gate runs the real tools against a local `NodeExecutionEnv`; the
   deployed path needs an OpenAI key and an E2B access token.
 - `examples/rivet-object/` — the same shared object behind
@@ -275,6 +279,11 @@ has not run: `pnpm install`.
   class, `RivetAgentObject`) remain for an app that owns its own HTTP or socket
   surface. `MemoryAgentPlatform` returns the same namespace over `MemoryHost`,
   so the same Worker handler runs in a test.
+- **One sandbox provider module.** `E2B.workspace` and `Daytona.workspace` take
+  a base and a neutral `SandboxPolicy` and return `{ env, providers, cwd }`. The
+  Worker yields `env`, the stack merges `providers`, and the definition takes
+  `cwd`; swapping providers replaces that one module. A policy a provider cannot
+  express is rejected, never silently dropped.
 - **The Api server runs where its middleware runs.** `AgentApi.serve(namespace,
   options)` builds the published Api in the Worker over the stub's flat `remote`
   RPC surface, so the Worker's `RpcMiddleware` runs before the object; live

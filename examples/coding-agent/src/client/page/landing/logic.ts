@@ -123,7 +123,7 @@ export const view = (model: Model, h: HtmlBuilder<Message>): Document => ({
           h.p(
             [],
             [
-              "Each session gets its own E2B sandbox, paused and resumed with the conversation. The client shows the transcript, the file tree, and the terminal as the agent works.",
+              "Each session gets its own sandbox, paused and resumed with the conversation. The client shows the transcript, the file tree, and the terminal as the agent works.",
             ],
           ),
           h.button(

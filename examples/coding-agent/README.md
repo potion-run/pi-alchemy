@@ -14,8 +14,9 @@ The seam is small:
 - **pi-alchemy** hosts the agent. `CloudflareAgentPlatform` declares the Durable
   Object class and its namespace binding inside the Worker. `AgentApi.serve`
   runs the published Api and its middleware in the Worker, forwards the live
-  route, and forwards the object's workspace route. `envOf(E2B)` turns one
-  conversation into one sandbox.
+  route, and forwards the object's workspace route. `Workspace.env` turns one
+  conversation into one sandbox, and `src/sandbox.ts` is the only module that
+  names the provider.
 - **alchemy** declares and deploys the Worker, the Foldkit site, the E2B
   template, and the model secret. There is no `wrangler.jsonc` in the deploy
   path, and no `env` type.
@@ -33,10 +34,11 @@ The seam is small:
 
 ```text
 src/
-  worker.ts             CloudflareAgentPlatform + E2B sandbox
+  worker.ts             CloudflareAgentPlatform + Workspace.env
   worker-fetch.ts       the public router: sessions, workspace route, Api, live socket
   agent.ts              the platform-free definition: CodingTools + list_files + prompt section
-  workspace.ts          the E2B template, autoPause environment, and typed workspace route
+  sandbox.ts            the only provider-specific module: template, policy, provider layer
+  workspace.ts          the typed workspace read over the conversation's environment
   workspace-listing.ts  listFiles / read over an ExecutionEnv, with the bounded walk fallback
   workspace-wire.ts     the shared workspace schemas and limits
   routes.ts             one public URL shape: /api/sessions/<id>/* -> object routes
@@ -109,22 +111,25 @@ exercises the update, including loading the transcript's earlier page.
 The deployed sandbox path is the provider's own suite: the package root's
 `pnpm test:e2e` runs the `ExecutionEnv` conformance contract and the
 one-sandbox-per-conversation guarantee against real E2B and Daytona sandboxes
-(`E2B_API_KEY` / `DAYTONA_API_KEY`). This example's deploy is the same `envOf`
-call with a template and a model.
+(`E2B_API_KEY` / `DAYTONA_API_KEY`). This example's deploy is the same
+`workspace` factory with a template and a model.
 
 ## What to look at
 
 - [`src/worker.ts`](./src/worker.ts) — the Worker layer form. `CodingWorker.make`
-  builds the model catalog, the E2B sandbox client, and the conversation's
-  environment in one init; `CloudflareAgentPlatform` declares the object; and
-  `workerFetch` is the public handler.
+  builds the model catalog and yields `Workspace.env` in one init, so the
+  environment captures alchemy's runtime context; `CloudflareAgentPlatform`
+  declares the object; and `workerFetch` is the public handler.
+- [`src/sandbox.ts`](./src/sandbox.ts) — the provider module, and the only file
+  that names E2B: `E2B.Template` for the image, and `workspace(...)` with the
+  idle policy that suspends the sandbox after fifteen minutes and the workspace
+  root the definition uses as `agent.cwd`.
 - [`src/worker-fetch.ts`](./src/worker-fetch.ts) — the router. It answers the
   collection path with a new session, then hands every other request to
   `AgentApi.serve(conversations, { routes })`, which serves the Api, forwards the
   live socket, and forwards the workspace read.
-- [`src/workspace.ts`](./src/workspace.ts) — `E2B.Template` for the image,
-  `envOf` with `autoPause` so a sandbox outlives the object, and
-  `workspaceResponse`, the typed read the sidebar calls.
+- [`src/workspace.ts`](./src/workspace.ts) — `workspaceResponse`, the typed read
+  the sidebar calls over the conversation's environment. It names no provider.
 - [`src/agent.ts`](./src/agent.ts) — `CodingTools` plus a `list_files` tool on the
   call's own environment. The prompt section explains that the workspace is
   persistent.
@@ -137,32 +142,44 @@ call with a template and a model.
 
 ## Swapping the provider
 
-E2B and Daytona are peers in pi-alchemy. The adapter call is the only thing that
-changes:
+E2B and Daytona are peers in pi-alchemy, and `src/sandbox.ts` is the only
+provider-specific module, so the swap replaces it:
 
 ```ts
-import { envOf } from "@potion.run/pi-alchemy/Daytona";
+import * as Dockerfile from "@alchemy.run/docker/Dockerfile";
 import * as Daytona from "@alchemy.run/daytona";
+import { workspace } from "@potion.run/pi-alchemy/Daytona";
 
-const sandboxes = yield* Daytona.CreateSandbox(WorkspaceSnapshot);
-const env = yield* envOf(sandboxes, { name: "coding" });
+const WORKSPACE = "/home/daytona/workspace";
+
+export const Workspace = workspace(
+  Daytona.Snapshot("CodingWorkspace", {
+    dockerfile: Dockerfile.inline`
+      FROM node:22-bookworm
+      RUN install -d -o daytona -g daytona /home/daytona/workspace
+    `,
+    sandboxClass: "container",
+  }),
+  { idle: { after: "15 minutes", action: "suspend" }, cwd: WORKSPACE },
+);
 ```
 
-Add `Daytona.providers()` to the stack, provide `Daytona.CreateSandboxHttp` in
-the Worker init, and declare a `Daytona.Snapshot` instead of the E2B template.
-The definition, the tools, the workspace route, and the client do not change:
-they see an `ExecutionEnv`. The definition's `agent.cwd` names the workspace
-root, so `envOf` does not need to repeat it.
+The stack already merges `Workspace.providers`, so it does not change either;
+put a Daytona token in `.env` in place of `E2B_ACCESS_TOKEN`. The Worker still
+yields `Workspace.env` and passes `Workspace.cwd`, and the definition, the
+tools, the workspace route, and the client never change: they see an
+`ExecutionEnv`. The policy is neutral, so `idle` means the same thing on either
+provider.
 
 ## Notes
 
-- **A fork gets a new sandbox.** `envOf` keys the sandbox on the conversation id,
-  so a forked conversation starts from the template, not from the parent's
-  files. This example has no forks for that reason; copy files into the fork
-  first if that is what you want.
+- **A fork gets a new sandbox.** The provider keys the sandbox on the
+  conversation id, so a forked conversation starts from the template, not from
+  the parent's files. This example has no forks for that reason; copy files into
+  the fork first if that is what you want.
 - **The workspace is the conversation's, not the object's.** Closing the object
-  does not delete the sandbox; E2B's `autoPause` keeps the disk and the adapter
-  reconnects on the next use.
+  does not delete the sandbox; the `suspend` idle policy keeps the disk and the
+  adapter reconnects on the next use.
 - **The sidebar is a read.** Files are listed and previewed through the object's
   own `fetch`, not through the model and not through a second wire protocol.
   The tree refreshes when the conversation's tool state changes, and the

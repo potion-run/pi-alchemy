@@ -1,7 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import * as E2B from "@alchemy.run/e2b";
 import * as Alchemy from "alchemy";
 import { Config, Effect, Layer } from "effect";
+import { Workspace } from "./src/sandbox.ts";
 
 /**
  * One alchemy Foldkit site hosting the client and the Worker. The site is a
@@ -9,8 +9,9 @@ import { Config, Effect, Layer } from "effect";
  * `runWorkerFirst` sends only the API prefix to the Worker.
  *
  * The Worker's `CloudflareAgentPlatform` call declares the Durable Object class
- * and its namespace binding. The E2B `CreateSandbox(WorkspaceTemplate)` binding
- * mints the host key around the template `src/workspace.ts` declares.
+ * and its namespace binding. The E2B template and the `CreateSandbox` binding
+ * that mints its host key come from `src/sandbox.ts`, whose provider layer is
+ * merged below.
  */
 export const CodingSite = Cloudflare.Website.Foldkit("CodingSite", {
   main: "./src/worker.ts",
@@ -25,7 +26,7 @@ export const CodingSite = Cloudflare.Website.Foldkit("CodingSite", {
 export default Alchemy.Stack(
   "PiAlchemyCodingAgent",
   {
-    providers: Layer.mergeAll(Cloudflare.providers(), E2B.providers()),
+    providers: Layer.mergeAll(Cloudflare.providers(), Workspace.providers),
     state: Cloudflare.state(),
   },
   Effect.gen(function* () {

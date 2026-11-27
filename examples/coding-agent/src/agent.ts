@@ -2,7 +2,6 @@ import { createRegistry, defineExtension, defineTool, section } from "@earendil-
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { listWorkspace, workspaceTextOf } from "./workspace-listing.ts";
-import { WORKSPACE_ROOT } from "./workspace-wire.ts";
 
 /**
  * The model the conversation starts with. The Worker's catalog is the source
@@ -61,9 +60,9 @@ const Coder = defineExtension({
     section(
       "workspace",
       (input) =>
-        "You are a coding agent working in a persistent Linux sandbox. The conversation's files and shell live in `" +
-        (input.agent.cwd ?? WORKSPACE_ROOT) +
-        "`, and they survive a host restart. Use `bash` to run commands, `read`/`write`/`edit` for files, and `list_files` to inspect the tree. Keep the workspace buildable, and report what you changed.",
+        "You are a coding agent working in a persistent Linux sandbox. The conversation's files and shell live in " +
+        (input.agent.cwd === undefined ? "the workspace root" : `\`${input.agent.cwd}\``) +
+        ", and they survive a host restart. Use `bash` to run commands, `read`/`write`/`edit` for files, and `list_files` to inspect the tree. Keep the workspace buildable, and report what you changed.",
       { tag: false },
     ),
   ],

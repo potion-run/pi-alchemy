@@ -1,12 +1,5 @@
 import * as Schema from "effect/Schema";
 
-/**
- * The workspace root inside the sandbox. It is the user account's own directory,
- * so the sandbox user can write it, and it is the environment's cwd because the
- * definition names it as `agent.cwd`.
- */
-export const WORKSPACE_ROOT = "/home/user/workspace";
-
 /** The only entries the workspace panel shows: a bounded, readable project tree. */
 export const WORKSPACE_EXCLUDES = [
   ".git",

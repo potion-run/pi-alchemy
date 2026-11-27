@@ -1,14 +1,21 @@
 // oxlint-disable effecttsgo/async-function -- `ExecutionEnv` is pi-durable's Promise contract for files and processes, so this module exists to enter and leave Effect at that boundary; every `async` here is that boundary, not un-Effect control flow.
 // oxlint-disable enfect/prefer-option-over-null -- these types are structural views of E2B's and pi-durable's own interfaces, which model absence with `undefined`; `Option` here would break assignability with the peer and change no behaviour.
-import type { CreateSandboxOptions, ListSandboxesOptions } from "@alchemy.run/e2b";
+import {
+  CreateSandbox,
+  CreateSandboxHttp,
+  providers as e2bProviders,
+  type CreateSandboxOptions,
+  type ListSandboxesOptions,
+  type Providers as E2BProviders,
+  type SandboxBase,
+} from "@alchemy.run/e2b";
 import { BACKGROUND_CONTEXT, type Context as PiContext } from "@earendil-works/chord/context";
-import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import {
   err,
   ExecutionError,
   FileError,
   ok,
-  type ExecutionEnv,
   type FileChange,
   type FileErrorCode,
   type FileInfo,
@@ -30,6 +37,13 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SandboxEnvError } from "./Errors.ts";
+import type {
+  ConversationSandbox,
+  SandboxEnv,
+  SandboxEnvTarget,
+  SandboxPolicy,
+  SandboxWorkspace,
+} from "./Sandbox.ts";
 import {
   abortedResult,
   failureOf,
@@ -169,15 +183,7 @@ export interface SandboxClient {
  */
 export const CONVERSATION_METADATA_KEY = "pi.conversation";
 
-/**
- * What the Harness tells an environment about the conversation it serves.
- * `read` is optional here because this adapter is also called directly by
- * tests; the Harness always passes it, and E2B reads files from the sandbox
- * instead.
- */
-export type SandboxEnvTarget = Omit<EnvTarget, "read"> & {
-  readonly read?: EnvTarget["read"];
-};
+export type { SandboxEnvTarget } from "./Sandbox.ts";
 
 /** What `envOf` accepts: the sandbox's create options and where relative paths resolve. */
 export interface SandboxEnvOptions {
@@ -195,25 +201,7 @@ export interface SandboxEnvOptions {
   readonly home?: string;
 }
 
-/** One conversation's sandbox: its identity, and a kill that drops the memo. */
-export interface ConversationSandbox {
-  readonly sandboxId: string;
-  /** Kill it; a later `env` call creates a new one. Succeeds when it is already gone. */
-  readonly kill: Effect.Effect<void, SandboxEnvError>;
-}
-
-/** The conversation's environment; `PiDurable({ env })` takes it unchanged. */
-export type SandboxEnv = ((
-  target: SandboxEnvTarget,
-  context: PiContext,
-) => Promise<ExecutionEnv>) & {
-  /** The conversation's sandbox, opened (or resumed) when it has none yet. */
-  readonly sandboxOf: (
-    conversationId: ConversationId,
-  ) => Effect.Effect<ConversationSandbox, SandboxEnvError>;
-  /** Kill the conversation's sandbox and forget it, so the next `env` call creates a new one. */
-  readonly kill: (conversationId: ConversationId) => Effect.Effect<void, SandboxEnvError>;
-};
+export type { ConversationSandbox, SandboxEnv } from "./Sandbox.ts";
 
 export { SandboxEnvError };
 
@@ -655,3 +643,90 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
 
   return Object.assign(env, { sandboxOf, kill });
 });
+
+/** What the E2B provider accepts beside the neutral policy. */
+export interface SandboxWorkspaceOptions {
+  /**
+   * Passed to `sandboxes.create()` as the escape hatch; it wins over the
+   * fields the policy derives (`timeout`, `autoPause`, `autoPauseMemory`).
+   */
+  readonly create?: CreateSandboxOptions;
+  /**
+   * Use an existing client instead of the `E2B.CreateSandbox` binding. A host
+   * that already owns the client passes it; a test passes a fake. The binding
+   * and its HTTP layer are not read in this mode.
+   */
+  readonly client?: SandboxClient;
+  /** What `~` expands to, and the fallback for a relative `cwd`. Default `/home/user`. */
+  readonly home?: string;
+}
+
+/**
+ * The E2B provider module: one value that answers "where do this
+ * conversation's files and shell live?" from a base and a neutral policy.
+ *
+ * Run `env` in the Worker init: it resolves `E2B.CreateSandbox` there, captures
+ * the alchemy runtime `envOf` needs, and provides `E2B.CreateSandboxHttp`
+ * itself, so the Worker names neither. The stack merges `providers` beside the
+ * platform's. Swapping to Daytona is replacing the module that calls this
+ * factory; the definition, the Worker, and the stack do not change.
+ *
+ * A construction failure is a defect: the only one `envOf` reports is a
+ * policy that names its own `metadata.${CONVERSATION_METADATA_KEY}`, a
+ * programmer error. A sandbox that cannot answer a call fails through the
+ * environment's own `FileError`/`ExecutionError`.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the base and policy are the whole provider input, like `CreateSandbox(base)`; a data-last overload would invent a self.
+export function workspace(
+  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders>,
+  policy: SandboxPolicy,
+  options: SandboxWorkspaceOptions & { readonly client: SandboxClient },
+): SandboxWorkspace<ReturnType<typeof e2bProviders>, RuntimeContext>;
+export function workspace(
+  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders>,
+  policy?: SandboxPolicy,
+  options?: SandboxWorkspaceOptions,
+): SandboxWorkspace<ReturnType<typeof e2bProviders>, RuntimeContext | E2BProviders>;
+export function workspace(
+  base: SandboxBase | Effect.Effect<SandboxBase, never, E2BProviders>,
+  policy: SandboxPolicy = {},
+  options: SandboxWorkspaceOptions = {},
+): SandboxWorkspace<ReturnType<typeof e2bProviders>, RuntimeContext | E2BProviders> {
+  const create = createOptionsOf(policy, options.create);
+  const envOptions: Mutable<SandboxEnvOptions> = { create };
+
+  if (policy.cwd !== undefined) envOptions.cwd = policy.cwd;
+
+  if (options.home !== undefined) envOptions.home = options.home;
+
+  // The client is resolved in the init, so a binding failure and a missing
+  // runtime are the Worker's problem, not the env's.
+  const env = Effect.gen(function* () {
+    const client =
+      options.client ?? (yield* CreateSandbox(base).pipe(Effect.provide(CreateSandboxHttp)));
+
+    return yield* envOf(client, envOptions);
+  }).pipe(Effect.orDie);
+
+  return { env, providers: e2bProviders(), cwd: policy.cwd };
+}
+
+/** The policy's idle rule as E2B's create options; an explicit override wins. */
+const createOptionsOf = (
+  policy: SandboxPolicy,
+  explicit?: CreateSandboxOptions,
+): CreateSandboxOptions => {
+  const mapped: Mutable<CreateSandboxOptions> = {};
+
+  if (policy.idle !== undefined) {
+    mapped.timeout = Duration.toSeconds(policy.idle.after);
+    mapped.autoPause = policy.idle.action === "suspend";
+
+    if (policy.idle.action === "suspend") mapped.autoPauseMemory = false;
+  }
+
+  return { ...mapped, ...explicit };
+};
+
+/** The options objects this module builds field by field. */
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };

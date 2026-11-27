@@ -1,24 +1,22 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import * as E2B from "@alchemy.run/e2b";
 import { Agent, Models } from "@potion.run/pi-alchemy";
 import { CloudflareAgentPlatform } from "@potion.run/pi-alchemy/CloudflareAgent";
 import * as Effect from "effect/Effect";
 import { codingRegistry, DEFAULT_MODEL } from "./agent.ts";
 import { AGENT_LIVE_PATH } from "./routes.ts";
+import { Workspace } from "./sandbox.ts";
 import { workerFetch } from "./worker-fetch.ts";
-import { WORKSPACE_ROOT } from "./workspace-wire.ts";
-import { WorkspaceTemplate, workspaceEnv, workspaceResponse } from "./workspace.ts";
+import { workspaceResponse } from "./workspace.ts";
 
 /**
- * The Worker is the alchemy declaration. The Durable Object class, its
- * namespace binding, and the E2B binding all come from the one
- * `CloudflareAgentPlatform` call; the Foldkit site serves everything that is
- * not `/api`.
+ * The Worker is the alchemy declaration. The Durable Object class and its
+ * namespace binding come from the one `CloudflareAgentPlatform` call; the
+ * Foldkit site serves everything that is not `/api`.
  *
- * The sandbox environment is built here, in the Worker's init, where alchemy's
- * runtime context exists. `envOf` captures that context, so the object opens
+ * The workspace is built here, in the Worker's init, where alchemy's runtime
+ * context exists. `Workspace.env` captures that context, so the object opens
  * the conversation's sandbox on first use and resumes it on every wake. The
- * object never sees the E2B client, only the `ExecutionEnv` it builds.
+ * object never sees the provider client, only the `ExecutionEnv` it builds.
  */
 export class CodingWorker extends Cloudflare.Worker<CodingWorker, Cloudflare.WorkerShape>()(
   "CodingWorker",
@@ -28,18 +26,19 @@ export default CodingWorker.make(
   { main: import.meta.url },
   Effect.gen(function* () {
     const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
-    const sandboxes = yield* E2B.CreateSandbox(WorkspaceTemplate);
-    const env = yield* workspaceEnv(sandboxes).pipe(Effect.orDie);
+    const env = yield* Workspace.env;
+
+    const agent = {
+      model: DEFAULT_MODEL,
+      thinkingLevel: "off" as const,
+      ...(Workspace.cwd === undefined ? {} : { cwd: Workspace.cwd }),
+    };
 
     const coding = Agent.define("Coder", {
       models,
       registry: codingRegistry(),
       env,
-      agent: {
-        model: DEFAULT_MODEL,
-        thinkingLevel: "off",
-        cwd: WORKSPACE_ROOT,
-      },
+      agent,
     });
 
     const conversations = yield* CloudflareAgentPlatform(coding, {
@@ -50,5 +49,5 @@ export default CodingWorker.make(
     });
 
     return { fetch: workerFetch(conversations) };
-  }).pipe(Effect.provide(E2B.CreateSandboxHttp)),
+  }),
 );

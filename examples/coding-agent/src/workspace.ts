@@ -1,7 +1,5 @@
-import * as E2B from "@alchemy.run/e2b";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentSession } from "@potion.run/pi-alchemy";
-import { envOf, type SandboxClient } from "@potion.run/pi-alchemy/E2B";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -9,36 +7,6 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
 import { listWorkspace, readWorkspaceFile } from "./workspace-listing.ts";
 import type { WorkspaceFileResult, WorkspaceListingResult } from "./workspace-wire.ts";
-
-/**
- * The image every workspace boots from. It is declared as a stack resource by
- * the Worker's `E2B.CreateSandbox` binding, so a deploy builds it once and
- * every sandbox starts with Node and git already installed.
- */
-export const WorkspaceTemplate = E2B.Template("CodingWorkspace", {
-  image: "node:22-bookworm",
-  // The build runs as root and hands the sandbox to `user` in `/home/user`, so
-  // a root-created directory would be unwritable; `install -d -o user` makes the
-  // workspace the sandbox user's own.
-  run: ["install -d -o user -g user /home/user/workspace"],
-});
-
-/**
- * The conversation's files and shell, on one E2B sandbox per conversation.
- *
- * `autoPause` is what makes the sandbox outlive the Durable Object: when the
- * sandbox's timeout expires, E2B pauses it instead of killing it, and the
- * adapter resumes the same sandbox by its conversation tag on the next wake.
- * A coding workspace needs its files, not its memory, so the pause keeps the
- * disk only — a smaller snapshot and a faster resume.
- *
- * `envOf` reads the conversation's `cwd` from the definition's `agent.cwd`
- * first, so this layer names no root of its own.
- */
-export const workspaceEnv = (sandboxes: SandboxClient) =>
-  envOf(sandboxes, {
-    create: { timeout: 900, autoPause: true, autoPauseMemory: false },
-  });
 
 const fail = (error: unknown, status: number): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.jsonUnsafe(

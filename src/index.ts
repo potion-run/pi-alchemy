@@ -153,6 +153,15 @@ export {
 
 export { agentSession, type AgentSession } from "./AgentSession.ts";
 
+export type {
+  ConversationSandbox,
+  SandboxEnv,
+  SandboxEnvTarget,
+  SandboxIdlePolicy,
+  SandboxPolicy,
+  SandboxWorkspace,
+} from "./Sandbox.ts";
+
 export { MemoryHost, type MemoryHostOptions } from "./MemoryHost.ts";
 
 export { AgentConversations } from "./AgentConversations.ts";

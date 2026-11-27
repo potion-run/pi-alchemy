@@ -70,5 +70,7 @@ comment carries no code at all, only the module that shows it.
 - [`snippets/failpoint.ts`](./snippets/failpoint.ts) — crashing a host at a named
   seam step.
 - [`snippets/sandbox-env.ts`](./snippets/sandbox-env.ts) — the conversation's
-  `ExecutionEnv`: an E2B template, `envOf`, and the definition that runs tools
-  in it.
+  `ExecutionEnv` through one provider module: an E2B template, the `idle`
+  policy, `Workspace.env`, and the definition that runs tools in it.
+- [`snippets/sandbox-daytona.ts`](./snippets/sandbox-daytona.ts) — the same
+  policy on Daytona, the only module the provider swap replaces.

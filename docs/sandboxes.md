@@ -19,28 +19,21 @@ conversation id, the configured `cwd`, and the session's Harness as `read`.
 app-owned route reads the files through the environment the agent uses instead
 of deriving a second one.
 
-`E2B` and `Daytona` are peers. Both export `envOf(sandboxes, options)` and keep
-one sandbox per conversation: the adapter stamps the conversation id, resumes
-the sandbox it finds, and only creates one when the conversation has none. The
-sandbox outlives the process; a paused, stopped, or archived sandbox is resumed
-on the next use.
+`E2B` and `Daytona` are peers. Both build the environment through one provider
+module, `workspace(base, policy)`, which returns `{ env, providers, cwd }`. The
+adapter keeps one sandbox per conversation: it stamps the conversation id,
+resumes the sandbox it finds, and only creates one when the conversation has
+none. The sandbox outlives the process; a paused, stopped, or archived sandbox
+is resumed on the next use.
 
 ## Compose a provider
 
-The Worker init supplies the provider client. The definition supplies the
-environment; the platform supplies the conversation:
+The definition owns the environment; one provider module builds it:
 
 ```typescript docs/snippets/sandbox-env.ts
 import * as E2B from "@alchemy.run/e2b";
 import { Agent, Models } from "@potion.run/pi-alchemy";
-import {
-  envOf as daytonaEnvOf,
-  type SandboxClient as DaytonaSandboxClient,
-} from "@potion.run/pi-alchemy/Daytona";
-import {
-  envOf as e2bEnvOf,
-  type SandboxClient as E2BSandboxClient,
-} from "@potion.run/pi-alchemy/E2B";
+import { workspace } from "@potion.run/pi-alchemy/E2B";
 import * as Effect from "effect/Effect";
 
 /** The workspace root inside the sandbox: the `user` account's own directory. */
@@ -51,60 +44,101 @@ export const WorkspaceTemplate = E2B.Template("CodingWorkspace", {
   image: "node:22-bookworm",
   // The build runs as root and hands the sandbox to `user`, so the workspace
   // has to be created for that account.
-  run: ["install -d -o user -g user /home/user/workspace"],
+  run: [`install -d -o user -g user ${WORKSPACE}`],
 });
 
-/** One E2B sandbox per conversation, paused to disk when it idles. */
-export const e2bEnv = (sandboxes: E2BSandboxClient) =>
-  e2bEnvOf(sandboxes, {
-    create: { timeout: 900, autoPause: true, autoPauseMemory: false },
-  });
+/**
+ * The provider module: the image, the idle policy, and the stack layers behind
+ * one value. Swapping providers replaces this value; the definition, the
+ * Worker, the tools, and the client do not change.
+ */
+export const Workspace = workspace(WorkspaceTemplate, {
+  idle: { after: "15 minutes", action: "suspend" },
+  cwd: WORKSPACE,
+});
 
-/** The same environment on Daytona; the definition never sees the provider. */
-export const daytonaEnv = (sandboxes: DaytonaSandboxClient) =>
-  daytonaEnvOf(sandboxes, { name: "coding" });
-
-/** The Worker init: one sandbox client, one environment, one definition. */
+/** The Worker init: the model catalog and the conversation's environment. */
 export const codingAgent = Effect.gen(function* () {
   const models = yield* Models.fromConfig({ providers: { openai: "OPENAI_API_KEY" } });
-  const sandboxes = yield* E2B.CreateSandbox(WorkspaceTemplate);
-  const env = yield* e2bEnv(sandboxes).pipe(Effect.orDie);
+  const env = yield* Workspace.env;
 
-  // `agent.cwd` is the one working directory: the host passes it to `env`.
-  return Agent.define("Coder", {
-    models,
-    env,
-    agent: { cwd: WORKSPACE },
-  });
-}).pipe(Effect.provide(E2B.CreateSandboxHttp));
+  const model = { provider: "openai", modelId: "gpt-6-luna" } as const;
+  const agent = Workspace.cwd === undefined ? { model } : { model, cwd: Workspace.cwd };
+
+  return Agent.define("Coder", { models, env, agent });
+});
 ```
 
-`codingAgent` is the init: `E2B.CreateSandbox` builds the client, `envOf`
-captures the alchemy runtime and returns the definition's `env`, and
-`Agent.define` owns that value. The platform declaration then serves that
-definition; `CloudflareAgentPlatform` or `RivetAgentPlatform` supplies the
-conversation id the adapter keys on. `daytonaEnv` is the whole provider swap:
-pass the `Daytona.CreateSandbox` client instead, and provide
-`Daytona.CreateSandboxHttp` in the init instead of `E2B.CreateSandboxHttp`.
-The definition, the tools, and the platform declaration do not change.
+`Workspace.env` is the definition's `env`: it resolves the provider binding in
+the Worker init, captures the alchemy runtime, and provides the provider's HTTP
+layer, so the Worker names neither. `Workspace.providers` is the stack layer;
+the composition root merges it beside `Cloudflare.providers()` or
+`Rivet.providers()`. `Workspace.cwd` is the definition's `agent.cwd`, so no app
+file repeats the provider's home path. A construction failure is a defect; a
+sandbox that cannot answer a call fails through the environment's own
+`FileError`/`ExecutionError`.
 
 The coding-agent example is the complete composition: an E2B template, an
-`autoPause` environment, a platform declaration, and a workspace read served by
-the object. See [`examples/coding-agent`](../examples/coding-agent).
+`idle` policy, a platform declaration, and a workspace read served by the
+object. See [`examples/coding-agent`](../examples/coding-agent).
 
-## Options
+## Swap the provider
 
-| Option                   | Provider | What it does                                                                                                                                                                             |
-| ------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create`                 | both     | Passed to the provider's create call. E2B merges `metadata["pi.conversation"]` and rejects that key in your metadata; Daytona owns the sandbox `name` and rejects it in `create`.        |
-| `create.autoPause`       | E2B      | Pauses the sandbox when `timeout` expires instead of killing it. Without it, an idle conversation loses its files and the next use creates a fresh sandbox.                              |
-| `create.autoPauseMemory` | E2B      | Defaults to `true` (memory and disk). `false` persists only the disk, so a resume cold-boots the sandbox.                                                                                |
-| `cwd`                    | both     | Used when the definition names no `agent.cwd`, which the host passes as the target's `cwd`. A relative value resolves against `home` (E2B) or the sandbox's working directory (Daytona). |
-| `home`                   | E2B      | What `~` expands to and the fallback for `cwd`; default `/home/user`. The adapter does not query the sandbox for it.                                                                     |
-| `name`                   | Daytona  | Prefix for `<name>-<conversationId>`; default `pi`. Daytona sandbox names are unique per organization, so give each stack and stage its own prefix.                                      |
+Replace the module that calls `workspace`; the definition, the Worker, the
+tools, the workspace route, and the client do not change. On Daytona the same
+policy lowers to a snapshot and Daytona's create options:
 
-The definition's `agent.cwd` is passed to `env` as the target's `cwd`, and both
-adapters prefer it; `options.cwd` only fills in when the definition names none.
+```typescript docs/snippets/sandbox-daytona.ts
+import * as Daytona from "@alchemy.run/daytona";
+import * as Dockerfile from "@alchemy.run/docker/Dockerfile";
+import { workspace } from "@potion.run/pi-alchemy/Daytona";
+
+/** The same image, lowered to a Daytona snapshot. */
+export const WorkspaceSnapshot = Daytona.Snapshot("CodingWorkspace", {
+  dockerfile: Dockerfile.inline`
+    FROM node:22-bookworm
+    RUN install -d -o daytona -g daytona /home/daytona/workspace
+  `,
+  sandboxClass: "container",
+});
+
+/**
+ * The Daytona provider module. Replacing the E2B value with this one is the
+ * whole swap; the stack merges `Workspace.providers` in either case.
+ */
+export const Workspace = workspace(WorkspaceSnapshot, {
+  idle: { after: "15 minutes", action: "suspend" },
+  cwd: "/home/daytona/workspace",
+});
+```
+
+Merge that module's `providers` instead of E2B's in the composition root. Both
+providers honor `suspend` and `delete`; a platform-specific knob goes through
+`options.create`, and the provider's own options (`home` on E2B, `name` on
+Daytona) stay on the provider module. An app that already owns the provider
+client can pass `options.client` instead of the binding; that is also how the
+adapter tests exercise the policy mapping without credentials.
+
+The lower-level `envOf(sandboxes, options)` stays available for a host that
+builds the client itself. It returns the same `SandboxEnv` the provider module
+does, so `sandboxOf`/`kill` work either way.
+
+## Policy
+
+| Field            | What it does                                                                                                                        |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `idle.after`     | How long the sandbox may sit idle before the provider acts. E2B receives seconds, Daytona minutes.                                  |
+| `idle.action`    | `suspend` stops the compute and keeps the disk; `delete` removes the sandbox. Omit `idle` to leave the provider's default in place. |
+| `cwd`            | The definition's working directory. A relative value resolves against the provider's sandbox home, so it survives a swap.           |
+| `options.create` | The provider's own create options; an explicit field wins over the policy-derived ones.                                             |
+| `options.client` | An existing provider client, for a host that owns one (and for tests); the binding and its HTTP layer are not read.                 |
+
+The mapping the providers apply:
+
+| Policy                   | E2B                                          | Daytona                                      |
+| ------------------------ | -------------------------------------------- | -------------------------------------------- |
+| `idle.action: "suspend"` | `timeout` + `autoPause`, disk-only snapshot  | `autoStopInterval`                           |
+| `idle.action: "delete"`  | `timeout`, no `autoPause` (killed at expiry) | `autoStopInterval` + `autoDeleteInterval: 0` |
 
 ## Lifecycle
 
@@ -113,11 +147,10 @@ adapters prefer it; `options.cwd` only fills in when the definition names none.
   `metadata[CONVERSATION_METADATA_KEY]` (the exported `pi.conversation` key);
   Daytona finds it by name, `<prefix>-<conversationId>`.
 - **Closing the environment kills nothing.** `ExecutionEnv.cleanup` removes the
-  temporary files the environment created; it never deletes the sandbox. E2B
-  pauses instead of killing only when `create.autoPause` is set; with
-  `autoPauseMemory: false` it keeps the disk and cold-boots on resume. Daytona
-  leaves the lifetime to the `create` options, such as its autostop and
-  auto-delete intervals.
+  temporary files the environment created; it never deletes the sandbox. An
+  idle sandbox follows `idle.action`: `suspend` keeps the disk and the next use
+  resumes it, and `delete` removes it, so the next use starts from the base
+  again.
 - **A fork gets a new sandbox.** The conversation id is the key, so a forked
   conversation starts from the template, not from the parent's files. Copy
   files into a fork first if it needs the parent's workspace.
@@ -126,10 +159,9 @@ adapters prefer it; `options.cwd` only fills in when the definition names none.
   when it has none. `env.kill(conversationId)` kills it and forgets the memo, so
   the next `env` call creates a new sandbox; killing one that is already gone
   succeeds. E2B lists the running or paused sandboxes by
-  `metadata[CONVERSATION_METADATA_KEY]` (the exported `pi.conversation` key) and
-  kills every match; Daytona deletes the deterministic name,
-  `<prefix>-<conversationId>`. A fork still gets its own sandbox, because the
-  conversation id is the key.
+  `metadata[CONVERSATION_METADATA_KEY]` and kills every match; Daytona deletes
+  the deterministic name, `<prefix>-<conversationId>`. A fork still gets its own
+  sandbox, because the conversation id is the key.
 - **The workspace is host state, not conversation state.** Serve a file read
   from the object's own route, and keep the agent's transcript on `AgentApi`.
   Do not add a second model-facing wire for files.
@@ -140,12 +172,14 @@ The credential-free gate drives the same `ExecutionEnv` over a local
 `NodeExecutionEnv`; the real provider path is `pnpm test:e2e` with
 `E2B_API_KEY` and `DAYTONA_API_KEY`. The e2e suite runs the environment
 conformance contract and the one-sandbox-per-conversation guarantee against
-both providers; neither has an emulator.
+both providers; neither has an emulator. The provider module's policy mapping
+is unit-tested over a fake client passed as `options.client`, so a policy change
+fails without a credential.
 
 ## Read next
 
 - [`examples/coding-agent`](../examples/coding-agent) — the complete E2B path,
-  and the provider swap to Daytona.
+  one `src/sandbox.ts` module, and the Daytona swap.
 - [`docs/reference.md`](./reference.md#sandboxes) — the sandbox exports and
   their optional peers.
 - [`docs/testing.md`](./testing.md) — the local and provider test ladders.

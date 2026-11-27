@@ -1,13 +1,21 @@
-import type { Command, CreateSandboxClient, CreateSandboxInput } from "@alchemy.run/daytona";
+import {
+  CreateSandbox,
+  CreateSandboxHttp,
+  providers as daytonaProviders,
+  type Command,
+  type CreateSandboxClient,
+  type CreateSandboxInput,
+  type Providers as DaytonaProviders,
+  type Snapshot,
+} from "@alchemy.run/daytona";
 // oxlint-disable effecttsgo/async-function -- pi-durable's `ExecutionEnv` is promise-based: every method must return a Promise, and this adapter enters the Effect runtime once per call through `runPromiseExitWith`.
 // oxlint-disable effecttsgo/prefer-effect-string -- path arithmetic and shell quoting are plain string work; Effect's data-last `String` helpers (with `Option`-returning `indexOf`/`lastIndexOf`) add indirection, not safety, here.
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import {
   err,
   ExecutionError,
   ok,
-  type ExecutionEnv,
   FileError,
   type FileErrorCode,
   type FileInfo,
@@ -15,6 +23,7 @@ import {
   type Result,
 } from "@earendil-works/pi-durable/env";
 import * as Arr from "effect/Array";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -24,6 +33,12 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SandboxEnvError } from "./Errors.ts";
+import type {
+  ConversationSandbox,
+  SandboxEnvTarget,
+  SandboxPolicy,
+  SandboxWorkspace,
+} from "./Sandbox.ts";
 import {
   abortedResult,
   concatBytes,
@@ -194,22 +209,7 @@ export interface SandboxEnvOptions {
   readonly cwd?: string;
 }
 
-/** One conversation's sandbox: its identity, and a kill that drops the memo. */
-export interface ConversationSandbox {
-  readonly sandboxId: string;
-  /** Kill it; a later `env` call creates a new one. Succeeds when it is already gone. */
-  readonly kill: Effect.Effect<void, SandboxEnvError>;
-}
-
-/** The conversation's environment, as `PiDurable({ env })` accepts it. */
-export type SandboxEnv = ((target: EnvTarget, context: Context) => Promise<ExecutionEnv>) & {
-  /** The conversation's sandbox, opened (or resumed) when it has none yet. */
-  readonly sandboxOf: (
-    conversationId: ConversationId,
-  ) => Effect.Effect<ConversationSandbox, SandboxEnvError>;
-  /** Kill the conversation's sandbox and forget it, so the next `env` call creates a new one. */
-  readonly kill: (conversationId: ConversationId) => Effect.Effect<void, SandboxEnvError>;
-};
+export type { ConversationSandbox, SandboxEnv } from "./Sandbox.ts";
 
 export { SandboxEnvError };
 
@@ -726,7 +726,7 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
           : environmentFailure("could not open the conversation's sandbox", cause),
     });
 
-  const env = (target: EnvTarget, callContext: Context) =>
+  const env = (target: SandboxEnvTarget, callContext: Context) =>
     openFor(String(target.conversationId), callContext).then(({ sandbox, workdir, home }) =>
       sandboxEnvironmentOf(providerOf(sandbox, home, workdir, run), {
         cwd: resolvePath(target.cwd ?? options.cwd ?? ".", {
@@ -1121,3 +1121,90 @@ const providerOf = (
     runCommand,
   };
 };
+
+/** What the Daytona provider accepts beside the neutral policy. */
+export interface SandboxWorkspaceOptions {
+  /**
+   * Passed to `sandboxes.create()` as the escape hatch; it wins over the
+   * fields the policy derives (`autoStopInterval`, `autoDeleteInterval`).
+   */
+  readonly create?: CreateSandboxInput;
+  /**
+   * Use an existing client instead of the `Daytona.CreateSandbox` binding. A
+   * host that already owns the client passes it; a test passes a fake. The
+   * binding and its HTTP layer are not read in this mode.
+   */
+  readonly client?: SandboxClient;
+  /** Prefix of `<name>-<conversationId>`; default `pi`. */
+  readonly name?: string;
+}
+
+/**
+ * The Daytona provider module: one value that answers "where do this
+ * conversation's files and shell live?" from a snapshot and a neutral policy.
+ *
+ * Run `env` in the Worker init: it resolves `Daytona.CreateSandbox` there,
+ * captures the alchemy runtime `envOf` needs, and provides
+ * `Daytona.CreateSandboxHttp` itself, so the Worker names neither. The stack
+ * merges `providers` beside the platform's. Swapping to E2B is replacing the
+ * module that calls this factory; the definition, the Worker, and the stack do
+ * not change.
+ *
+ * A construction failure is a defect: the only one `envOf` reports is a policy
+ * that names a sandbox `create.name` the adapter owns, a programmer error. A
+ * sandbox that cannot answer a call fails through the environment's own
+ * `FileError`/`ExecutionError`.
+ */
+// oxlint-disable-next-line effecttsgo/missing-pipeable-signature -- the base and policy are the whole provider input, like `CreateSandbox(base)`; a data-last overload would invent a self.
+export function workspace(
+  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders>,
+  policy: SandboxPolicy,
+  options: SandboxWorkspaceOptions & { readonly client: SandboxClient },
+): SandboxWorkspace<ReturnType<typeof daytonaProviders>, SandboxRuntime>;
+export function workspace(
+  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders>,
+  policy?: SandboxPolicy,
+  options?: SandboxWorkspaceOptions,
+): SandboxWorkspace<ReturnType<typeof daytonaProviders>, SandboxRuntime | DaytonaProviders>;
+export function workspace(
+  base: Snapshot | Effect.Effect<Snapshot, never, DaytonaProviders>,
+  policy: SandboxPolicy = {},
+  options: SandboxWorkspaceOptions = {},
+): SandboxWorkspace<ReturnType<typeof daytonaProviders>, SandboxRuntime | DaytonaProviders> {
+  const create = createOptionsOf(policy, options.create);
+  const envOptions: Mutable<SandboxEnvOptions> = { create };
+
+  if (options.name !== undefined) envOptions.name = options.name;
+
+  if (policy.cwd !== undefined) envOptions.cwd = policy.cwd;
+
+  // The client is resolved in the init, so a binding failure and a missing
+  // runtime are the Worker's problem, not the env's.
+  const env = Effect.gen(function* () {
+    const client =
+      options.client ?? (yield* CreateSandbox(base).pipe(Effect.provide(CreateSandboxHttp)));
+
+    return yield* envOf(client, envOptions);
+  }).pipe(Effect.orDie);
+
+  return { env, providers: daytonaProviders(), cwd: policy.cwd };
+}
+
+/** The policy's idle rule as Daytona's create options; an explicit override wins. */
+const createOptionsOf = (
+  policy: SandboxPolicy,
+  explicit?: CreateSandboxInput,
+): CreateSandboxInput => {
+  const mapped: Mutable<CreateSandboxInput> = {};
+
+  if (policy.idle !== undefined) {
+    mapped.autoStopInterval = Duration.toMinutes(policy.idle.after);
+
+    if (policy.idle.action === "delete") mapped.autoDeleteInterval = 0;
+  }
+
+  return { ...mapped, ...explicit };
+};
+
+/** The options objects this module builds field by field. */
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };

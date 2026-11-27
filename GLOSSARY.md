@@ -119,6 +119,20 @@ handler must defect, simulating a process death; the next activation over the
 same storage and alarm must recover from committed state. It is not a production
 error path.
 
+**Sandbox policy**
+
+`SandboxPolicy`: what an app asks of any sandbox provider — the idle rule
+(`after` and `action`, `suspend` or `delete`) and the conversation's `cwd`. A
+provider module turns it into its own create options; a policy the platform
+cannot express is rejected, not ignored.
+
+**Sandbox workspace**
+
+The value a provider module returns: `env` (the definition's `ExecutionEnv`),
+`providers` (the stack layer the composition root merges), and `cwd` (the
+definition's `agent.cwd`). Swapping providers replaces the module that produces
+it; the Worker and the definition do not change.
+
 **Model**
 
 A pi-ai provider/model reference, such as `{ provider: "openai", modelId: "..." }`.

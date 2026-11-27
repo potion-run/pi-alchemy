@@ -119,17 +119,21 @@ typed `AgentToolkitError` at construction.
 
 ## Sandboxes
 
-| Export             | What it does                                                                                                                                                                                                                   |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `envOf` `/E2B`     | The conversation's files and shell on one E2B sandbox; a paused sandbox is resumed. Pass `create.autoPause` to pause it instead of killing it. The result also carries `sandboxOf(conversationId)` and `kill(conversationId)`. |
-| `envOf` `/Daytona` | The same on Daytona, with the same `sandboxOf` and `kill`.                                                                                                                                                                     |
+| Export                                        | What it does                                                                                                                          |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace(base, policy, options)` `/E2B`     | The provider module: resolves the E2B client, maps the policy, provides `CreateSandboxHttp`, and returns `{ env, providers, cwd }`.   |
+| `workspace(base, policy, options)` `/Daytona` | The same on Daytona; the definition, Worker, and stack do not change when it replaces the E2B module.                                 |
+| `envOf(sandboxes, options)` `/E2B`            | The lower-level form for an app that owns the client. The result also carries `sandboxOf(conversationId)` and `kill(conversationId)`. |
+| `envOf(sandboxes, options)` `/Daytona`        | The same on Daytona, with the same `sandboxOf` and `kill`.                                                                            |
 
-Both return a pi-durable `ExecutionEnv` and keep one sandbox per conversation.
-The returned value is also callable with `sandboxOf(conversationId)` (the
-sandbox id plus a kill effect) and `kill(conversationId)`, so an app route can
-purge a workspace without reaching around the adapter. See
-[`sandboxes.md`](./sandboxes.md) for the definition `env`, the lifecycle, and
-the provider swap.
+A `workspace(...)` value is the recommended seam: `env` is the definition's
+`env`, `providers` is the stack layer the composition root merges, and `cwd` is
+the definition's `agent.cwd`. Both forms return a pi-durable `ExecutionEnv` and
+keep one sandbox per conversation; the returned value is callable with
+`sandboxOf(conversationId)` (the sandbox id plus a kill effect) and
+`kill(conversationId)`, so an app route can purge a workspace without reaching
+around the adapter. See [`sandboxes.md`](./sandboxes.md) for the policy, the
+lifecycle, and the provider swap.
 
 ## The published language
 
@@ -206,6 +210,7 @@ owns them, not by the module they happen to live in.
 | Wire schemas                    | `Accepted`, `AgentInfo`, `SubmissionSnapshot`, `ConversationFrame`, `ConversationListFrame`, `ConversationViewSchema`                                                                                                                                                                                                                                          |
 | Routing                         | `AgentRouteOptions`                                                                                                                                                                                                                                                                                                                                            |
 | Telemetry, transcript, models   | `AgentTelemetryOptions`, `PageLoader`, `TranscriptGap`, `ModelSecret`, `ModelLockOptions`, `ModelsFromSecrets`                                                                                                                                                                                                                                                 |
+| Sandboxes                       | `SandboxPolicy`, `SandboxIdlePolicy`, `SandboxWorkspace`, `SandboxEnv`, `SandboxEnvTarget`, `ConversationSandbox`                                                                                                                                                                                                                                              |
 
 ## Tests
 

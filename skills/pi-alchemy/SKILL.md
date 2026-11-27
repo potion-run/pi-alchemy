@@ -247,6 +247,7 @@ An agent turn has no `HttpServerRequest`; AgentApi does not persist an actor, so
 - `AgentApi.api.ts` publishes the surface. The web imports this, never the Harness.
 - The platform module owns the host: `CloudflareAgentPlatform` on Cloudflare, `RivetAgentPlatform` on Rivet, `MemoryAgentPlatform` in tests. It returns the conversation namespace; the Worker serves with `AgentApi.serve` and never names the class, binding, storage setting, or pool.
 - `Session.ts` owns an app-owned object surface: `CloudflareAgentSession`, the WebSocket/HTTP surface, and the alarm. Prefer the platform form unless the app needs its own Durable Object class.
+- The sandbox is one provider module: `E2B.workspace` or `Daytona.workspace` takes a base and a `SandboxPolicy` and returns `{ env, providers, cwd }`. The Worker yields `env`, the stack merges `providers`, and the definition takes `cwd`; swapping providers replaces that module, never the Worker or the definition.
 - `web/Agent.ts` owns the client: `makeAgentChat` for live views and writes
   (or `makeAgentAtoms`/`ChatApi.clientHttp` for the lower-level tag form), a
   transcript store for paging, and typed `AgentFailure` rendering.

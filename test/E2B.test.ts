@@ -1,4 +1,4 @@
-import type { CreateSandboxOptions } from "@alchemy.run/e2b";
+import { Template, type CreateSandboxOptions } from "@alchemy.run/e2b";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { ExecutionEnv, FileChange } from "@earendil-works/pi-durable/env";
@@ -20,6 +20,7 @@ import * as S from "effect/String";
 import {
   CONVERSATION_METADATA_KEY,
   envOf,
+  workspace,
   type SandboxEnvError,
   type SandboxClient,
   type SandboxEntry,
@@ -1082,4 +1083,47 @@ describe("E2B envOf", () => {
   for (const testCase of conformanceCases) {
     it.live(testCase.name, () => Effect.promise(() => testCase.run()));
   }
+
+  it.effect("maps the neutral idle policy to E2B's create options", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+
+      const Workspace = workspace(
+        Template("TestWorkspace", { image: "node:22-bookworm" }),
+        { idle: { after: "15 minutes", action: "suspend" }, cwd: "/workspace" },
+        { client: fake.client },
+      );
+
+      expect(Workspace.cwd).toBe("/workspace");
+
+      const env = yield* Workspace.env;
+
+      yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+
+      expect(fake.creates[0]).toMatchObject({
+        timeout: 900,
+        autoPause: true,
+        autoPauseMemory: false,
+      });
+    }).pipe(Effect.provide(RuntimeContext.phantom)),
+  );
+
+  it.effect("maps delete to a non-pausing timeout and lets a create override win", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+
+      const Workspace = workspace(
+        Template("TestWorkspace", { image: "node:22-bookworm" }),
+        { idle: { after: "1 minute", action: "delete" } },
+        { client: fake.client, create: { timeout: 5 } },
+      );
+
+      const env = yield* Workspace.env;
+
+      yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+
+      expect(fake.creates[0]).toMatchObject({ timeout: 5, autoPause: false });
+      expect(fake.creates[0]?.autoPauseMemory).toBeUndefined();
+    }).pipe(Effect.provide(RuntimeContext.phantom)),
+  );
 });

@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { Snapshot } from "@alchemy.run/daytona";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ConversationId, EnvTarget } from "@earendil-works/pi-durable";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -33,6 +34,7 @@ import * as Stream from "effect/Stream";
 import * as S from "effect/String";
 import {
   envOf,
+  workspace,
   type SandboxAck,
   type SandboxChild,
   type SandboxClient,
@@ -158,6 +160,8 @@ interface FakeSandbox {
 interface CreatedSandbox {
   name?: string;
   snapshot?: string;
+  autoStopInterval?: number;
+  autoDeleteInterval?: number;
 }
 
 interface Fake {
@@ -282,6 +286,13 @@ const makeFake = (): Promise<Fake> =>
           if (input?.name !== undefined) record.name = input.name;
 
           if (input?.snapshot !== undefined) record.snapshot = input.snapshot;
+
+          if (input?.autoStopInterval !== undefined)
+            record.autoStopInterval = input.autoStopInterval;
+
+          if (input?.autoDeleteInterval !== undefined)
+            record.autoDeleteInterval = input.autoDeleteInterval;
+
           created.push(record);
 
           return makeHandle(sandbox);
@@ -628,6 +639,7 @@ describe("Daytona envOf", () => {
         expect(fake.creates[0]).toStrictEqual({
           name: `agent-${String(ROOT_CONVERSATION_ID)}`,
           snapshot: "base-1",
+          autoStopInterval: 5,
         });
 
         const rejected = yield* envOf(fake.client, {
@@ -1265,4 +1277,48 @@ describe("Daytona envOf", () => {
   for (const testCase of conformanceCases) {
     it.live(testCase.name, () => Effect.promise(() => testCase.run()));
   }
+
+  it.effect("maps the neutral idle policy to Daytona's create options", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+
+        const Workspace = workspace(
+          Snapshot("TestWorkspace", { image: "node:22-bookworm" }),
+          { idle: { after: "15 minutes", action: "suspend" }, cwd: "work" },
+          { client: fake.client, name: "agent" },
+        );
+
+        expect(Workspace.cwd).toBe("work");
+
+        const env = yield* Workspace.env;
+
+        yield* Effect.promise(() => env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT));
+
+        expect(fake.creates[0]?.autoStopInterval).toBe(15);
+        expect(fake.creates[0]?.autoDeleteInterval).toBeUndefined();
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("maps delete to auto-stop plus auto-delete and lets a create override win", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+
+        const Workspace = workspace(
+          Snapshot("TestWorkspace", { image: "node:22-bookworm" }),
+          { idle: { after: "1 minute", action: "delete" } },
+          { client: fake.client, name: "agent", create: { autoStopInterval: 5 } },
+        );
+
+        const env = yield* Workspace.env;
+
+        yield* Effect.promise(() => env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT));
+
+        expect(fake.creates[0]?.autoStopInterval).toBe(5);
+        expect(fake.creates[0]?.autoDeleteInterval).toBe(0);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
 });
