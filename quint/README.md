@@ -30,14 +30,18 @@ both files, the sampled invariant check, and the tests. It is deliberately
   terminal, and disables every step; a register left behind cannot reopen it
   (`scopeOwnsHarness`).
 - **Crash-stop eviction.** The alarm register and committed storage survive an
-  eviction; the in-memory memo and Harness do not. A fallback alarm is armed
-  by host construction and again before the Harness opens, so an eviction
-  between arming and opening is recovered when the alarm fires
+  eviction; the in-memory memo and Harness do not. `crashAction` drops
+  `hostBuilt`, and the object's constructor runs `buildHostAction` on the next
+  activation before the alarm handler. A fallback alarm is armed by host
+  construction and again before the Harness opens, so an eviction between
+  arming and opening is recovered when the alarm fires
   (`crashRecoveredByAlarm`).
 - **Failed alarm write.** `failAlarmWriteAction` models `onWake`'s rejected
-  write; `abortAfterFailedWriteAction` resets the object, host construction
-  re-arms the fallback, and the next alarm opens the Harness
-  (`abortRecoveredByAlarm`).
+  write: it empties the register and sets `alarmWriteFailed`, so the strict
+  `alarmTracksWake` sees the lost wake. `abortAfterFailedWriteAction` resets
+  the object, host construction re-arms the fallback, and the next alarm opens
+  the Harness (`abortRecoveredByAlarm`). The failure injection is not in
+  `step`; the tests and the audit file call it directly.
 - **No host, no open.** An alarm that fires with no host memo only clears the
   register and records the refusal; it never opens a Harness
   (`noHostAlarmReached`).
@@ -54,6 +58,9 @@ both files, the sampled invariant check, and the tests. It is deliberately
   only its ordering guarantee.
 - Liveness. The invariants are safety properties; a crash before the fallback
   is armed leaves an object with no alarm, which is allowed by the model.
+- A platform without `abort` (Rivet). `agentAlarm` re-arms the fallback after a
+  recorded failed wake; `test/AgentHostSeam.test.ts` covers that path, but this
+  model only arms the Cloudflare abort path.
 
 ## Why `alarmTracksWake` is not `alarm == alarmTime(wake, now)`
 
@@ -78,10 +85,10 @@ distinction is why `tickAction` leaves the register alone.
 
 - `twoAcquiresShareOneHarnessTest` — arm, open, acquire twice; the Harness
   opened once and both calls share it.
-- `crashBeforeOpenRecoversByAlarmTest` — arm, evict, five ticks, alarm; the
-  cold path opens root and records the recovery. Five ticks advance `now` by at
-  least `HEARTBEAT` for every nondeterministic delta, so the assertion is not
-  seed-dependent.
+- `crashBeforeOpenRecoversByAlarmTest` — arm, evict, rebuild the host the way
+  the constructor does on wake, five ticks, alarm; the cold path opens root
+  and records the recovery. Five ticks advance `now` by at least `HEARTBEAT`
+  for every nondeterministic delta, so the assertion is not seed-dependent.
 - `scopeCloseIsTerminalTest` — close the scope, then `step.fail()`: no action
   is enabled, no Harness is open, and the open counter is back to zero.
 - `startWorkNeedsPreArmTest` — `startWorkAction` is disabled before a pre-arm.
@@ -116,14 +123,15 @@ pnpm exec quint run quint/AgentHostSeam.qnt --main=seam --max-steps 16 \
   --invariants scopeOwnsHarness --invariants workStartsPreArmed \
   --witnesses twoCallersShareHarness --witnesses crashRecoveredByAlarm \
   --witnesses scopeClosedReached --witnesses wakeRecommitted \
-  --witnesses preArmedBeforeWork --witnesses abortRecoveredByAlarm \
-  --witnesses noHostAlarmReached
+  --witnesses preArmedBeforeWork --witnesses noHostAlarmReached
 pnpm exec quint test quint/AgentHostSeamTest.qnt
 ```
 
 `pnpm verify:seam` runs the original core invariant/witness set from
 `package.json`; the extra flags above are the fuller local check and can be
-added to the same command.
+added to the same command. `abortRecoveredByAlarm` is not in the sampled
+`step`: a failed write is injected by `failedAlarmWriteRecoversByAbortTest`,
+where the abort/rebuild path is asserted directly.
 
 `--witnesses` is deprecated in Quint 0.34 in favour of observations, but an
 observation stops at the first trace that reaches it and cannot report a count

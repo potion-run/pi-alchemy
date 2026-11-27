@@ -20,6 +20,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Tool from "effect/ai/Tool";
 import * as Toolkit from "effect/ai/Toolkit";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Array from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -30,6 +31,20 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 import { AgentToolkitError, Registry } from "../src/Domain.ts";
 import { MemoryHost, PiDurable } from "../src/index.ts";
+
+/** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => boolean,
+): void =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 200, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
 
 const toolResultOf = (entries: ReadonlyArray<EntryRecord>): Option.Option<ToolResultMessage> =>
   Array.findFirst(
@@ -140,6 +155,28 @@ const explodeBridge = Registry.fromToolkit({
   }),
 });
 
+const AlphaRpc = Rpc.make("Alpha", {
+  payload: { value: Schema.String },
+  success: Schema.String,
+});
+
+const BetaRpc = Rpc.make("Beta", {
+  payload: {},
+  success: Schema.String,
+});
+
+const GammaRpc = Rpc.make("Gamma", {
+  payload: { value: Schema.Int },
+  success: Schema.String,
+});
+
+const ExposureGroup = RpcGroup.make(AlphaRpc, BetaRpc, GammaRpc);
+
+const exposureTags = ["Alpha", "Beta", "Gamma"] as const;
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- the flat RPC client is the bridge's boundary; the property inspects the installed tools and never calls it.
+const unusedClient = Effect.succeed((_tag: string, _payload: unknown) => Effect.succeed("unused"));
+
 const LookupRpc = Rpc.make("Lookup", {
   payload: { key: Schema.String },
   success: Schema.Struct({ value: Schema.String }),
@@ -166,7 +203,41 @@ const rpcBridge = Registry.fromRpcGroup({
   describe: () => "Look up a key through the Api.",
 });
 
+const exposureMasks = Arbitrary.all(
+  Array.map(exposureTags, () => Arbitrary.schema(Schema.Boolean)),
+);
+
 describe("Registry.fromRpcGroup", () => {
+  property(
+    "publishes exactly the exposed one-shot calls under the API's name",
+    exposureMasks,
+    (mask) => {
+      const expose = Array.filter(exposureTags, (_tag, index) => mask[index] === true);
+
+      const bridge = Registry.fromRpcGroup({
+        apiName: "Api",
+        group: ExposureGroup,
+        client: unusedClient,
+        expose,
+      });
+
+      const tools = bridge.registry.snapshot().tools();
+      const names = Array.map(tools, (entry) => entry.tool.name);
+      const descriptions = Array.map(tools, (entry) => entry.tool.description);
+      const expectedNames = Array.map(expose, (tag) => `Api_${tag}`);
+      const expectedDescriptions = Array.map(expose, (tag) => `Call the ${tag} call.`);
+
+      return (
+        names.length === expose.length &&
+        Array.every(names, (name, index) => name === expectedNames[index]) &&
+        Array.every(
+          descriptions,
+          (description, index) => description === expectedDescriptions[index],
+        )
+      );
+    },
+  );
+
   it("installs one tool per exposed one-shot RPC", () => {
     const tools = rpcBridge.registry.snapshot().tools();
 

@@ -24,7 +24,9 @@ module, `workspace(base, policy)`, which returns `{ env, providers, cwd }`. The
 adapter keeps one sandbox per conversation: it stamps the conversation id,
 resumes the sandbox it finds, and only creates one when the conversation has
 none. The sandbox outlives the process; a paused, stopped, or archived sandbox
-is resumed on the next use.
+is resumed on the next use, and the lease is revalidated on every use (`envOf`
+reconnects on E2B and runs Daytona's ensure-started check), so a sandbox that
+changed state between calls is recovered.
 
 ## Compose a provider
 

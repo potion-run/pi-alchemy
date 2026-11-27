@@ -43,6 +43,8 @@ interface FakeSandbox {
   // oxlint-disable-next-line enfect/prefer-option-over-null -- the fake stores the peer's `SandboxMetadata` verbatim, whose absent values are `undefined`; `Option` would stop it matching the create options the client receives.
   readonly metadata: Readonly<Record<string, string | undefined>>;
   readonly files: Map<string, FakeNode>;
+  readonly removes: string[];
+  readonly removeFailures: { value: number };
 }
 
 interface FakeStart {
@@ -169,6 +171,14 @@ const filesOf = (
       : Effect.succeed(entryOf(path, node));
   },
   remove: (path) => {
+    sandbox.removes.push(path);
+
+    if (sandbox.removeFailures.value > 0) {
+      sandbox.removeFailures.value -= 1;
+
+      return Effect.fail(SandboxRefused.make({ message: `could not remove ${path}` }));
+    }
+
     if (!sandbox.files.has(path)) return Effect.fail(sandboxFailure(path));
 
     for (const candidate of sandbox.files.keys()) {
@@ -307,6 +317,8 @@ const makeFakeE2B = (): FakeE2B => {
         id: `sandbox-${next}`,
         metadata: options?.metadata ?? {},
         files: new Map([["/", { kind: "directory" }]]),
+        removes: [],
+        removeFailures: { value: 0 },
       };
 
       sandboxes.set(sandbox.id, sandbox);
@@ -500,7 +512,25 @@ describe("E2B envOf", () => {
       expect(first.id).not.toBe(second.id);
       expect(again.id).toBe(first.id);
       expect(fake.creates).toHaveLength(2);
-      expect(fake.connects).toStrictEqual([]);
+      expect(fake.connects).toStrictEqual(["sandbox-1", "sandbox-2", "sandbox-1"]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reopens a conversation's sandbox when it was removed between uses", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+      const first = yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+
+      fake.sandboxes.delete("sandbox-1");
+
+      const second = yield* Effect.promise(() =>
+        env({ conversationId: alice }, BACKGROUND_CONTEXT),
+      );
+
+      expect(first.id).toBe("e2b:sandbox-1");
+      expect(second.id).toBe("e2b:sandbox-2");
+      expect(fake.creates).toHaveLength(2);
     }).pipe(Effect.provide(TestRuntime)),
   );
 
@@ -514,7 +544,7 @@ describe("E2B envOf", () => {
       expect(restarted.id).toBe(first.id);
       expect(other.id).not.toBe(first.id);
       expect(fake.creates).toHaveLength(2);
-      expect(fake.connects).toStrictEqual(["sandbox-1"]);
+      expect(fake.connects).toStrictEqual(["sandbox-1", "sandbox-1", "sandbox-1", "sandbox-2"]);
     }).pipe(Effect.provide(TestRuntime)),
   );
 
@@ -583,6 +613,31 @@ describe("E2B envOf", () => {
 
       expect(again.sandboxId).toBe(first.sandboxId);
       expect(fake.creates).toHaveLength(1);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("retries a temp path whose cleanup removal failed", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* builtFor(fake.client, alice);
+
+      const made = yield* Effect.promise(() => env.createTempDir("work", BACKGROUND_CONTEXT));
+
+      if (!made.ok) throw new Error(made.error.message);
+
+      const sandbox = fake.sandboxes.get("sandbox-1");
+
+      if (sandbox === undefined) throw new Error("expected the conversation's sandbox");
+
+      sandbox.removeFailures.value = 1;
+
+      yield* Effect.promise(() => env.cleanup(BACKGROUND_CONTEXT));
+
+      expect(Arr.filter(sandbox.removes, (path) => path === made.value)).toHaveLength(1);
+
+      yield* Effect.promise(() => env.cleanup(BACKGROUND_CONTEXT));
+
+      expect(Arr.filter(sandbox.removes, (path) => path === made.value)).toHaveLength(2);
     }).pipe(Effect.provide(TestRuntime)),
   );
 

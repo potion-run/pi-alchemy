@@ -527,10 +527,13 @@ export const sandboxEnvironmentOf = (
       );
 
       for (const path of paths) {
-        await provider.remove(path, true, cleanupContext);
-      }
+        const removed = await provider.remove(path, true, cleanupContext);
 
-      tempPaths.clear();
+        // A path the provider no longer has is clean; one whose removal failed
+        // stays tracked so a later cleanup can retry it instead of forgetting
+        // the file the sandbox still holds.
+        if (removed.ok || removed.error.code === "not_found") tempPaths.delete(path);
+      }
     },
 
     exec: async (command, options, context) => {

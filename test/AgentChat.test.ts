@@ -433,6 +433,25 @@ describe("AgentChat", () => {
       ),
     );
 
+    it.effect("settles a live read for a missing conversation instead of retrying forever", () =>
+      Effect.gen(function* () {
+        const agent = yield* PiDurable({ models });
+        const { chat, registry } = yield* openChat(agent);
+        const conversation = chat.conversation(999_999);
+
+        yield* Effect.sync(() => registry.mount(conversation.view));
+
+        const failure = yield* awaitSettled(
+          registry,
+          conversation.view,
+          (value) => (AsyncResult.isFailure(value) ? Option.some(value) : Option.none()),
+          "the missing-conversation failure",
+        );
+
+        expect(AsyncResult.isFailure(failure)).toBe(true);
+      }),
+    );
+
     it.effect("reaches the live activity task graph", () =>
       Effect.gen(function* () {
         const agent = yield* PiDurable({ models });

@@ -13,6 +13,7 @@ import type {
   TaskGraphNode,
   TaskGraphState,
 } from "@earendil-works/pi-durable";
+import * as Arr from "effect/Array";
 import * as Schema from "effect/Schema";
 
 /**
@@ -229,6 +230,14 @@ export const ConversationFrameSchema: Schema.Codec<
 );
 
 /**
+ * Whether a watch's ops replace the whole view. A watch that recovers from a
+ * source failure sends its next value as a root set (`[["r", value]]`); the
+ * client applies it in place and clears any stale failure banner.
+ */
+export const isRootReplacement = (ops: ReadonlyArray<Op>): boolean =>
+  Arr.some(ops, (op) => op[0] === "r");
+
+/**
  * The live conversation list. The first frame is the full list; each later
  * frame is one committed conversation record to upsert by `id`.
  */
@@ -251,7 +260,12 @@ export const ConversationListFrameSchema: Schema.Codec<
   ]),
 );
 
-/** The idempotency key a client sends with a write, carried as the submission's `requestId`. */
+/**
+ * The idempotency key a client sends with a write, carried as the submission's
+ * `requestId`. Submission ids are scoped to their conversation; a create/fork
+ * id is a session-wide receipt. The two ledgers are separate, so use a fresh id
+ * per command.
+ */
 export const CommandId = Schema.String.pipe(Schema.check(Schema.isMinLength(1)));
 
 /**

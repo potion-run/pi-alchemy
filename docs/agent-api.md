@@ -118,6 +118,12 @@ const info = yield* chat.get(call);
 const configured = yield* chat.configure({ thinkingLevel: "high" }, call);
 ```
 
+`commandId` is an idempotency key, not one global namespace: a submission's id
+is scoped to its conversation (it becomes that submission's `requestId`), while
+a create/fork id is a session-wide receipt. Use a fresh id for every command;
+reusing one across a submit and a create is not a conflict today, and is not a
+retry of either.
+
 ## In process, and as a tool
 
 ```typescript docs/snippets/agent-tools.ts#calls

@@ -52,7 +52,7 @@ import {
   joinPath,
   resolvePath,
   sandboxEnvError,
-  memoizeOpen,
+  memoizeLease,
   type SandboxChild as SandboxEnvChild,
   type SandboxOutput as SandboxEnvOutput,
   type SandboxRunExit,
@@ -232,6 +232,15 @@ const fileCodeOf = (failure: SandboxFailure): FileErrorCode => {
   }
 
   return "unknown";
+};
+
+/** Whether a failed refresh means the sandbox was killed or removed, not a transient API failure. */
+const missingSandbox = (cause: unknown): boolean => {
+  if (!Schema.is(SandboxEnvError)(cause)) return false;
+
+  const failure = cause.cause;
+
+  return Predicate.isTagged(failure, "NotFound") || Predicate.isTagged(failure, "SandboxNotFound");
 };
 
 const fileErrorOf = (
@@ -577,7 +586,18 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
     );
   };
 
-  const sandboxFor = memoizeOpen(open);
+  const reconnect = (sandbox: SandboxHandle, _conversationId: ConversationId, context: PiContext) =>
+    attempt(
+      sandboxes.connect(sandbox.sandboxId),
+      `could not resume sandbox ${sandbox.sandboxId}`,
+      "kill the stale sandbox with `env.kill(conversationId)` and let the next `env` call create a new one",
+      context,
+    );
+
+  // `open` finds or creates the sandbox; every later use resumes it through
+  // `connect`, E2B's own "get me a running sandbox" call. Auto-pause can stop
+  // the handle between uses, and a killed sandbox is reopened.
+  const sandboxFor = memoizeLease(open, reconnect, missingSandbox);
 
   const kill = (conversationId: ConversationId): Effect.Effect<void, SandboxEnvError> =>
     Effect.tryPromise({

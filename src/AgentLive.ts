@@ -167,6 +167,8 @@ const makeTransport = (
     const ready = yield* Latch.make();
     const bySocket = new Map<AgentLiveSocket, Connection>();
     const byId = new Map<number, Connection>();
+    /** Sockets this transport accepted or found on restore; an app socket is never in it. */
+    const owned = new WeakSet<AgentLiveSocket>();
     const closed = new WeakSet<AgentLiveSocket>();
     const nextId = { value: 0 };
     const restoring = { value: true };
@@ -259,6 +261,7 @@ const makeTransport = (
     const unregister = (socket: AgentLiveSocket) =>
       Effect.gen(function* () {
         yield* Effect.sync(() => {
+          owned.delete(socket);
           closed.add(socket);
           const connection = bySocket.get(socket);
 
@@ -272,14 +275,20 @@ const makeTransport = (
         yield* syncHeartbeat;
       });
 
-    const close = (socket: AgentLiveSocket, code = 1012, reason = restartReason) =>
-      bySocket.has(socket)
-        ? settleHook(() => socket.close(code, reason)).pipe(
-            Effect.ensuring(unregister(socket)),
-            Effect.catchCause(() => abort(sockets, "Unable to close RPC WebSocket")),
-            Effect.uninterruptible,
-          )
-        : Effect.void;
+    const close = (socket: AgentLiveSocket, code = 1012, reason = restartReason) => {
+      if (closed.has(socket) || !owned.has(socket)) return Effect.void;
+
+      // Mark before asking the platform to close: its close event can call
+      // `webSocketClose` before `unregister` runs, and a second close would
+      // abort an object that is already shutting the socket down.
+      closed.add(socket);
+
+      return settleHook(() => socket.close(code, reason)).pipe(
+        Effect.ensuring(unregister(socket)),
+        Effect.catchCause(() => abort(sockets, "Unable to close RPC WebSocket")),
+        Effect.uninterruptible,
+      );
+    };
 
     const register = (socket: AgentLiveSocket, id: number): Connection => {
       const connection: Connection = {
@@ -298,6 +307,8 @@ const makeTransport = (
     };
 
     for (const socket of yield* sockets.all(socketTag)) {
+      yield* Effect.sync(() => owned.add(socket));
+
       yield* Effect.gen(function* () {
         const attachment = yield* Effect.sync(() => socket.deserializeAttachment());
 
@@ -424,6 +435,8 @@ const makeTransport = (
         return yield* Effect.gen(function* () {
           const [response, socket] = yield* sockets.accept([socketTag]);
           accepted = Option.some(socket);
+
+          yield* Effect.sync(() => owned.add(socket));
 
           const connection = yield* Effect.sync(() => register(socket, nextId.value));
 
