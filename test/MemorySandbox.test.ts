@@ -9,6 +9,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { Agent, MemoryHost, PiDurable } from "../src/index.ts";
 import * as MemorySandbox from "../src/MemorySandbox.ts";
 
@@ -71,6 +72,34 @@ describe("MemorySandbox", () => {
 
         const after = yield* sandboxEnv.sandboxOf(ROOT_CONVERSATION_ID);
         expect(after.sandboxId).toBe(sandbox.sandboxId);
+      }),
+    ),
+  );
+
+  it.effect("reports a sandbox only for a conversation this process has opened", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const directory = yield* temporaryDirectory;
+        const workspace = MemorySandbox.workspace({ cwd: directory });
+        const sandboxEnv = yield* workspace.env;
+
+        const absent = yield* sandboxEnv.existing(ROOT_CONVERSATION_ID);
+
+        expect(absent).toStrictEqual(Option.none());
+
+        yield* Effect.promise(() =>
+          sandboxEnv({ conversationId: ROOT_CONVERSATION_ID }, BACKGROUND_CONTEXT),
+        );
+
+        const found = yield* sandboxEnv.existing(ROOT_CONVERSATION_ID);
+
+        expect(Option.getOrUndefined(found)?.sandboxId).toBe(`memory:${ROOT_CONVERSATION_ID}`);
+
+        yield* sandboxEnv.kill(ROOT_CONVERSATION_ID);
+
+        const killed = yield* sandboxEnv.existing(ROOT_CONVERSATION_ID);
+
+        expect(killed).toStrictEqual(Option.none());
       }),
     ),
   );

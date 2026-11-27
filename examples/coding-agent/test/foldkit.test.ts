@@ -34,6 +34,52 @@ const ready = (): Model => {
 };
 
 describe("foldkit session update", () => {
+  it("asks the Api for the conversation's settings when the page opens", () => {
+    expect(init(flags).commands?.[0]).toMatchObject({ name: "Agent.get" });
+  });
+
+  it("treats an absent workspace as a state, not a failure", () => {
+    const absent = update(ready(), Message.FoundNoWorkspace());
+
+    expect(absent.model.workspaceStatus).toBe("absent");
+    expect(absent.model.workspace).toStrictEqual([]);
+    expect(absent.model.error).toBeUndefined();
+  });
+
+  it("sends a model change through the published configure call", () => {
+    const model = update(
+      ready(),
+      Message.ReceivedAgentInfo({
+        info: {
+          model: { provider: "openai", modelId: "gpt-6-luna" },
+          thinkingLevel: "off",
+          tools: [],
+        },
+      }),
+    ).model;
+    const changed = update(
+      model,
+      Message.ChangedModel({ provider: "openai", modelId: "gpt-6-sol" }),
+    );
+
+    expect(changed.model.settingsStatus).toBe("loading");
+    expect(changed.commands?.[0]).toMatchObject({
+      name: "Conversation.configure",
+      args: {
+        conversationId: ROOT_CONVERSATION_ID,
+        model: { provider: "openai", modelId: "gpt-6-sol" },
+      },
+    });
+  });
+
+  it("ignores a thinking level the page does not offer", () => {
+    const model = ready();
+
+    expect(update(model, Message.ChangedThinkingLevel({ level: "impossible" }))).toStrictEqual({
+      model,
+    });
+  });
+
   it("loads the workspace when the first conversation view arrives", () => {
     const result = update(init(flags).model, Message.ReceivedConversationView({ view: view() }));
 
@@ -86,12 +132,12 @@ describe("foldkit session update", () => {
 
     expect(result.model.draft).toBe("");
     expect(result.model.submitting).toBe(true);
-    expect(result.model.commandIds.sent).toBe(1);
+    expect(result.model.commandIds.sent).toBe(model.commandIds.sent + 1);
     expect(result.commands?.[0]).toMatchObject({
       name: "Submit",
       args: {
         conversationId: ROOT_CONVERSATION_ID,
-        commandId: "test:0",
+        commandId: `test:${model.commandIds.sent}`,
         draft: {
           type: "input",
           content: "add a test",

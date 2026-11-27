@@ -75,7 +75,7 @@ export {
 
 export type { AgentFailure, AgentReadFailure, MiddlewareErrors } from "./AgentFailure.ts";
 
-export { ConversationViewSchema } from "./Protocol.ts";
+export { AgentInfoSchema, ConversationViewSchema } from "./Protocol.ts";
 
 export type {
   AgentInfo,

@@ -164,6 +164,10 @@ describe("worker fetch", () => {
           const fetch = workerFetch(conversations);
           const scope = yield* Effect.scope;
 
+          yield* Effect.promise(() =>
+            env({ conversationId: ROOT_CONVERSATION_ID }, BACKGROUND_CONTEXT),
+          );
+
           const preview = yield* ask(
             fetch,
             scope,
@@ -231,8 +235,8 @@ describe("worker fetch", () => {
           expect(HttpServerResponse.toWeb(refused).status).toBe(405);
           expect(HttpServerResponse.toWeb(refused).headers.get("allow")).toBe("POST");
 
-          // `MemorySandbox` shares the directory, so the files survive; the
-          // listing proves the reset left the workspace readable.
+          // The second reset left the conversation with no sandbox, so the tree
+          // says so instead of starting one behind the panel.
           const listed = yield* ask(
             fetch,
             scope,
@@ -241,7 +245,27 @@ describe("worker fetch", () => {
           const listing = yield* jsonOf(WorkspaceListingResult, listed);
 
           expect(HttpServerResponse.toWeb(listed).status).toBe(200);
-          expect(listing.ok).toBe(true);
+          expect(listing).toStrictEqual({
+            ok: false,
+            reason: "no-workspace",
+            error:
+              "This conversation has no workspace yet. Send a message and the agent's first command starts one.",
+          });
+
+          // `MemorySandbox` shares the directory, so opening one again reads the
+          // files the first workspace wrote.
+          yield* Effect.promise(() =>
+            env({ conversationId: ROOT_CONVERSATION_ID }, BACKGROUND_CONTEXT),
+          );
+
+          const relisted = yield* ask(
+            fetch,
+            scope,
+            `https://agent.test${sessionWorkspaceFilesPath("demo")}`,
+          );
+          const relisting = yield* jsonOf(WorkspaceListingResult, relisted);
+
+          expect(relisting.ok).toBe(true);
         }),
       ),
     );

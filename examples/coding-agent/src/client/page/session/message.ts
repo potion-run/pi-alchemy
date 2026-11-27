@@ -1,4 +1,4 @@
-import { ConversationViewSchema } from "@potion.run/pi-alchemy";
+import { AgentInfoSchema, ConversationViewSchema } from "@potion.run/pi-alchemy";
 import * as Schema from "effect/Schema";
 import { defineMessageUnion } from "foldkit/message";
 import { WorkspaceFile, WorkspaceListing } from "../../../workspace-wire.ts";
@@ -18,6 +18,7 @@ export const Message = defineMessageUnion({
   RequestedWorkspace: {},
   RequestedReset: {},
   ReceivedWorkspace: { listing: WorkspaceListing },
+  FoundNoWorkspace: {},
   ResetWorkspace: {},
   FailedWorkspace: { reason: Schema.String },
   FailedReset: { reason: Schema.String },
@@ -26,6 +27,10 @@ export const Message = defineMessageUnion({
   ReceivedFile: { file: WorkspaceFile },
   FailedFile: { reason: Schema.String },
   ChangedSidebar: { sidebar: Sidebar },
+  ReceivedAgentInfo: { info: AgentInfoSchema },
+  FailedAgentInfo: { reason: Schema.String },
+  ChangedModel: { provider: Schema.String, modelId: Schema.String },
+  ChangedThinkingLevel: { level: Schema.String },
 });
 
 export type Message = typeof Message.Type;

@@ -31,6 +31,9 @@ export default CodingWorker.make(
     const agent = {
       model: DEFAULT_MODEL,
       thinkingLevel: "off" as const,
+      // A coding loop is long, but not unbounded: the run ends `unanswered` at
+      // the limit, and the conversation keeps everything it did.
+      maxTurns: 200,
       ...(Workspace.cwd === undefined ? {} : { cwd: Workspace.cwd }),
     };
 

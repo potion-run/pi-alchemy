@@ -290,6 +290,14 @@ const killFailure = (name: string, cause: unknown): SandboxEnvError =>
     cause,
   );
 
+const checkFailure = (name: string, cause: unknown): SandboxEnvError =>
+  sandboxEnvError(
+    `The conversation's Daytona sandbox \`${name}\` could not be checked`,
+    `${faultMessage(cause)}.`,
+    "retry the request, and check that the Daytona binding is available and that the sandbox was not deleted",
+    cause,
+  );
+
 const invalidPrefixError = (prefix: string): SandboxEnvError =>
   SandboxEnvError.make({
     message: `The sandbox name prefix "${prefix}" is not a valid Daytona name. Daytona accepts letters, digits, dots, underscores and hyphens, starting with a letter or digit. Fix: pass \`envOf(sandboxes, { name: "${prefix.replaceAll(/[^A-Za-z0-9._-]/g, "-")}" })\` with a stack and stage suffix.`,
@@ -739,6 +747,33 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
           : environmentFailure("could not open the conversation's sandbox", cause),
     });
 
+  const existing = (
+    conversationId: ConversationId,
+  ): Effect.Effect<Option.Option<ConversationSandbox>, SandboxEnvError> => {
+    const name = sandboxName(prefix, String(conversationId));
+
+    return Effect.tryPromise({
+      try: async () => {
+        const handle = await run(sandboxes.get(name), BACKGROUND_CONTEXT);
+
+        if (handle === undefined) return Option.none<ConversationSandbox>();
+
+        const observed = await run(handle.getSandbox(), BACKGROUND_CONTEXT);
+
+        // `ensureSandbox` replaces a gone or unrecoverable sandbox, so reporting
+        // it here would promise files the next use boots from the image.
+        const replaced =
+          (observed.state !== undefined && isGone(observed.state)) ||
+          (isFailed(observed.state) && observed.recoverable !== true);
+
+        return replaced
+          ? Option.none<ConversationSandbox>()
+          : Option.some({ sandboxId: handle.sandboxId, kill: kill(conversationId) });
+      },
+      catch: (cause) => (Schema.is(SandboxEnvError)(cause) ? cause : checkFailure(name, cause)),
+    });
+  };
+
   const env = (target: SandboxEnvTarget, callContext: Context) =>
     openFor(String(target.conversationId), callContext).then(({ sandbox, workdir, home }) =>
       sandboxEnvironmentOf(providerOf(sandbox, home, workdir, run), {
@@ -751,7 +786,7 @@ export const envOf = Effect.fn("Daytona.envOf")(function* (
       }),
     );
 
-  return Object.assign(env, { sandboxOf, kill });
+  return Object.assign(env, { existing, sandboxOf, kill });
 });
 
 interface OpenedSandbox {

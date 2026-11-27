@@ -124,8 +124,8 @@ typed `AgentToolkitError` at construction.
 | `workspace(base, policy, options)` `/E2B`     | The provider module: lowers a portable `SandboxImage` (or takes an E2B base), maps the policy, creates `cwd`, provides `CreateSandboxHttp`, and returns `{ env, providers, cwd }`. |
 | `workspace(base, policy, options)` `/Daytona` | The same on Daytona; the definition, Worker, and stack do not change when it replaces the E2B module.                                                                              |
 | `workspace(options)` `/MemorySandbox`         | The in-process provider: one `NodeExecutionEnv` per conversation, no credentials, no isolation.                                                                                    |
-| `envOf(sandboxes, options)` `/E2B`            | The lower-level form for an app that owns the client. The result also carries `sandboxOf(conversationId)` and `kill(conversationId)`.                                              |
-| `envOf(sandboxes, options)` `/Daytona`        | The same on Daytona, with the same `sandboxOf` and `kill`.                                                                                                                         |
+| `envOf(sandboxes, options)` `/E2B`            | The lower-level form for an app that owns the client. The result also carries `existing(conversationId)`, `sandboxOf(conversationId)`, and `kill(conversationId)`.                 |
+| `envOf(sandboxes, options)` `/Daytona`        | The same on Daytona, with the same `existing`, `sandboxOf`, and `kill`.                                                                                                            |
 
 A `workspace(...)` value is the recommended seam: `env` is the definition's
 `env`, `providers` is the stack layer the composition root merges, and `cwd` is
@@ -133,10 +133,12 @@ the definition's `agent.cwd`. The provider lowers a `SandboxImage` (one of
 `image`/`dockerfile`, optional `run` steps) and creates `cwd` for the sandbox
 user, so the provider module names no home path. Both forms return a pi-durable
 `ExecutionEnv` and keep one sandbox per conversation; the returned value is
-callable with `sandboxOf(conversationId)` (the sandbox id plus a kill effect) and
-`kill(conversationId)`, so an app route can purge a workspace without reaching
-around the adapter. See [`sandboxes.md`](./sandboxes.md) for the policy, the
-lifecycle, and the provider swap.
+callable with `existing(conversationId)` (the sandbox when the provider still
+has one, without creating one), `sandboxOf(conversationId)` (the sandbox id plus
+a kill effect), and `kill(conversationId)`, so an app route can read, find, or
+purge a workspace without reaching around the adapter. See
+[`sandboxes.md`](./sandboxes.md) for the policy, the lifecycle, and the provider
+swap.
 
 ## The published language
 
@@ -211,7 +213,7 @@ owns them, not by the module they happen to live in.
 | Api server helpers              | `agentApiFetch`, `agentApiServe`, `agentApiForward`, `agentApiLayer`, `makeAgentApi`, `agentRemoteOfRpc`, `remoteHandlersOf`, `isAgentOneShotTag`                                                                                                                                                                                                              |
 | Atoms, chat, and Foldkit        | `AgentAtomsOptions`, `AgentChatOptions`, `AgentChatConversation`, `AgentChatSubmitInput`, `AgentChatCreateConversationInput`, `AgentChatForkConversationInput`, `AgentChatConfigureConversationInput`                                                                                                                                                          |
 | Object and live transport       | `AgentObjectOptions`, `AgentObjectCore`, `AgentObjectError`, `AgentObjectFetch`, `AgentObjectRuntime`, `HibernatingAgentLive`, `HibernatingAgentLiveOptions`, `MemoryAgentObjectOptions`, `MemoryAgentSocketHandlers`, `MemoryAgentSocketPair`, `MemoryAgentSockets`                                                                                           |
-| Wire schemas                    | `Accepted`, `AgentInfo`, `SubmissionSnapshot`, `ConversationFrame`, `ConversationListFrame`, `ConversationViewSchema`                                                                                                                                                                                                                                          |
+| Wire schemas                    | `Accepted`, `AgentInfo`, `AgentInfoSchema`, `SubmissionSnapshot`, `ConversationFrame`, `ConversationListFrame`, `ConversationViewSchema`                                                                                                                                                                                                                       |
 | Routing                         | `AgentRouteOptions`                                                                                                                                                                                                                                                                                                                                            |
 | Telemetry, transcript, models   | `AgentTelemetryOptions`, `PageLoader`, `TranscriptGap`, `ModelSecret`, `ModelLockOptions`, `ModelsFromSecrets`                                                                                                                                                                                                                                                 |
 | Sandboxes                       | `SandboxPolicy`, `SandboxIdlePolicy`, `SandboxImage`, `SandboxWorkspace`, `SandboxEnv`, `SandboxEnvTarget`, `ConversationSandbox`                                                                                                                                                                                                                              |

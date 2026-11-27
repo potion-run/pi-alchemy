@@ -80,7 +80,9 @@ export const LoadWorkspace = Command.define("LoadWorkspace", {
         onSuccess: (result) =>
           result.ok
             ? Message.ReceivedWorkspace({ listing: result.listing })
-            : Message.FailedWorkspace({ reason: result.error }),
+            : result.reason === "no-workspace"
+              ? Message.FoundNoWorkspace()
+              : Message.FailedWorkspace({ reason: result.error }),
       }),
     ),
 });

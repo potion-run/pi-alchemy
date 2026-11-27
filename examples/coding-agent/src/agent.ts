@@ -4,10 +4,13 @@ import { obj, opt, str } from "@earendil-works/pi-schema";
 import { listWorkspace, workspaceTextOf } from "./workspace-listing.ts";
 
 /**
- * The model the conversation starts with. The Worker's catalog is the source
- * of truth; this reference only names one entry in it.
+ * The model the conversation starts with. The Worker's catalog is the source of
+ * truth, so the pickable list lives in `models.ts` beside it.
  */
-export const DEFAULT_MODEL = { provider: "openai", modelId: "gpt-6-luna" } as const;
+export { DEFAULT_MODEL } from "./models.ts";
+
+/** What a workspace failure that never reached a mutation says to the model. */
+const NO_WORKSPACE = "Nothing ran; retrying is safe.";
 
 const listFilesTool = defineTool({
   name: "list_files",
@@ -21,6 +24,9 @@ const listFilesTool = defineTool({
       return {
         output: [{ type: "text", text: "This conversation has no workspace attached." }],
         isError: true,
+        diagnostics: [
+          { severity: "warn" as const, code: "workspace-not-started", message: NO_WORKSPACE },
+        ],
       };
     }
 
@@ -30,6 +36,9 @@ const listFilesTool = defineTool({
       return {
         output: [{ type: "text", text: `Could not list the workspace: ${listed.error.message}` }],
         isError: true,
+        diagnostics: [
+          { severity: "warn" as const, code: "workspace-not-started", message: NO_WORKSPACE },
+        ],
       };
     }
 
@@ -62,7 +71,9 @@ const Coder = defineExtension({
       (input) =>
         "You are a coding agent working in a persistent Linux sandbox. The conversation's files and shell live in " +
         (input.agent.cwd === undefined ? "the workspace root" : `\`${input.agent.cwd}\``) +
-        ", and they survive a host restart. Use `bash` to run commands, `read`/`write`/`edit` for files, and `list_files` to inspect the tree. Keep the workspace buildable, and report what you changed.",
+        ", and they survive a host restart. Use `bash` to run commands, `read`/`write`/`edit` for files, and `list_files` to inspect the tree. Keep the workspace buildable, and report what you changed. " +
+        "A failed workspace result with the diagnostic `workspace-not-started` means nothing ran, so retrying is safe. " +
+        "Any other workspace failure means a command or write may have started, so inspect the workspace before retrying a mutation.",
       { tag: false },
     ),
   ],

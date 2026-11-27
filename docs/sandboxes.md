@@ -17,7 +17,9 @@ conversation id, the configured `cwd`, and the session's Harness as `read`.
 `AgentSession.environment` opens that `env` for the same conversation (an
 `Option<ExecutionEnv>`; `None` when the definition has no `env`), so an
 app-owned route reads the files through the environment the agent uses instead
-of deriving a second one.
+of deriving a second one. A read that must not create anything asks
+`SandboxEnv.existing(conversationId)` first; it answers from the same lookup
+`env` uses and opens nothing.
 
 `E2B` and `Daytona` are peers. Both build the environment through one provider
 module, `workspace(base, policy)`, which returns `{ env, providers, cwd }`. The
@@ -181,6 +183,12 @@ The mapping the providers apply:
   `metadata[CONVERSATION_METADATA_KEY]` and kills every match; Daytona deletes
   the deterministic name, `<prefix>-<conversationId>`. A fork still gets its own
   sandbox, because the conversation id is the key.
+- **A read can ask without creating.** `env.existing(conversationId)` uses the
+  same lookup `env` uses and never creates one: `Some` when the next use would
+  join the conversation's sandbox, `None` when it would start from the image. A
+  file-tree route calls it first, so browsing does not boot compute, and a
+  workspace that expired reports itself instead of being silently replaced by
+  an empty one. Only `env` and `sandboxOf` open a sandbox.
 - **The workspace is host state, not conversation state.** Serve a file read
   from the object's own route, and keep the agent's transcript on `AgentApi`.
   Do not add a second model-facing wire for files.

@@ -18,6 +18,24 @@ export const MAX_PREVIEW_BYTES = 128 * 1024;
 /** The UI's listing bound; the sandbox adapter's own `listFiles` bound is 50k. */
 export const MAX_LISTING_ENTRIES = 2_000;
 
+/**
+ * Why a workspace read has nothing to show: the conversation has no sandbox
+ * yet, or the provider refused the read. The first is a page state, not an
+ * error, so the Files panel can offer to start one instead of reporting a
+ * failure.
+ */
+export const WorkspaceFailureReason = Schema.Literals(["no-workspace", "unreadable"]);
+
+export type WorkspaceFailureReason = typeof WorkspaceFailureReason.Type;
+
+export const WorkspaceFailure = Schema.Struct({
+  ok: Schema.Literal(false),
+  reason: WorkspaceFailureReason,
+  error: Schema.String,
+});
+
+export type WorkspaceFailure = typeof WorkspaceFailure.Type;
+
 export const WorkspaceKind = Schema.Literals(["file", "directory", "symlink"]);
 
 export type WorkspaceKind = typeof WorkspaceKind.Type;
@@ -39,7 +57,7 @@ export type WorkspaceListing = typeof WorkspaceListing.Type;
 
 export const WorkspaceListingResult = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(true), listing: WorkspaceListing }),
-  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+  WorkspaceFailure,
 ]);
 
 export type WorkspaceListingResult = typeof WorkspaceListingResult.Type;
@@ -67,7 +85,7 @@ export type WorkspaceFile = typeof WorkspaceFile.Type;
 
 export const WorkspaceFileResult = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(true), file: WorkspaceFile }),
-  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+  WorkspaceFailure,
 ]);
 
 export type WorkspaceFileResult = typeof WorkspaceFileResult.Type;

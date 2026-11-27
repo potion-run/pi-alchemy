@@ -5,6 +5,7 @@ import * as Arr from "effect/Array";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
+import type * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import { SandboxCapabilityError, type SandboxEnvError } from "./Errors.ts";
 import { resolvePath } from "./SandboxEnv.ts";
@@ -147,14 +148,23 @@ export type SandboxEnvTarget = Omit<EnvTarget, "read"> & {
 
 /**
  * The conversation's environment, as `PiDurable({ env })` accepts it, plus the
- * sandbox lifecycle every provider implements: `sandboxOf` for identity and
- * `kill` for a reset. Both adapters return this shape, so an app route reads
- * and resets a workspace without naming the provider.
+ * sandbox lifecycle every provider implements: `existing` to ask, `sandboxOf`
+ * for identity, and `kill` for a reset. Both adapters return this shape, so an
+ * app route reads and resets a workspace without naming the provider.
  */
 export type SandboxEnv = ((
   target: SandboxEnvTarget,
   context: PiContext,
 ) => Promise<ExecutionEnv>) & {
+  /**
+   * The conversation's sandbox when the provider still has one, by the same
+   * lookup `env` uses. It never creates one, so a page that only reads files
+   * does not pay for compute and an expired workspace reports itself instead
+   * of silently restarting from the image.
+   */
+  readonly existing: (
+    conversationId: ConversationId,
+  ) => Effect.Effect<Option.Option<ConversationSandbox>, SandboxEnvError>;
   /** The conversation's sandbox, opened (or resumed) when it has none yet. */
   readonly sandboxOf: (
     conversationId: ConversationId,

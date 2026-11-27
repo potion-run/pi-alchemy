@@ -1,6 +1,7 @@
 import { ROOT_CONVERSATION_ID, type TranscriptView } from "@earendil-works/pi-durable";
 import { next } from "@potion.run/pi-alchemy/AgentFoldkit";
 import { Command, type Update } from "foldkit";
+import { thinkingLevelOf, type ThinkingLevel } from "../../../models.ts";
 import { Coder, type CoderClient } from "../../api.ts";
 import { conversationSnapshot, workspaceSignatureOf } from "../../domain/conversation.ts";
 import { failureMessage } from "../../domain/failure.ts";
@@ -12,6 +13,38 @@ import type { Model } from "./model.ts";
 type Return = Update.Return<Model, Message, CoderClient>;
 
 const root = ROOT_CONVERSATION_ID;
+
+type SettingsChange = {
+  readonly model?: { readonly provider: string; readonly modelId: string };
+  readonly thinkingLevel?: ThinkingLevel;
+};
+
+/** One configure call: the page's command id, then the settings the Api confirms. */
+const configureSettings = (model: Model, change: SettingsChange): Return => {
+  const allocation = next(model.commandIds);
+
+  return {
+    model: {
+      ...model,
+      commandIds: allocation.commandIds,
+      settingsStatus: "loading",
+      settingsError: undefined,
+    },
+    commands: [
+      Command.mapMessage(
+        Coder.Conversation.configure({
+          conversationId: root,
+          requestId: allocation.commandId,
+          ...change,
+        }),
+        (result) =>
+          result._tag === "SucceededConfigureConversation"
+            ? Message.ReceivedAgentInfo({ info: result.info })
+            : Message.FailedAgentInfo({ reason: failureMessage(result.failure) }),
+      ),
+    ],
+  };
+};
 
 /** Keep a selected file only while it is still in the tree. */
 const keepSelection = (model: Model, paths: ReadonlySet<string>): Partial<Model> => {
@@ -114,6 +147,19 @@ export const update = (model: Model, message: Message): Return =>
         },
       };
     },
+    FoundNoWorkspace: () => ({
+      model: {
+        ...model,
+        workspaceStatus: "absent",
+        workspace: [],
+        workspaceTruncated: false,
+        workspaceError: undefined,
+        selectedPath: undefined,
+        file: undefined,
+        fileStatus: "idle",
+        fileError: undefined,
+      },
+    }),
     FailedWorkspace: ({ reason }) => ({
       model: { ...model, workspaceStatus: "failed", workspaceError: reason, error: reason },
     }),
@@ -168,4 +214,24 @@ export const update = (model: Model, message: Message): Return =>
       model: { ...model, fileStatus: "failed", fileError: reason },
     }),
     ChangedSidebar: ({ sidebar }) => ({ model: { ...model, sidebar } }),
+    ReceivedAgentInfo: ({ info }) => ({
+      model: { ...model, agentInfo: info, settingsStatus: "ready", settingsError: undefined },
+    }),
+    FailedAgentInfo: ({ reason }) => ({
+      model: { ...model, settingsStatus: "failed", settingsError: reason },
+    }),
+    ChangedModel: ({ provider, modelId }) => {
+      const current = model.agentInfo?.model;
+
+      if (current?.provider === provider && current.modelId === modelId) return { model };
+
+      return configureSettings(model, { model: { provider, modelId } });
+    },
+    ChangedThinkingLevel: ({ level }) => {
+      const chosen = thinkingLevelOf(level);
+
+      if (chosen === undefined || chosen === model.agentInfo?.thinkingLevel) return { model };
+
+      return configureSettings(model, { thinkingLevel: chosen });
+    },
   });

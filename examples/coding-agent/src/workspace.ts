@@ -39,7 +39,9 @@ const methodNotAllowed = (): HttpServerResponse.HttpServerResponse =>
  * workspace root, so `"."` lists it in a test as well as in a sandbox.
  *
  * The reset route answers before the session's environment is opened, so
- * resetting never creates a sandbox just to kill it.
+ * resetting never creates a sandbox just to kill it. Every other route asks
+ * `env.existing` first: a page refresh is a read, and a read must not boot a
+ * container or replace an expired workspace with an empty one.
  */
 export const workspaceResponse = (
   request: Request,
@@ -48,15 +50,33 @@ export const workspaceResponse = (
   Effect.gen(function* () {
     const url = new URL(request.url);
     const path = url.searchParams.get("path") ?? ".";
+    const conversationId = options.session.agent.conversationId;
 
     if (url.pathname === WORKSPACE_RESET_PATH) {
       if (request.method !== "POST") return methodNotAllowed();
 
-      const killed = yield* Effect.exit(options.env.kill(options.session.agent.conversationId));
+      const killed = yield* Effect.exit(options.env.kill(conversationId));
 
       if (Exit.isFailure(killed)) return fail(Cause.squash(killed.cause), 502);
 
       return HttpServerResponse.jsonUnsafe({ ok: true } satisfies WorkspaceResetResult);
+    }
+
+    if (url.pathname !== WORKSPACE_FILES_PATH && url.pathname !== WORKSPACE_FILE_PATH) {
+      return HttpServerResponse.jsonUnsafe({ error: "Not found" }, { status: 404 });
+    }
+
+    const found = yield* Effect.exit(options.env.existing(conversationId));
+
+    if (Exit.isFailure(found)) return fail(Cause.squash(found.cause), 502);
+
+    if (Option.isNone(found.value)) {
+      return result({
+        ok: false,
+        reason: "no-workspace",
+        error:
+          "This conversation has no workspace yet. Send a message and the agent's first command starts one.",
+      });
     }
 
     const opened = yield* Effect.exit(options.session.environment);
@@ -79,7 +99,7 @@ export const workspaceResponse = (
 
       return listed.value.ok
         ? result({ ok: true, listing: listed.value.value })
-        : result({ ok: false, error: listed.value.error.message });
+        : result({ ok: false, reason: "unreadable", error: listed.value.error.message });
     }
 
     if (url.pathname === WORKSPACE_FILE_PATH) {
@@ -94,7 +114,7 @@ export const workspaceResponse = (
 
       return file.value.ok
         ? result({ ok: true, file: file.value.value })
-        : result({ ok: false, error: file.value.error.message });
+        : result({ ok: false, reason: "unreadable", error: file.value.error.message });
     }
 
     return HttpServerResponse.jsonUnsafe({ error: "Not found" }, { status: 404 });

@@ -560,32 +560,36 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
     throw sandboxError(what, fix, Option.getOrUndefined(exit.cause.pipe(failureOf)));
   };
 
-  const open = async (
-    conversationId: ConversationId,
-    context: PiContext,
-  ): Promise<SandboxHandle> => {
-    const tag = { [CONVERSATION_METADATA_KEY]: String(conversationId) };
+  const tagOf = (conversationId: ConversationId) => ({
+    [CONVERSATION_METADATA_KEY]: String(conversationId),
+  });
 
-    const found = await attempt(
-      sandboxes.list({ metadata: tag, state: ["running", "paused"] }),
+  const list = (conversationId: ConversationId, context: PiContext) =>
+    attempt(
+      sandboxes.list({ metadata: tagOf(conversationId), state: ["running", "paused"] }),
       "could not list its sandboxes",
       "check that the `E2B.CreateSandboxHttp` layer is provided and that the E2B binding's key is valid",
       context,
     );
 
-    const existing = found[0];
+  const open = async (
+    conversationId: ConversationId,
+    context: PiContext,
+  ): Promise<SandboxHandle> => {
+    const found = await list(conversationId, context);
+    const current = found[0];
 
-    if (existing !== undefined) {
+    if (current !== undefined) {
       return attempt(
-        sandboxes.connect(existing.sandboxID),
-        `could not resume sandbox ${existing.sandboxID}`,
+        sandboxes.connect(current.sandboxID),
+        `could not resume sandbox ${current.sandboxID}`,
         "kill the stale sandbox with `env.kill(conversationId)` and let the next `env` call create a new one",
         context,
       );
     }
 
     return attempt(
-      sandboxes.create({ ...create, metadata: { ...create.metadata, ...tag } }),
+      sandboxes.create({ ...create, metadata: { ...create.metadata, ...tagOf(conversationId) } }),
       "could not create one",
       "check that the bound template or snapshot exists, and set `autoPause` in `SandboxEnvOptions.create` so an idle sandbox pauses instead of dying",
       context,
@@ -608,14 +612,7 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
   const kill = (conversationId: ConversationId): Effect.Effect<void, SandboxEnvError> =>
     Effect.tryPromise({
       try: async () => {
-        const tag = { [CONVERSATION_METADATA_KEY]: String(conversationId) };
-
-        const found = await attempt(
-          sandboxes.list({ metadata: tag, state: ["running", "paused"] }),
-          "could not list its sandboxes",
-          "check that the `E2B.CreateSandboxHttp` layer is provided and that the E2B binding's key is valid",
-          BACKGROUND_CONTEXT,
-        );
+        const found = await list(conversationId, BACKGROUND_CONTEXT);
 
         for (const sandbox of found) {
           await attempt(
@@ -655,6 +652,27 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
             ),
     });
 
+  const existing = (
+    conversationId: ConversationId,
+  ): Effect.Effect<Option.Option<ConversationSandbox>, SandboxEnvError> =>
+    Effect.tryPromise({
+      try: async () => {
+        const found = await list(conversationId, BACKGROUND_CONTEXT);
+        const sandbox = found[0];
+
+        return sandbox === undefined
+          ? Option.none<ConversationSandbox>()
+          : Option.some({ sandboxId: sandbox.sandboxID, kill: kill(conversationId) });
+      },
+      catch: (cause) =>
+        Schema.is(SandboxEnvError)(cause)
+          ? cause
+          : sandboxError(
+              "could not be checked",
+              "check that the `E2B.CreateSandboxHttp` layer is provided and that the E2B binding's key is valid",
+            ),
+    });
+
   const env = async (target: SandboxEnvTarget, context: PiContext) => {
     const sandbox = await sandboxFor(target.conversationId, context);
 
@@ -667,7 +685,7 @@ export const envOf = Effect.fn("E2B.envOf")(function* (
     return sandboxEnvironmentOf(providerOf(sandbox, home, run), { cwd });
   };
 
-  return Object.assign(env, { sandboxOf, kill });
+  return Object.assign(env, { existing, sandboxOf, kill });
 });
 
 /** What the E2B provider accepts beside the neutral policy. */

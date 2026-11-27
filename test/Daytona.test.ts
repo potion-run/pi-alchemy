@@ -27,6 +27,7 @@ import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -580,6 +581,78 @@ describe("Daytona envOf", () => {
 
         expect(sandbox.sandboxId).toBe(`fake-agent-${String(ROOT_CONVERSATION_ID)}`);
         expect(fake.creates.length).toBe(1);
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("reports the conversation's sandbox without creating one", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        const absent = yield* env.existing(ROOT_CONVERSATION_ID);
+
+        expect(absent).toStrictEqual(Option.none());
+        expect(fake.creates).toStrictEqual([]);
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const found = yield* env.existing(ROOT_CONVERSATION_ID);
+
+        const other = yield* env.existing(SECOND_CONVERSATION);
+
+        expect(Option.getOrUndefined(found)?.sandboxId).toBe(`fake-${name}`);
+        expect(other).toStrictEqual(Option.none());
+        expect(fake.creates.length).toBe(1);
+
+        yield* env.kill(ROOT_CONVERSATION_ID);
+
+        const killed = yield* env.existing(ROOT_CONVERSATION_ID);
+
+        expect(killed).toStrictEqual(Option.none());
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
+  it.effect("reports a sandbox only while the next use would resume it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = fake.sandboxes.get(name);
+
+        if (sandbox === undefined) throw new Error("expected the conversation's sandbox");
+
+        // A recoverable failure is still the conversation's sandbox: `ensureSandbox` recovers it.
+        sandbox.state.value = "error";
+        sandbox.recoverable.value = true;
+
+        const recoverable = yield* env.existing(ROOT_CONVERSATION_ID);
+
+        expect(Option.isSome(recoverable)).toBe(true);
+
+        // Daytona's own rule replaces an unrecoverable one, so the next use starts from the image.
+        sandbox.recoverable.value = false;
+
+        const unrecoverable = yield* env.existing(ROOT_CONVERSATION_ID);
+
+        expect(unrecoverable).toStrictEqual(Option.none());
+
+        sandbox.state.value = "destroyed";
+
+        const destroyed = yield* env.existing(ROOT_CONVERSATION_ID);
+
+        expect(destroyed).toStrictEqual(Option.none());
       }).pipe(Effect.provide(RuntimeContext.phantom)),
     ),
   );

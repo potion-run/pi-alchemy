@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { Agent, AgentApi, MemoryAgentObject, MemoryAgentPlatform } from "@potion.run/pi-alchemy";
@@ -12,6 +13,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { describe, expect, it } from "vitest";
@@ -157,7 +159,14 @@ describe("coding agent", () => {
             Schema.decodeUnknownSync(WorkspaceListingResult)(body),
           );
 
-          expect(listed.ok).toBe(true);
+          expect(listed).toStrictEqual({
+            ok: false,
+            reason: "no-workspace",
+            error:
+              "This conversation has no workspace yet. Send a message and the agent's first command starts one.",
+          });
+          // The read asked and did not create: a page refresh must not boot compute.
+          expect(yield* env.existing(root)).toStrictEqual(Option.none());
         }),
       ),
     );
@@ -176,6 +185,7 @@ describe("coding agent", () => {
             fetch: (request, session) => workspaceResponse(request, { session, env }),
           });
 
+          yield* Effect.promise(() => env({ conversationId: root }, BACKGROUND_CONTEXT));
           yield* Effect.promise(() => writeFile(join(directory, "README.md"), "# workspace\n"));
           yield* Effect.promise(() => mkdir(join(directory, "node_modules"), { recursive: true }));
           yield* Effect.promise(() =>

@@ -1,6 +1,31 @@
+import * as Schema from "effect/Schema";
 import type { WorkspaceEntry, WorkspaceFile } from "../../workspace-wire.ts";
 
 export type { WorkspaceEntry, WorkspaceFile } from "../../workspace-wire.ts";
+
+/**
+ * What the Files panel is showing. `absent` is a state, not a failure: the
+ * conversation has no sandbox yet, so there is nothing to read and nothing to
+ * apologise for.
+ */
+export const WorkspaceStatus = Schema.Literals(["idle", "loading", "ready", "absent", "failed"]);
+
+export type WorkspaceStatus = typeof WorkspaceStatus.Type;
+
+/** The one line an empty Files panel shows, chosen by the state that emptied it. */
+export const workspaceEmptyText = (status: WorkspaceStatus): string => {
+  switch (status) {
+    case "absent":
+      return "No workspace yet. Send a message and the agent's first command starts one.";
+    case "loading":
+      return "Starting the workspace…";
+    case "failed":
+      return "The workspace could not be read.";
+    case "idle":
+    case "ready":
+      return "The workspace is empty. Ask the agent to build something.";
+  }
+};
 
 /** One rendered row of the file tree: its indentation and its display name. */
 export interface WorkspaceRow {

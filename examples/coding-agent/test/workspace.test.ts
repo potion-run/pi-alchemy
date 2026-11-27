@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { describe, expect, it } from "vitest";
-import { workspaceOrder } from "../src/client/domain/workspace.ts";
+import { workspaceEmptyText, workspaceOrder } from "../src/client/domain/workspace.ts";
 import { listWorkspace, readWorkspaceFile } from "../src/workspace-listing.ts";
 import { MAX_PREVIEW_BYTES } from "../src/workspace-wire.ts";
 
@@ -93,6 +93,15 @@ describe("workspace listing", () => {
 
       expect(read.value.kind).toBe("too_large");
     }));
+});
+
+describe("workspace states", () => {
+  it("names an absent workspace instead of calling it empty", () => {
+    expect(workspaceEmptyText("absent")).toContain("No workspace yet");
+    expect(workspaceEmptyText("loading")).toBe("Starting the workspace…");
+    expect(workspaceEmptyText("ready")).toContain("The workspace is empty");
+    expect(workspaceEmptyText("absent")).not.toBe(workspaceEmptyText("ready"));
+  });
 });
 
 describe("workspace tree order", () => {

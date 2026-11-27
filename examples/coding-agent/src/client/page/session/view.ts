@@ -1,4 +1,5 @@
 import type { Document, Html, HtmlBuilder } from "foldkit/html";
+import { MODEL_CHOICES, modelChoiceOf, THINKING_LEVELS } from "../../../models.ts";
 import type { WorkspaceEntry } from "../../../workspace-wire.ts";
 import {
   type ConversationSnapshot,
@@ -6,7 +7,12 @@ import {
   type TranscriptEntry,
   type TranscriptToolCall,
 } from "../../domain/conversation.ts";
-import { fileSummary, workspaceEntryLabel, workspaceRows } from "../../domain/workspace.ts";
+import {
+  fileSummary,
+  workspaceEmptyText,
+  workspaceEntryLabel,
+  workspaceRows,
+} from "../../domain/workspace.ts";
 import { Message } from "./message.ts";
 import type { ConnectionStatus, Model, Sidebar } from "./model.ts";
 
@@ -133,6 +139,68 @@ const failureBanner = (snapshot: ConversationSnapshot, h: HtmlBuilder<Message>):
     : h.p(
         [h.Role("alert"), h.Class("error")],
         [`${snapshot.failure.kind} #${snapshot.failure.taskId}: ${snapshot.failure.message}`],
+      );
+
+const modelSelect = (model: Model, h: HtmlBuilder<Message>): Html => {
+  const current = model.agentInfo?.model;
+
+  return h.select(
+    [
+      h.Class("settings-select"),
+      h.AriaLabel("Model"),
+      h.Disabled(model.settingsStatus === "loading"),
+      h.OnChange((value) => {
+        const choice = modelChoiceOf(value);
+
+        return Message.ChangedModel(
+          choice === undefined
+            ? { provider: current?.provider ?? "openai", modelId: value }
+            : { provider: choice.provider, modelId: choice.modelId },
+        );
+      }),
+    ],
+    MODEL_CHOICES.map((choice) =>
+      h.option(
+        [h.Value(choice.modelId), h.Selected(choice.modelId === current?.modelId)],
+        [choice.modelId],
+      ),
+    ),
+  );
+};
+
+const thinkingSelect = (model: Model, h: HtmlBuilder<Message>): Html =>
+  h.select(
+    [
+      h.Class("settings-select"),
+      h.AriaLabel("Thinking level"),
+      h.Disabled(model.settingsStatus === "loading"),
+      h.OnChange((value) => Message.ChangedThinkingLevel({ level: value })),
+    ],
+    THINKING_LEVELS.map((level) =>
+      h.option([h.Value(level), h.Selected(level === model.agentInfo?.thinkingLevel)], [level]),
+    ),
+  );
+
+const settingsControls = (model: Model, h: HtmlBuilder<Message>): Html =>
+  model.agentInfo === undefined
+    ? model.settingsError === undefined
+      ? h.empty
+      : h.span([h.Role("alert"), h.Class("settings-error")], [model.settingsError])
+    : h.div(
+        [h.Class("settings")],
+        [
+          h.label(
+            [h.Class("settings-field")],
+            [h.span([h.Class("settings-label")], ["Model"]), modelSelect(model, h)],
+          ),
+          h.label(
+            [h.Class("settings-field")],
+            [h.span([h.Class("settings-label")], ["Thinking"]), thinkingSelect(model, h)],
+          ),
+          ...(model.settingsError === undefined
+            ? []
+            : [h.span([h.Role("alert"), h.Class("settings-error")], [model.settingsError])]),
+        ],
       );
 
 const tab = (model: Model, sidebar: Sidebar, h: HtmlBuilder<Message>): Html =>
@@ -265,7 +333,9 @@ const filesPanel = (model: Model, h: HtmlBuilder<Message>): Html => {
           ]
         : []),
       rows.length === 0
-        ? h.p([h.Class("empty")], ["The workspace is empty. Ask the agent to build something."])
+        ? model.workspaceStatus === "failed"
+          ? h.empty
+          : h.p([h.Class("empty")], [workspaceEmptyText(model.workspaceStatus)])
         : h.div(
             [h.Class("file-list"), h.AriaLabel("Workspace files")],
             rows.map((row) => fileRow(model, row.entry, h)),
@@ -339,6 +409,7 @@ export const view = (model: Model, h: HtmlBuilder<Message>): Document => ({
           h.nav(
             [h.Class("app-nav")],
             [
+              settingsControls(model, h),
               h.span([h.Class(`status status--${model.status}`)], [statusLabel[model.status]]),
               h.a([h.Href("/"), h.Class("text-link")], ["New workspace"]),
             ],

@@ -561,6 +561,46 @@ describe("E2B envOf", () => {
     }).pipe(Effect.provide(TestRuntime)),
   );
 
+  it.effect("reports the conversation's sandbox without creating one", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+
+      const absent = yield* env.existing(alice);
+
+      expect(absent).toStrictEqual(Option.none());
+      expect(fake.creates).toStrictEqual([]);
+      expect(fake.connects).toStrictEqual([]);
+
+      yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+
+      const found = yield* env.existing(alice);
+
+      const other = yield* env.existing(bob);
+
+      expect(Option.getOrUndefined(found)?.sandboxId).toBe("sandbox-1");
+      expect(other).toStrictEqual(Option.none());
+      expect(fake.creates).toHaveLength(1);
+      // Listing the sandbox does not resume it: only `env`/`sandboxOf` connect.
+      expect(fake.connects).toStrictEqual(["sandbox-1"]);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
+  it.effect("reports no sandbox after the conversation's sandbox is killed", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeE2B();
+      const env = yield* envOf(fake.client);
+
+      yield* Effect.promise(() => env({ conversationId: alice }, BACKGROUND_CONTEXT));
+      yield* env.kill(alice);
+
+      const after = yield* env.existing(alice);
+
+      expect(after).toStrictEqual(Option.none());
+      expect(fake.creates).toHaveLength(1);
+    }).pipe(Effect.provide(TestRuntime)),
+  );
+
   it.effect("kills a conversation's sandbox and opens a replacement on the next use", () =>
     Effect.gen(function* () {
       const fake = makeFakeE2B();

@@ -38,6 +38,7 @@ src/
   worker-fetch.ts       the public router: sessions, workspace route, Api, live socket
   agent.ts              the platform-free definition: CodingTools + list_files + prompt section
   sandbox.ts            the only provider-specific module: template, policy, provider layer
+  models.ts             the models and thinking levels the page offers
   workspace.ts          the typed workspace read over the conversation's environment
   workspace-listing.ts  listFiles / read over an ExecutionEnv, with the bounded walk fallback
   workspace-wire.ts     the shared workspace schemas and limits
@@ -202,13 +203,26 @@ workspace route, and the client never change: they see an `ExecutionEnv`.
   adapter reconnects on the next use.
 - **The sidebar is a read.** Files are listed and previewed through the object's
   own `fetch`, not through the model and not through a second wire protocol.
-  The tree refreshes when the conversation's tool state changes, and the
-  Refresh button is always available.
+  The route asks `env.existing(conversationId)` first, so browsing never boots
+  a sandbox: before the agent's first command the panel says there is no
+  workspace yet, and a sandbox that expired reports that instead of being
+  silently replaced by an empty one. The tree refreshes when the conversation's
+  tool state changes, and the Refresh button is always available.
 - **Reset starts over.** The Files panel's Reset control posts to the object's
   `/api/workspace/reset` route, which kills the conversation's sandbox through
-  the provider's own `kill` and reloads the tree; the next listing opens a fresh
-  sandbox from the image. The in-process `MemorySandbox` the tests use forgets
-  the environment but shares its directory, so a local reset keeps the files.
+  the provider's own `kill` and reloads the tree. The panel then reports no
+  workspace until the agent (or a later open) starts one from the image. The
+  in-process `MemorySandbox` the tests use forgets the environment but shares
+  its directory, so a local reset keeps the files.
+- **Settings are the conversation's.** `agentFoldkit` publishes `Agent.get` and
+  `Conversation.configure`; the header renders the two as a model and thinking
+  level picker, and each change carries the page's next command id. The list in
+  `src/models.ts` is what the page offers, while the Worker's catalog is what
+  the deployment can actually resolve.
+- **A failed tool says whether anything ran.** `list_files` returns a
+  `workspace-not-started` diagnostic with its failure, and the prompt section
+  tells the model that a retry is safe only for that code; any other workspace
+  failure may have changed files, so the model inspects before retrying.
 - **The transcript is paged.** The live socket sends a window; the page keeps
   every entry it has seen and loads the pages before it on demand, so a long
   session does not lose its first prompt on reload.
