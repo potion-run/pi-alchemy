@@ -19,6 +19,8 @@
   },
   "include": [
     "alchemy.run.ts",
+    "dev-server.ts",
+    "dev/**/*.ts",
     "src/**/*.ts",
     "test/**/*.ts",
     "vite.config.ts",

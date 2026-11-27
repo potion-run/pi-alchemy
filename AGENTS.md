@@ -149,8 +149,9 @@ has not run: `pnpm install`.
 - `examples/coding-agent/` — a coding agent whose conversation owns an E2B
   sandbox: `CloudflareAgentPlatform`, `E2B.workspace`, the coding tools, a
   typed workspace read, and a Foldkit client for the transcript, file tree, and
-  terminal. Its gate runs the real tools against a local `NodeExecutionEnv`; the
-  deployed path needs an OpenAI key and an E2B access token.
+  terminal. Its gate runs the real tools over `/MemorySandbox`, and
+  `pnpm dev:local` runs the page, the Worker handler, and a local model with no
+  credentials; the deployed path needs an OpenAI key and an E2B access token.
 - `examples/rivet-object/` — the same shared object behind
   `RivetAgentObject`, driven by a fake actor activation over `node:sqlite`, so
   the peer is proved without a pool. It has its own install, typecheck, and

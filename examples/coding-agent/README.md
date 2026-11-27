@@ -64,6 +64,32 @@ session's hibernating WebSocket, while commands stay on HTTP.
 
 ## Run it locally
 
+### Without credentials
+
+The page and the real Worker handler run over `/MemorySandbox` and Vite, with no
+Cloudflare account, E2B token, or OpenAI key:
+
+```sh
+pnpm dev:local
+```
+
+Open <http://127.0.0.1:5173>, create a workspace, and ask for anything. The local
+model turns each prompt into a `write` tool call, so the transcript, the tools,
+the file tree, and the preview all run. Each session you create gets its own
+directory under `.local-workspace/<id>/`; a URL that was never created through
+the page shares the default one.
+
+Live reads ride the same HTTP Api because the Node server does not expose the
+hibernating socket; `pnpm dev` below remains the deployed shape. The server binds
+loopback only: set `HOST` with `LOCAL_AGENT_ALLOW_REMOTE=1` if you really mean to
+expose it, `PORT` to move it, and `LOCAL_WORKSPACE` to move the workspace root.
+
+Set `OPENAI_API_KEY` before the command to use a real model instead of the
+scripted one. A real model runs `bash` on this machine through the in-process
+provider: use a disposable checkout or a container, not your main working tree.
+
+### On E2B
+
 You need Node.js 24.18 or newer, pnpm 11, an OpenAI API key, and an E2B access
 token. The token is what mints the Worker's own E2B key at deploy; the deployer's
 key never reaches the Worker.
@@ -91,8 +117,9 @@ Open the URL alchemy prints, create a workspace, and ask for something small —
 Terminal tab update as the agent works. Reload the page: the conversation and
 its files are still there.
 
-`pnpm dev` first builds this repository's `lib/`, because `alchemy.run.ts`
-imports the workspace package through its published export map.
+`pnpm dev` (and `pnpm dev:local`) first builds this repository's `lib/`, because
+`alchemy.run.ts` imports the workspace package through its published export
+map.
 
 ## Tests
 

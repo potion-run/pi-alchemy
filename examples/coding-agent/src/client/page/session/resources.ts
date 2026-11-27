@@ -18,6 +18,12 @@ export const sessionResources = (sessionId: string): Layer.Layer<ClientKey<"Agen
       const http = yield* AgentApi.clientHttp(sessionAgentPath(sessionId)).pipe(
         Effect.provide(FetchHttpClient.layer),
       );
+
+      // The local dev server has no hibernating socket host, so the live reads
+      // ride the same HTTP Api (its protocol keeps streams open). The deployed
+      // Worker keeps the socket split.
+      if (import.meta.env.VITE_LOCAL_AGENT === "1") return http;
+
       const live = yield* agentWebSocketClient(sessionAgentLivePath(sessionId), {
         retryTransientErrors: true,
       });

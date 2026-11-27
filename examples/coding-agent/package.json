@@ -9,6 +9,8 @@
     "deploy": "alchemy deploy",
     "destroy": "alchemy destroy",
     "dev": "alchemy dev",
+    "dev:local": "node --experimental-strip-types dev-server.ts",
+    "predev:local": "pnpm --dir ../.. build",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "predeploy": "pnpm --dir ../.. build",

@@ -137,7 +137,10 @@ import { workspace } from "@potion.run/pi-alchemy/MemorySandbox";
 export const Workspace = workspace({ cwd: "/tmp/pi-workspace" });
 ```
 
-It is for tests and in-process experiments, not a deployment target.
+It is for tests and in-process experiments, not a deployment target. The
+coding-agent example's `pnpm dev:local` runs the real Worker handler and the
+Foldkit page over it, with a local model that writes each prompt through the
+`write` tool.
 
 ## Policy
 
