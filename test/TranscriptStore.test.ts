@@ -1,3 +1,4 @@
+/* oxlint-disable effecttsgo/new-promise, effecttsgo/global-timers -- page loads sit behind a Promise boundary; a real macrotask starts the loader before the test disposes. */
 import { createModels } from "@earendil-works/pi-ai/models";
 import type {
   ConversationView,
@@ -51,6 +52,14 @@ const gapOf = (items: ReadonlyArray<TranscriptItem>): TranscriptGap =>
   Option.getOrThrow(
     Arr.findFirst<TranscriptItem, TranscriptGap>((item) => item.kind === "gap")(items),
   );
+
+const noteEntry = (id: number): EntryRecord => ({
+  // SAFETY: the test names a positive entry id and the root conversation; both are the Harness's branded numbers.
+  id: id as EntryRecord["id"],
+  // SAFETY: the test names the root conversation; the Harness brands its id.
+  conversationId: ROOT_CONVERSATION_ID as EntryRecord["conversationId"],
+  kind: "app.note",
+});
 
 describe("makeTranscriptStore", () => {
   it.layer(MemoryHost(), { buildPerTest: true })((it) => {
@@ -200,6 +209,53 @@ describe("makeTranscriptStore", () => {
         ]);
       }),
     );
+    it.effect("keeps a reopened conversation behind its in-flight page", () =>
+      Effect.gen(function* () {
+        let active = 0;
+        let maxActive = 0;
+        const releases: Array<() => void> = [];
+
+        const loadPage: PageLoader = () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+
+          return new Promise((resolve) => {
+            releases.push(() => {
+              active -= 1;
+              resolve({ items: [] });
+            });
+          });
+        };
+
+        const store = makeTranscriptStore(loadPage);
+        store.transcript(1).merge(view([noteEntry(2)], noteEntry(1).id));
+        const first = store.loadEarlier(1);
+
+        // Let the first page reach the loader before the page disposes.
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+        store.dispose(1);
+        store.transcript(1).merge(view([noteEntry(2)], noteEntry(1).id));
+        const second = store.loadEarlier(1);
+
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+        expect(maxActive).toBe(1);
+        expect(releases).toHaveLength(1);
+
+        for (const release of releases.splice(0)) release();
+
+        // The queued page starts when the first settles; release it too.
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+        for (const release of releases.splice(0)) release();
+
+        yield* Effect.promise(() => Promise.all([first, second]));
+
+        expect(maxActive).toBe(1);
+      }),
+    );
+
     it("disposes one conversation without disturbing another", () => {
       const store = makeTranscriptStore(() => Promise.resolve({ items: [] }));
       const first = store.transcript(1);

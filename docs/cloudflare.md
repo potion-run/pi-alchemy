@@ -299,7 +299,8 @@ provider reifier, so install the `alchemy` optional peer next to
 
 The constructor opens the host and arms the object's single alarm; `alarm()`
 delegates to the session, and a failed Harness calls `ctx.abort` unless
-`onHarnessClosed` replaces it.
+`onHarnessClosed` replaces it; the hook runs for both `closed` and `failed`,
+and a throw falls back to the default.
 
 The same factory exposes the flat remote surface as promise methods:
 `agentSubmit`, `agentCreateConversation`, `agentGet`, `agentEntries`, and the

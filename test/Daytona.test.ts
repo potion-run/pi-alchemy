@@ -1136,6 +1136,39 @@ describe("Daytona envOf", () => {
     ),
   );
 
+  it.effect("replaces a destroyed sandbox when delete reports it missing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fake = yield* scopedFake;
+        const name = `agent-${String(ROOT_CONVERSATION_ID)}`;
+        const env = yield* envOf(fake.client, { name: "agent" });
+
+        yield* Effect.promise(() =>
+          Promise.resolve(env(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        const sandbox = present(fake.sandboxes.get(name));
+
+        sandbox.state.value = "destroyed";
+
+        const client: SandboxClient = {
+          ...fake.client,
+          delete: () => Effect.fail(FakeNotFound.make({ message: "already gone" })),
+        };
+
+        const reopened = yield* envOf(client, { name: "agent" });
+
+        const opened = yield* Effect.promise(() =>
+          Promise.resolve(reopened(target(ROOT_CONVERSATION_ID), BACKGROUND_CONTEXT)),
+        );
+
+        expect(opened).toBeDefined();
+        expect(fake.creates.length).toBe(2);
+        expect(fake.sandboxes.get(name)?.state.value).toBe("started");
+      }).pipe(Effect.provide(RuntimeContext.phantom)),
+    ),
+  );
+
   it.effect("recovers a failed sandbox Daytona reports as recoverable", () =>
     Effect.scoped(
       Effect.gen(function* () {

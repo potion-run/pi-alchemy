@@ -9,7 +9,12 @@ import * as Option from "effect/Option";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as Schema from "effect/Schema";
-import { AgentApiError, type AgentApiGroup, type AgentRpcs } from "./AgentApi.ts";
+import {
+  AgentApiError,
+  AgentApiUnavailableReason,
+  type AgentApiGroup,
+  type AgentRpcs,
+} from "./AgentApi.ts";
 
 /** The middleware the adapted calls carry; `never` when they carry none. */
 type MiddlewareOf<Rpcs extends Rpc.Any> =
@@ -101,7 +106,13 @@ export const classifyAgentFailure = <Rpcs extends Rpc.Any>(
 
   const error = cause.pipe(Cause.findErrorOption, Option.getOrUndefined);
 
-  if (Schema.is(AgentApiError)(error)) return { _tag: "Rejected", rejection: error };
+  if (Schema.is(AgentApiError)(error)) {
+    // An adapter-made unavailable failure is a lost reply, not the host's
+    // decision; retrying it with the same command id is the documented move.
+    return error.reason === AgentApiUnavailableReason
+      ? { _tag: "Unknown" }
+      : { _tag: "Rejected", rejection: error };
+  }
 
   if (Arr.some(denials, (denial) => Schema.is(denial)(error))) {
     // SAFETY: the failing error matched one of the group's middleware error schemas, whose type is `MiddlewareErrors<Rpcs>`.

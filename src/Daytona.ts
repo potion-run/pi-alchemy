@@ -607,14 +607,22 @@ const isGone = (state: string | undefined): boolean =>
 const isFailed = (state: string | undefined): boolean =>
   state === "build_failed" || state === "error";
 
+/** A delete of a sandbox the provider already forgot is a successful replacement. */
+const missingSandboxFault = (cause: SandboxFault): boolean =>
+  Predicate.isTagged(cause, "NotFound") || Predicate.isTagged(cause, "SandboxNotFound");
+
 const inputOf = (name: string, create?: CreateSandboxInput): CreateSandboxInput =>
   create === undefined ? { name } : { ...create, name };
 
 const replaceSandbox = (sandboxes: SandboxClient, name: string, create?: CreateSandboxInput) =>
   Effect.gen(function* () {
-    yield* sandboxes.delete(name);
+    yield* sandboxes.delete(name).pipe(Effect.catchIf(missingSandboxFault, () => Effect.void));
 
-    return yield* sandboxes.create(inputOf(name, create));
+    const created = yield* sandboxes.create(inputOf(name, create));
+
+    yield* waitUntilStarted(created);
+
+    return created;
   });
 
 const ensureSandbox = Effect.fn("Daytona.ensureSandbox")(function* (
@@ -624,7 +632,13 @@ const ensureSandbox = Effect.fn("Daytona.ensureSandbox")(function* (
 ) {
   const existing = yield* sandboxes.get(name);
 
-  if (existing === undefined) return yield* sandboxes.create(inputOf(name, create));
+  if (existing === undefined) {
+    const created = yield* sandboxes.create(inputOf(name, create));
+
+    yield* waitUntilStarted(created);
+
+    return created;
+  }
 
   const observed = yield* existing.getSandbox();
 

@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
-import { AgentApi, AgentApiError } from "../src/AgentApi.ts";
+import { AgentApi, AgentApiError, AgentApiUnavailableReason } from "../src/AgentApi.ts";
 import {
   classifyAgentFailure,
   denialsOf,
@@ -105,7 +105,10 @@ const causeOf = (scenario: Scenario): ExpectedCause => {
 
   switch (scenario.kind) {
     case "api":
-      return { cause: Cause.fail(api), expected: "Rejected" };
+      return {
+        cause: Cause.fail(api),
+        expected: scenario.reason === AgentApiUnavailableReason ? "Unknown" : "Rejected",
+      };
     case "denial":
       return { cause: Cause.fail(deny(scenario)), expected: "Denied" };
     case "defect":

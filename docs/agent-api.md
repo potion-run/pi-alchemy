@@ -59,8 +59,11 @@ export const serve = (agent: AgentHandle) => {
 ```
 
 A defect thrown by a handler or by middleware is returned as `AgentApiError`
-with `reason: "AgentApiDefect"`, so a client only ever matches the declared
-error type.
+with `reason: "AgentApiDefect"`. A Worker that cannot reach the object or
+gateway returns `AgentApiError` with `reason: "AgentApiUnavailable"` instead;
+that one is a lost reply, not a decision, so a live read retries it and the
+client classifies it `Unknown`. Either way, a client only ever matches the
+declared error type.
 
 ## Split calls from live reads
 
@@ -122,7 +125,9 @@ const configured = yield* chat.configure({ thinkingLevel: "high" }, call);
 is scoped to its conversation (it becomes that submission's `requestId`), while
 a create/fork id is a session-wide receipt. Use a fresh id for every command;
 reusing one across a submit and a create is not a conflict today, and is not a
-retry of either.
+retry of either. A submission retry must resend the same draft: the Api records
+a draft fingerprint with the submission, so a changed draft under an existing
+id fails with `CommandConflict` instead of silently returning the first one.
 
 ## In process, and as a tool
 
@@ -381,8 +386,9 @@ export const items = transcript.merge(1, liveView).items;
 `agentFoldkit(api)` turns the published calls into Foldkit Commands and
 Subscriptions. Failures keep domain's shape: `Rejected` carries the host's typed
 `AgentApiError`, `Denied` carries the Api's middleware refusal, and `Unknown` is
-a lost reply or a defect (retry it with the same `commandId`). `foldkit` is an
-optional peer, so the barrel never loads it.
+a lost reply, a gateway outage, or a defect (retry it with the same `commandId`).
+An `AgentApiUnavailable` error classifies as `Unknown`; a defect does too.
+`foldkit` is an optional peer, so the barrel never loads it.
 
 ```typescript no-check Foldkit update and subscription literals; examples/cloudflare-foldkit-chat is the runnable module
 import { AgentApi } from "@potion.run/pi-alchemy";

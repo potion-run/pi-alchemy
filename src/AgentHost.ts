@@ -478,21 +478,30 @@ const openAgent = (memo: HostMemo, platform: AgentHostPlatform, config: AgentCon
       catch: (cause) => platform.errors.start("could not open its Harness", cause),
     });
 
-    const conversation = yield* Effect.tryPromise({
-      try: () =>
-        harness.root(
-          BACKGROUND_CONTEXT,
-          config.agent === undefined ? undefined : { agent: config.agent },
-        ),
-      catch: (cause) => platform.errors.start("could not create its root conversation", cause),
+    const opened = Effect.gen(function* () {
+      const conversation = yield* Effect.tryPromise({
+        try: () =>
+          harness.root(
+            BACKGROUND_CONTEXT,
+            config.agent === undefined ? undefined : { agent: config.agent },
+          ),
+        catch: (cause) => platform.errors.start("could not create its root conversation", cause),
+      });
+
+      yield* failpoint(platform, "acquire:after-open");
+
+      return { harness, conversation };
     });
 
-    // The Harness is open, but its release is registered only after this effect
-    // completes: a crash here is the process dying with an open Harness, which
-    // the platform's restart and the fallback alarm recover.
-    yield* failpoint(platform, "acquire:after-open");
-
-    return { harness, conversation };
+    // The release is not registered by `acquireMemoized` until `openAgent`
+    // returns. A failed `root` (or a throwing `conversationCreated` hook) must
+    // not leave the Harness open with no owner.
+    return yield* opened.pipe(
+      Effect.onError(() =>
+        // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- close is a finalizer on a failed acquire; its rejection cannot be acted on and must not mask the acquire failure.
+        Effect.promise(() => harness.close(BACKGROUND_CONTEXT)).pipe(Effect.ignoreCause),
+      ),
+    );
   });
 
 /**

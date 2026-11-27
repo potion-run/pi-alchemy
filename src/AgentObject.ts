@@ -112,7 +112,11 @@ export interface AgentObjectOptions {
    * (`jsonUnsafe`, `text`, `stream`) rather than a web `Response`.
    */
   fetch?: AgentObjectFetch;
-  /** Replaces the default failed-Harness policy (reset, or log when the host cannot reset). */
+  /**
+   * Replaces the default end policy (on `failed`, reset or log when the host
+   * cannot reset). It runs for a normal `closed` end as well, so an app can
+   * distinguish the two with `end.kind`; a throw falls back to the default.
+   */
   onHarnessClosed?: (end: SessionEnd, session: AgentSession) => void;
   /** Serve the agent's live reads over a WebSocket at this path. */
   live?: HibernatingAgentLiveOptions;
@@ -344,27 +348,34 @@ export const agentObject = <R = never>(
       live = Option.some(started);
     }
 
+    const defaultEndPolicy = (end: SessionEnd): Effect.Effect<void> => {
+      if (end.kind !== "failed") return Effect.void;
+
+      if (runtime.abort !== undefined) {
+        return Effect.sync(() => runtime.abort?.("Harness failed"));
+      }
+
+      return Effect.logError(
+        "The agent Harness failed and this host cannot reset its instance. Fix: replace `onHarnessClosed` to restart it, or let the platform restart the instance.",
+      );
+    };
+
     yield* Effect.forkScoped(
       // oxlint-disable-next-line enfect/effect-promise-vs-trypromise -- `harness.closed` is a settled promise that never rejects; a rejection would be a Harness defect, not a caller-recoverable failure.
       Effect.promise(() => session.agent.harness.closed).pipe(
         Effect.flatMap((end) =>
           Effect.suspend(() => {
-            if (options.onHarnessClosed !== undefined) {
-              options.onHarnessClosed(end, session);
+            const custom = options.onHarnessClosed;
 
-              return Effect.void;
-            }
+            if (custom === undefined) return defaultEndPolicy(end);
 
-            if (end.kind !== "failed") return Effect.void;
-
-            if (runtime.abort !== undefined) {
-              runtime.abort("Harness failed");
-
-              return Effect.void;
-            }
-
-            return Effect.logError(
-              "The agent Harness failed and this host cannot reset its instance. Fix: replace `onHarnessClosed` to restart it, or let the platform restart the instance.",
+            return Effect.sync(() => custom(end, session)).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logError(
+                  "The app's `onHarnessClosed` handler failed; applying the default end policy.",
+                  cause,
+                ).pipe(Effect.andThen(defaultEndPolicy(end))),
+              ),
             );
           }),
         ),

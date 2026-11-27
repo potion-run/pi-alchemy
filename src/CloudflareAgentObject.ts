@@ -89,9 +89,9 @@ export interface CloudflareAgentObjectHarnessClosed<Env> {
 }
 
 /**
- * Runs when the Harness ends `failed`. Replacing it replaces the default
- * `ctx.abort("Harness failed")`, so an app that logs and recovers owns the
- * reset as well.
+ * Runs when the Harness ends, both `closed` and `failed`. Replacing it
+ * replaces the default `ctx.abort("Harness failed")` on a failure, so an app
+ * that logs and recovers owns the reset as well.
  */
 export type CloudflareAgentObjectHarnessClosedHandler<Env> = (
   end: SessionEnd,
@@ -114,7 +114,10 @@ export interface CloudflareAgentObjectOptions<Env> {
     | Effect.Effect<AgentConfig, AgentModelError | Config.ConfigError>;
   /** The app's HTTP surface. Omitted, every request answers 404. */
   readonly fetch?: CloudflareAgentObjectFetch<Env>;
-  /** Replace the default failed-Harness handler. */
+  /**
+   * Replace the default end handler. It runs for `closed` and `failed`; a
+   * throw falls back to the default.
+   */
   readonly onHarnessClosed?: CloudflareAgentObjectHarnessClosedHandler<Env>;
   /**
    * Serve the agent's live reads over a hibernating WebSocket at this path.

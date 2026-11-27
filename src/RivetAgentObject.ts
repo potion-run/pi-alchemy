@@ -44,7 +44,7 @@ export interface RivetAgentObjectHarnessClosed {
   readonly session: AgentSession;
 }
 
-/** Runs when the Harness ends `failed`. */
+/** Runs when the Harness ends, both `closed` and `failed`. */
 export type RivetAgentObjectHarnessClosedHandler = (
   end: SessionEnd,
   context: RivetAgentObjectHarnessClosed,
@@ -60,8 +60,9 @@ export interface RivetAgentObjectOptions<Methods extends Record<string, unknown>
   /** The app's HTTP surface. Omitted, every request answers 404. */
   readonly fetch?: RivetAgentObjectFetch;
   /**
-   * Replace the default failed-Harness handler. Rivet has no instance reset,
-   * so an app that recovers owns restarting the actor.
+   * Replace the default end handler. It runs for `closed` and `failed`; a
+   * throw falls back to the default, and Rivet has no instance reset, so an
+   * app that recovers owns restarting the actor.
    */
   readonly onHarnessClosed?: RivetAgentObjectHarnessClosedHandler;
   /** Serve the agent's live reads over a WebSocket at this path. */

@@ -1,7 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
-import { createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
+import {
+  createRegistry,
+  defineExtension,
+  defineTask,
+  MemoryStorage,
+} from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arr from "effect/Array";
@@ -15,6 +20,7 @@ import * as Agent from "../src/Agent.ts";
 import {
   agentAlarm,
   agentHostLayer,
+  hostErrors,
   type AgentConfig,
   type AgentHostAlarm,
   type AgentHostPlatform,
@@ -64,6 +70,37 @@ const startError = (what: string, cause: unknown) =>
     message: `The seam test agent ${what}. The test platform rejected it. Fix: keep the platform's SQLite database open for the whole scenario.`,
     cause,
   });
+
+/** A memory storage that counts the Harness close the host's scope performs. */
+class CountingStorage extends MemoryStorage {
+  closes = 0;
+
+  override close(context: Parameters<MemoryStorage["close"]>[0]): Promise<void> {
+    this.closes += 1;
+
+    return super.close(context);
+  }
+}
+
+const countingPlatform = (storage: CountingStorage): AgentHostPlatform => ({
+  kind: "memory",
+  openStorage: () => Promise.resolve(storage),
+  alarm: {
+    set: () => Promise.resolve(),
+    get: () => Promise.resolve(null),
+    delete: () => Promise.resolve(),
+  },
+  errors: hostErrors({
+    platform: "Memory",
+    open: "open the host once and keep its scope",
+    storage: "memory storage",
+    storageFix: "keep the test storage writable",
+    alarmWriter: "test alarm",
+    alarmFix: "stub the alarm",
+    missingCause: "no host memo",
+    closedCause: "closed host memo",
+  }),
+});
 
 interface Seam {
   readonly database: DatabaseSync;
@@ -200,6 +237,26 @@ const crash = (effect: Effect.Effect<unknown, AgentError>) => effect.pipe(Effect
 const config = { models, registry: registry() };
 
 describe("agentHostLayer crash recovery", () => {
+  it.effect("closes the Harness when root creation fails", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const storage = new CountingStorage();
+        const context = yield* Layer.build(agentHostLayer({}, countingPlatform(storage)));
+
+        const failed = yield* PiDurable({
+          models,
+          registry: registry(),
+          conversationCreated: () => {
+            throw new Error("conversation hook failed");
+          },
+        }).pipe(Effect.provideContext(context), Effect.exit);
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(storage.closes).toBe(1);
+      }),
+    ),
+  );
+
   it.effect("recovers a crash before the Harness opens on the next alarm", () =>
     Effect.gen(function* () {
       const seam = makeSeam();

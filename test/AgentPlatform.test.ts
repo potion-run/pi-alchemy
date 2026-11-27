@@ -420,6 +420,39 @@ describe("Agent platform", () => {
     ),
   );
 
+  it.effect("answers 404 for a session segment that does not parse", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const conversations = yield* MemoryAgentPlatform(Assistant, options);
+        const named: Array<string> = [];
+
+        const serve = AgentApi.serve(
+          {
+            getByName: (name, getOptions) => {
+              named.push(name);
+
+              return conversations.getByName(name, getOptions);
+            },
+          },
+          { routes },
+        );
+
+        const scope = yield* Effect.scope;
+
+        const response = yield* serve.pipe(
+          Effect.provideService(
+            HttpServerRequest.HttpServerRequest,
+            HttpServerRequest.fromWeb(new Request("https://agent.test/api/sessions/%ZZ/api/agent")),
+          ),
+          Effect.provideService(Scope.Scope, scope),
+        );
+
+        expect(response.status).toBe(404);
+        expect(named).toStrictEqual([]);
+      }),
+    ),
+  );
+
   it.effect("forwards the live route to the object's live path", () =>
     Effect.scoped(
       Effect.gen(function* () {

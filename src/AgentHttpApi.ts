@@ -24,6 +24,7 @@ import {
   type AgentApiOptions,
   AgentApiStreamTags,
   type AgentApiTag,
+  AgentApiUnavailableReason,
   type AgentClientFailure,
   isAgentOneShotTag,
 } from "./AgentApi.ts";
@@ -128,7 +129,12 @@ const statusOf = (reason: string): number => {
 
   if (reason === "AgentApiDefect") return 500;
 
-  if (reason === "AgentStartError" || reason === "SubmissionWaitClosed") return 503;
+  if (
+    reason === "AgentStartError" ||
+    reason === "SubmissionWaitClosed" ||
+    reason === AgentApiUnavailableReason
+  )
+    return 503;
 
   // An AgentRequestError names something this host cannot serve, such as an
   // unknown conversation; the request is refused rather than the server faulting.
@@ -318,9 +324,10 @@ const errorResponses: ReadonlyArray<readonly [number, string]> = [
  * schema's encoded JSON, and a failure is `{ error, message }` where `error` is
  * the `AgentApiError`'s `reason`. The status is `401` for a reason naming
  * `Unauthorized`, `404` for `NotFound` or `Mismatch`, `409` for `Conflict`,
- * `500` for `AgentApiDefect`, `503` for `AgentStartError` or
- * `SubmissionWaitClosed`, and `400` for every other typed failure (including an
- * unknown conversation, whose reason is `AgentRequestError`).
+ * `500` for `AgentApiDefect`, `503` for `AgentStartError`,
+ * `SubmissionWaitClosed`, or `AgentApiUnavailable`, and `400` for every other
+ * typed failure (including an unknown conversation, whose reason is
+ * `AgentRequestError`).
  *
  * Every call goes through the agent's own in-process RPC handlers, so the
  * Api's middleware sees the HTTP request's headers before a handler runs, and

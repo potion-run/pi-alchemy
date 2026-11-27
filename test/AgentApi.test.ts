@@ -340,6 +340,21 @@ describe("AgentApi", () => {
 
         expect(retried.submissionId).toBe(accepted.submissionId);
 
+        const changed = yield* client
+          .conversation(agent.conversationId)
+          .submit(
+            { type: "write", entry: { kind: "app.note", data: { text: "changed" } } },
+            { commandId: "acknowledge-1" },
+          )
+          .pipe(Effect.flip);
+
+        expect(changed.reason).toBe("CommandConflict");
+        expect(changed.message).toContain("Fix:");
+
+        const committed = yield* client.conversation(agent.conversationId).entries();
+        expect(committed.items).toHaveLength(1);
+        expect(committed.items[0]?.data).toStrictEqual({ text: "acknowledged" });
+
         const missing = yield* client
           .conversation(agent.conversationId)
           .wait(999_999)

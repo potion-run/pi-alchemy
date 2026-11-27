@@ -2,6 +2,7 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop-effect/require-service-make-layer, anti-slop-effect/no-service-parameters -- this module is the erased RPC adapter: `RpcClient.make` returns a per-tag record, the group's own tag list is the only narrowing evidence, and `Client` is bound to the caller's protocol as alchemy's `Api.layerClient` binds it. Every value crossing the boundary is encoded by the RPC codec. */
 /* oxlint-disable effecttsgo/unstable-api-usage -- effect/rpc and effect/reactivity are this module's contract: the agent's published surface is an RPC group, and the typed client/atoms are generated from it. effect is pinned exactly, so the adapter moves with it. */
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type {
   Agent as ResolvedAgent,
@@ -38,10 +39,12 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Order from "effect/Order";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRpc from "effect/reactivity/AtomRpc";
+import * as Rec from "effect/Record";
 import * as Ref from "effect/Ref";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -105,6 +108,9 @@ export class AgentApiError extends Schema.TaggedError<
   reason: Schema.String,
   message: Schema.String,
 }) {}
+
+/** The reason a transport or gateway failure gets when it crosses the Worker boundary. */
+export const AgentApiUnavailableReason = "AgentApiUnavailable";
 
 const apiError = (error: AgentRequestError | AgentStartError): AgentApiError =>
   AgentApiError.make({ reason: error._tag, message: error.message });
@@ -686,15 +692,42 @@ export type AgentClientFailure<Rpcs extends Rpc.Any = AgentRpcs> =
  * transient. The default live-read schedule uses this predicate; a caller that
  * wants a different policy passes its own schedule to `resumableConversation`.
  */
+const GATEWAY_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
+
+/** The status a serialized `StatusCodeError` carries, when it is one. */
+const statusOf = (failure: RpcClientError.RpcClientError): Option.Option<number> => {
+  const reason = failure.reason;
+
+  if (!Schema.is(HttpClientError.HttpClientErrorSchema)(reason)) return Option.none();
+
+  if (reason.kind !== "StatusCodeError") return Option.none();
+
+  const cause: unknown = reason.cause;
+
+  if (!Predicate.isObject(cause)) return Option.none();
+
+  const response = "response" in cause ? cause.response : undefined;
+
+  if (!Predicate.isObject(response) || !("status" in response)) return Option.none();
+
+  return Predicate.isNumber(response.status) ? Option.some(response.status) : Option.none();
+};
+
 export const isTransientAgentFailure = (failure: AgentClientFailure): boolean => {
+  // A server-side adapter manufactures this when the transport to the object
+  // or gateway is gone; it is not a decision about the request.
+  if (Schema.is(AgentApiError)(failure)) return failure.reason === AgentApiUnavailableReason;
+
   if (!Schema.is(RpcClientError.RpcClientError)(failure)) return false;
 
   if (Schema.is(RpcClientError.RpcClientDefect)(failure.reason)) return false;
 
-  // A status rejection is the server's decision; retrying it asks the same
-  // question again. Other HTTP reasons (transport, encoding, body) may recover.
+  // A 4xx is the server's decision; gateway 5xx and transport failures are not.
   if (Schema.is(HttpClientError.HttpClientErrorSchema)(failure.reason)) {
-    return failure.reason.kind !== "StatusCodeError";
+    return (
+      failure.reason.kind !== "StatusCodeError" ||
+      GATEWAY_STATUSES.has(Option.getOrElse(statusOf(failure), () => 0))
+    );
   }
 
   return true;
@@ -1575,6 +1608,77 @@ const CommandReceiptDoc = defineDocFamily<{ receipt?: CommandReceipt }, null>({
   checkpointWhen: () => false,
 });
 
+/**
+ * One receipt per admitted submission command id, in the conversation's
+ * scope so a retry after a reopen reads the draft the first call admitted.
+ * The Harness deduplicates a request id by type only; this receipt is what
+ * makes a changed draft a conflict instead of a silent no-op.
+ */
+type SubmissionReceipt = {
+  readonly type: SubmissionDraft["type"];
+  readonly fingerprint: string;
+  readonly submissionId: number;
+};
+
+const SubmissionReceiptDoc = defineDocFamily<{ receipt?: SubmissionReceipt }, null>({
+  kind: "pi.alchemy.agent-api.submission",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  family: true,
+  initial: () => ({}),
+  // Written once per command id, so there is no delta history to bound.
+  checkpointWhen: () => false,
+});
+
+/** Deterministic JSON for a draft fingerprint: object keys sort, so a retry with reordered fields still matches. */
+/* oxlint-disable effecttsgo/global-json -- the fingerprint is a canonical encoding of an already-validated JSON value; a Schema codec cannot sort object keys. */
+const canonicalJson = (value: JsonValue): string => {
+  if (value === null) return "null";
+
+  if (Predicate.isString(value)) return JSON.stringify(value);
+
+  if (Predicate.isNumber(value)) return String(value);
+
+  if (Predicate.isBoolean(value)) return value ? "true" : "false";
+
+  if (Arr.isArray(value)) return `[${Arr.join(Arr.map(value, canonicalJson), ",")}]`;
+
+  const keys = Arr.sort(
+    Arr.filter(Rec.keys(value), (key) => value[key] !== undefined),
+    Order.String,
+  );
+
+  return `{${Arr.join(
+    Arr.map(keys, (key) => `${JSON.stringify(key)}:${canonicalJson(value[key] ?? null)}`),
+    ",",
+  )}}`;
+};
+/* oxlint-enable effecttsgo/global-json */
+
+/** SHA-256 of the canonical draft, so the receipt stores a fixed-size fingerprint. */
+const fingerprintOf = (value: JsonValue): Effect.Effect<string, AgentApiError> =>
+  Effect.gen(function* () {
+    const bytes = yield* Effect.sync(() => new TextEncoder().encode(canonicalJson(value)));
+
+    const digest = yield* Effect.tryPromise({
+      try: () => globalThis.crypto.subtle.digest("SHA-256", bytes),
+      catch: (cause) =>
+        AgentApiError.make({
+          reason: "AgentApiDefect",
+          message: `The agent API could not fingerprint the submission draft. Cause: ${messageOf(cause)}. Fix: retry the call; if it repeats, check that the runtime exposes Web Crypto.`,
+        }),
+    });
+
+    return Arr.join(
+      Arr.map(Arr.fromIterable(new Uint8Array(digest)), (byte) =>
+        Str.padStart(2, "0")(byte.toString(16)),
+      ),
+      "",
+    );
+  });
+
 type CommandedOutcome =
   | { readonly kind: "created"; readonly conversationId: ConversationId }
   | {
@@ -1827,6 +1931,73 @@ const submissionWait = (
     }).pipe(Effect.ensuring(Effect.sync(() => observation.detach())));
   });
 
+// -------------------------------------------------------- submission receipt
+
+const submissionCommandConflict = (
+  commandId: string,
+  conversationId: number,
+  submissionId: number,
+): AgentApiError =>
+  AgentApiError.make({
+    reason: "CommandConflict",
+    message: `The commandId \`${commandId}\` already admitted submission ${submissionId} for conversation ${conversationId} with a different draft. A commandId is one submission's durable idempotency key, so a retry must resend the same draft. Fix: send a new \`commandId\` for this input, or resend the original draft.`,
+  });
+
+/**
+ * Admit a submission with a durable per-conversation receipt. The receipt and
+ * the admission share one commit, so a crash cannot leave a submission without
+ * its draft record (or a receipt without its submission).
+ */
+const commandedSubmit = (
+  agent: AgentHandle,
+  payload: SubmitPayload,
+  commandId: string,
+): Effect.Effect<Accepted, AgentApiError> =>
+  Effect.gen(function* () {
+    const conversationId = conversationIdOf(payload.conversationId);
+    const target = yield* mapErrors(agent.conversation(conversationId));
+    const draft: SubmissionDraft = { ...payload.draft, requestId: commandId };
+    // SAFETY: `SubmissionDraftBody` is the wire's JSON draft; every field is a JSON value.
+    const fingerprint = yield* fingerprintOf(draft as unknown as JsonValue);
+
+    yield* mapErrors(agent.arm);
+
+    const outcome = yield* commit(
+      agent,
+      "could not accept the submission",
+      "check that the conversation exists, is idle (`waitForIdle`), and belongs to this Harness; a missing, busy, or read-only conversation rejects new input",
+      // oxlint-disable-next-line effecttsgo/async-function -- pi-durable's `Tx` is Promise-based, so one durable commit that reads the receipt and admits the submission is an async callback; the Effect boundary is `commit`.
+      async (tx) => {
+        const doc = await tx.doc(SubmissionReceiptDoc, conversationId, commandId, null);
+        const existing = doc.receipt;
+
+        if (existing !== undefined) {
+          return existing.type === draft.type && existing.fingerprint === fingerprint
+            ? { kind: "accepted" as const, submissionId: existing.submissionId }
+            : { kind: "conflict" as const, submissionId: existing.submissionId };
+        }
+
+        // A submission admitted before receipts were recorded cannot be
+        // compared. It is a conflict rather than a silent acceptance.
+        const prior = await tx.submissionByRequest(conversationId, commandId);
+
+        if (prior !== undefined) {
+          return { kind: "conflict" as const, submissionId: prior.id };
+        }
+
+        const submissionId = await target.submit(tx, draft);
+
+        doc.receipt = { type: draft.type, fingerprint, submissionId };
+
+        return { kind: "accepted" as const, submissionId };
+      },
+    );
+
+    return outcome.kind === "conflict"
+      ? yield* submissionCommandConflict(commandId, payload.conversationId, outcome.submissionId)
+      : { submissionId: outcome.submissionId, conversationId: payload.conversationId };
+  });
+
 // ------------------------------------------------------------------- agent
 
 const agentInfoOf = (resolved: ResolvedAgent): AgentInfo =>
@@ -2077,6 +2248,12 @@ const unwrapRemoteStreamError = (failure: unknown): unknown => {
   return Option.isSome(decoded) ? decoded.value.error : failure;
 };
 
+const remoteFailureReason = (failure: unknown): string =>
+  Schema.is(RpcClientError.RpcClientError)(failure) &&
+  Schema.is(RpcClientError.RpcClientDefect)(failure.reason)
+    ? "AgentApiDefect"
+    : AgentApiUnavailableReason;
+
 const remoteFailure = (failure: unknown): AgentApiError => {
   if (Schema.is(AgentApiError)(failure)) return failure;
 
@@ -2085,8 +2262,8 @@ const remoteFailure = (failure: unknown): AgentApiError => {
   return Option.isSome(decoded)
     ? AgentApiError.make({ reason: decoded.value.reason, message: decoded.value.message })
     : AgentApiError.make({
-        reason: "AgentApiDefect",
-        message: `The object's remote call failed. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
+        reason: remoteFailureReason(failure),
+        message: `The object's remote call could not reach the agent. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
       });
 };
 
@@ -2124,21 +2301,16 @@ const isAgentRemote = (subject: AgentApiSubject): subject is AgentRemote =>
 export const agentRemoteOf = (agent: AgentHandle): AgentRemote => ({
   kind: "AgentRemote",
   submit: (payload) =>
-    mapErrors(
-      agent
-        .submitTo(
-          conversationIdOf(payload.conversationId),
-          payload.commandId === undefined
-            ? payload.draft
-            : { ...payload.draft, requestId: payload.commandId },
+    payload.commandId === undefined
+      ? mapErrors(
+          agent.submitTo(conversationIdOf(payload.conversationId), payload.draft).pipe(
+            Effect.map((submission) => ({
+              submissionId: submission.id,
+              conversationId: payload.conversationId,
+            })),
+          ),
         )
-        .pipe(
-          Effect.map((submission) => ({
-            submissionId: submission.id,
-            conversationId: payload.conversationId,
-          })),
-        ),
-    ),
+      : commandedSubmit(agent, payload, payload.commandId),
   createConversation: (payload) => createConversationOf(agent, payload),
   forkConversation: (payload) => forkConversationOf(agent, payload),
   submissionStatus: (payload) => submissionStatus(agent, payload),
@@ -2165,8 +2337,8 @@ const remoteError = (failure: AgentClientFailure): AgentApiError =>
   Schema.is(AgentApiError)(failure)
     ? failure
     : AgentApiError.make({
-        reason: "AgentApiDefect",
-        message: `The worker's agent call failed. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
+        reason: remoteFailureReason(failure),
+        message: `The worker's agent call could not reach the agent. Cause: ${messageOf(failure)}. Fix: retry the call; if it repeats, check the platform's logs for the object or gateway.`,
       });
 
 /** The remote implementation: the same server, over the object's published Api. */
@@ -2427,6 +2599,17 @@ export const agentApiServe = (
     const objectPath = routes === undefined ? Option.none<string>() : routes.objectPathOf(request);
 
     if (routes !== undefined && Option.isNone(objectPath)) {
+      return HttpServerResponse.jsonUnsafe({ error: "Not found" }, { status: 404 });
+    }
+
+    // `objectPathOf` checks the prefix but leaves the session segment
+    // percent-encoded. A session that does not decode must not fall through to
+    // `getByName("")`; only a custom `conversationOf` may own that mapping.
+    if (
+      routes !== undefined &&
+      options.conversationOf === undefined &&
+      Option.isNone(routes.sessionOf(request))
+    ) {
       return HttpServerResponse.jsonUnsafe({ error: "Not found" }, { status: 404 });
     }
 

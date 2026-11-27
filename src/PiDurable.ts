@@ -69,6 +69,8 @@ export interface AgentHandle {
     conversationId: ConversationId,
     draft: SubmissionDraft,
   ): Effect.Effect<Submission, AgentRequestError>;
+  /** Hand the current wake to the platform before a call that can start work. */
+  readonly arm: Effect.Effect<void, AgentRequestError>;
   /** Wait until the submission is answered (`done`) or failed (`unanswered`). */
   wait(submission: Submission): Effect.Effect<SettledSubmissionRecord, AgentRequestError>;
   /** Submit user input, wait for it, and return the entry the agent answered with. */
@@ -335,6 +337,7 @@ export const PiDurable = (
       harness,
       submit: (draft) => submitTo(conversation.id, draft),
       submitTo,
+      arm: host.arm,
       wait,
       ask: (content) => askTo(conversation.id, content),
       askTo,

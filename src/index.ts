@@ -20,6 +20,8 @@ export {
   ConfigureConversationFields,
   EntriesQueryFields,
   isAgentOneShotTag,
+  isTransientAgentFailure,
+  AgentApiUnavailableReason,
   makeAgentApi,
   makeAgentAtoms,
   resumableConversation,

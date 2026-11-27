@@ -1,3 +1,4 @@
+/* oxlint-disable effecttsgo/new-promise, effecttsgo/global-timers -- the failed-Harness watcher settles on a real microtask/macrotask; TestClock cannot drive the handler-throw path. */
 import type { Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -788,6 +789,40 @@ describe("agentObject", () => {
 
       expect(ends).toStrictEqual(["failed"]);
       expect(aborted).toStrictEqual([]);
+    }),
+  );
+
+  it.effect("falls back to the default reset when `onHarnessClosed` throws", () =>
+    Effect.gen(function* () {
+      const storage = new RefusingStorage();
+      const aborted: Array<string> = [];
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const core = yield* agentObject(
+            Assistant.config,
+            {
+              onHarnessClosed: () => {
+                throw new Error("handler failed");
+              },
+            },
+            breakingRuntime(storage, aborted),
+          );
+
+          storage.refuse(new Error("disk gone"));
+
+          yield* Effect.exit(
+            core.session.agent.submit({
+              type: "write",
+              entry: { kind: "app.note", data: { text: "lost" } },
+            }),
+          );
+
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+        }),
+      );
+
+      expect(aborted).toStrictEqual(["Harness failed"]);
     }),
   );
 });

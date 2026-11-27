@@ -65,8 +65,8 @@ defaults belong with the agent.
 - **One published language.** `AgentApi` is a domain-shaped `Api` — the
   `@alchemy.run/domain` surface reimplemented over `effect/rpc`: one typed client
   over HTTP, a Durable Object `Fetcher`, or in process, with live reads on a
-  hibernating WebSocket. Writes carry a `commandId`, so a retry is the same
-  submission and not a second one.
+  hibernating WebSocket. Writes carry a `commandId`, so a retry with the same
+  draft is the same submission and not a second one.
 - **Tools from your domain.** `Registry.fromToolkit` and `Registry.fromRpcGroup`
   expose the calls you list, and the domain's middleware still runs.
 - **Tests without credentials.** `Agent.script` replaces the model,

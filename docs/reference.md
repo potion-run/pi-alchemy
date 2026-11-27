@@ -21,11 +21,12 @@ root barrel. Everything else is on the root.
 | `PiDurable(input)`            | Reads the ambient `AgentHost`, acquires the Harness, and returns an `AgentHandle`. Accepts a definition, or the options that name one. |
 
 `AgentHandle` carries the conversation's `conversationId`, the unwrapped
-`harness`, and `submit`, `submitTo`, `wait`, `ask`, `askTo`, `entries`,
+`harness`, and `submit`, `submitTo`, `arm`, `wait`, `ask`, `askTo`, `entries`,
 `entriesPage`, `conversations`, `conversation`, `createConversation`,
 `forkConversation`, `watchConversation`, `watchActivity`, `wake`, `resume`, and
 `close`. Each wrapped call fails with `AgentRequestError`; each is one Harness
-call, so the wrapper adds a typed failure and nothing else.
+call, so the wrapper adds a typed failure and nothing else. `arm` hands the
+current wake to the platform before a call that can start work.
 
 ## Hosts
 
@@ -153,6 +154,7 @@ swap.
 | `AgentForwardOptions`                                                   | `conversationOf` and optional `pathOf`: the one public-route translation the Worker owns.                                                                                                                                                              |
 | `AgentServeOptions`                                                     | `AgentApi.serve`'s options: the Api's path/group/middleware, `conversationOf` or `routes`, and an optional live `authorizeUpgrade`/`forward`.                                                                                                          |
 | `AgentRemote` / `agentRemoteOf(handle)` / `agentRemoteOfClient(client)` | The server-side operation set: the Harness-backed implementation and the platform-client implementation.                                                                                                                                               |
+| `isTransientAgentFailure` / `AgentApiUnavailableReason`                 | The live-read retry predicate, and the reason a Worker-side object/gateway outage carries. `AgentApiUnavailable` retries and classifies as `Unknown`; `AgentApiDefect` settles.                                                                        |
 | `AgentApiSubject`                                                       | An `AgentHandle` or an `AgentRemote`; every Api server accepts either.                                                                                                                                                                                 |
 | `agentApiHandler(agent, options)`                                       | The `{ handler, dispose }` pair a Worker's async `fetch` needs. Takes an `AgentHandle` or an `AgentRemote`.                                                                                                                                            |
 | `AgentApi.clientHttp`                                                   | A typed client over a URL.                                                                                                                                                                                                                             |

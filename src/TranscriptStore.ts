@@ -90,12 +90,13 @@ export const makeTranscriptStore = (loadPage: PageLoader) => {
     fillGap: (conversationId: number, gap: TranscriptGap): Promise<TranscriptView> =>
       transcript(conversationId).fillGap(gap, BACKGROUND_CONTEXT),
     /**
-     * Drop one conversation's transcript and page queue, for a page that leaves
-     * the conversation. A later `transcript` call starts from a fresh merge.
+     * Drop one conversation's transcript, for a page that leaves the
+     * conversation. A later `transcript` call starts from a fresh merge. An
+     * in-flight page stays in the queue, so the reopened transcript still waits
+     * behind it instead of starting a second load beside it.
      */
     dispose: (conversationId: number): void => {
       transcripts.delete(conversationId);
-      tails.delete(conversationId);
     },
   };
 };

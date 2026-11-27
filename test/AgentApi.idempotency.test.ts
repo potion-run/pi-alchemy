@@ -183,6 +183,19 @@ const runWrites = (program: ReadonlyArray<typeof Write.Type>): Effect.Effect<boo
         continue;
       }
 
+      // A changed draft under the same command id is a conflict, never a
+      // second admission and never the first submission silently returned.
+      if (write.text !== prior.text) {
+        if (Result.isSuccess(outcome)) return false;
+
+        const failure = outcome.failure;
+
+        if (!Schema.is(AgentApiError)(failure) || failure.reason !== "CommandConflict")
+          return false;
+
+        continue;
+      }
+
       if (Result.isFailure(outcome) || outcome.success.submissionId !== prior.submissionId)
         return false;
     }
@@ -218,5 +231,5 @@ const runWrites = (program: ReadonlyArray<typeof Write.Type>): Effect.Effect<boo
   }).pipe(Effect.provide(MemoryHost()), Effect.scoped);
 
 describe("AgentApi submission receipts", () => {
-  property("commits one entry per command id, whatever a client retries", writes, runWrites);
+  property("commits one entry per command id, and conflicts on a changed draft", writes, runWrites);
 });
