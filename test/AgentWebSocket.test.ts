@@ -1,5 +1,8 @@
+// oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
 import { createModels } from "@earendil-works/pi-ai/models";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -7,6 +10,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { AgentApi, agentHybridClient, type HttpEffect } from "../src/AgentApi.ts";
@@ -173,7 +177,62 @@ describe("agentWebSocket", () => {
   });
 });
 
+/** Checks a law over generated inputs; a failure names the shrunk input and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => boolean,
+): void =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 200, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+const socketUrlCase = Arbitrary.all({
+  scheme: Arbitrary.schema(Schema.Literals(["http", "https"])),
+  segments: Arbitrary.array(
+    Arbitrary.schema(Schema.Literals(["api", "agent", "live", "v1", "a b", "é", "🙂"])),
+    { minLength: 1, maxLength: 4 },
+  ),
+  query: Arbitrary.array(
+    Arbitrary.schema(Schema.Literals(["a", "b", "x y", "é", "🙂", "%", "&", "="])),
+    { maxLength: 4 },
+  ),
+});
+
+interface SocketUrlCase {
+  readonly scheme: "http" | "https";
+  readonly segments: ReadonlyArray<string>;
+  readonly query: ReadonlyArray<string>;
+}
+
+const urlOf = (value: SocketUrlCase): string =>
+  `${value.scheme}://app.test/${Arr.join(value.segments, "/")}?q=${encodeURIComponent(Arr.join(value.query, ""))}`;
+
 describe("agentSocketUrl", () => {
+  property("changes only the protocol of an absolute URL", socketUrlCase, (value) => {
+    const input = urlOf(value);
+    const before = new URL(input);
+    const after = new URL(agentSocketUrl(input));
+
+    return (
+      after.protocol === (value.scheme === "https" ? "wss:" : "ws:") &&
+      after.host === before.host &&
+      after.pathname === before.pathname &&
+      after.search === before.search &&
+      after.hash === before.hash
+    );
+  });
+
+  property("is idempotent on an absolute URL", socketUrlCase, (value) => {
+    const once = agentSocketUrl(urlOf(value));
+
+    return agentSocketUrl(once) === once;
+  });
+
   it("resolves a relative route and converts an absolute HTTP URL", () => {
     expect(agentSocketUrl("/api/agent/live")).toBe("ws://localhost/api/agent/live");
     expect(agentSocketUrl("https://app.test/api/agent/live")).toBe("wss://app.test/api/agent/live");
