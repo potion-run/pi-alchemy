@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
 // oxlint-disable effecttsgo/async-function -- these tests await the listing's Promise API at the test boundary.
 // oxlint-disable effecttsgo/prefer-effect-array -- fake-source traversal is plain array work; Effect Array helpers add indirection here.
 // oxlint-disable effecttsgo/prefer-effect-string -- fake path handling is plain string work; Effect String helpers add indirection here.
@@ -19,11 +20,215 @@ import {
   type Result,
 } from "@earendil-works/pi-durable/env";
 import { describe, expect, it } from "@effect/vitest";
+import * as Arbitrary from "effect/Arbitrary";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { listFilesOf, type SandboxListingSource } from "../src/SandboxListing.ts";
 
 const ROOT = "/sandbox";
 
 const encoder = new TextEncoder();
+
+/** Checks a law over generated trees; a failure names the shrunk tree and its replay token. */
+const property = <A>(
+  name: string,
+  arbitrary: Arbitrary.Arbitrary<A>,
+  check: (value: A) => Effect.Effect<boolean>,
+): void =>
+  it.effect(name, () =>
+    Effect.gen(function* () {
+      const result = yield* Arbitrary.checkEffect(arbitrary, check, { runs: 60, seed: name });
+
+      expect(Arbitrary.formatCheckFailure(result)).toBeUndefined();
+    }),
+  );
+
+/** Names that exercise byte order, dot files, the work-tree marker, and non-ASCII. */
+const treeName = Arbitrary.schema(
+  Schema.Literals([
+    "a",
+    "b",
+    "A",
+    "a.txt",
+    "b.txt",
+    ".hidden",
+    "node_modules",
+    "é",
+    "日",
+    "\uFFFD",
+    "\u{10000}",
+    "x y",
+    "a-1",
+    ".git",
+  ]),
+);
+
+const relativeFile = Arbitrary.array(treeName, { minLength: 1, maxLength: 4 }).pipe(
+  Arbitrary.map((parts) => parts.join("/")),
+);
+
+/** A generated forest; a path that prefixes another becomes a directory. */
+const forests = Arbitrary.array(relativeFile, { maxLength: 8 }).pipe(
+  Arbitrary.map((files) => [...new Set(files)].sort()),
+);
+
+const filterCase = Arbitrary.all({
+  files: forests,
+  hidden: Arbitrary.schema(Schema.Boolean),
+  exclude: Arbitrary.array(treeName, { maxLength: 3 }),
+});
+
+const bound = (maximum: number) =>
+  Arbitrary.schema(Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 0, maximum }))));
+
+const boundCase = Arbitrary.all({
+  files: forests,
+  maxEntries: bound(16),
+  maxBytes: bound(64),
+});
+
+/** The tree the fake filesystem will hold, with every path's kind. */
+const treeOf = (files: ReadonlyArray<string>): Map<string, FileKind> => {
+  const tree = new Map<string, FileKind>();
+
+  for (const file of files) {
+    const parts = file.split("/");
+
+    for (let index = 1; index < parts.length; index++) {
+      tree.set(parts.slice(0, index).join("/"), "directory");
+    }
+
+    tree.set(file, files.some((other) => other.startsWith(`${file}/`)) ? "directory" : "file");
+  }
+
+  return tree;
+};
+
+const sourceOf = (tree: ReadonlyMap<string, FileKind>): FakeSource => {
+  const source = new FakeSource(ROOT);
+
+  for (const [path, kind] of tree) {
+    if (kind === "directory") source.setDir(path);
+  }
+
+  for (const [path, kind] of tree) {
+    if (kind === "file") source.setFile(path, path);
+  }
+
+  return source;
+};
+
+/** The entries the walk may list: no `.git`, and no hidden or excluded segment. */
+const visibleOf = (
+  tree: ReadonlyMap<string, FileKind>,
+  hidden: boolean,
+  exclude: ReadonlyArray<string>,
+): Map<string, FileKind> => {
+  const visible = new Map<string, FileKind>();
+
+  for (const [path, kind] of tree) {
+    const parts = path.split("/");
+
+    if (parts.includes(".git")) continue;
+
+    if (!hidden && parts.some((part) => part.startsWith("."))) continue;
+
+    if (exclude.some((name) => parts.includes(name))) continue;
+
+    visible.set(path, kind);
+  }
+
+  return visible;
+};
+
+const pairsOf = (tree: ReadonlyMap<string, FileKind>): ReadonlyArray<string> =>
+  [...tree].map(([path, kind]) => `${path}\t${kind}`).sort();
+
+const listsExactly = (listing: FileListing, expected: ReadonlyMap<string, FileKind>): boolean => {
+  const actual = listing.entries.map((entry) => `${entry.path}\t${entry.kind}`).sort();
+  const wanted = pairsOf(expected);
+
+  return actual.length === wanted.length && actual.every((value, index) => value === wanted[index]);
+};
+
+/** A listed path is relative to the walk root, whose parent is the empty path. */
+const parentOf = (path: string): string => {
+  const index = path.lastIndexOf("/");
+
+  return index === -1 ? "" : path.slice(0, index);
+};
+
+const nameOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+const compareBytes = (left: string, right: string): number => {
+  const leftBytes = encoder.encode(left);
+  const rightBytes = encoder.encode(right);
+  const shared = Math.min(leftBytes.length, rightBytes.length);
+
+  for (let index = 0; index < shared; index++) {
+    const difference = (leftBytes[index] ?? 0) - (rightBytes[index] ?? 0);
+
+    if (difference !== 0) return difference;
+  }
+
+  return leftBytes.length - rightBytes.length;
+};
+
+const isUnderOrAt = (path: string, ancestor: string): boolean =>
+  ancestor === "" || path === ancestor || path.startsWith(`${ancestor}/`);
+
+/**
+ * A depth-first pre-order walk: the next entry is a child of the previous one,
+ * a later sibling, or a sibling of one of its ancestors, and siblings are in
+ * UTF-8 byte order.
+ */
+const traversesDepthFirst = (listing: FileListing): boolean => {
+  const first = listing.entries[0];
+
+  if (first !== undefined && parentOf(first.path) !== "") return false;
+
+  for (let index = 1; index < listing.entries.length; index++) {
+    const previous = listing.entries[index - 1];
+    const current = listing.entries[index];
+
+    if (previous === undefined || current === undefined) return false;
+
+    const parent = parentOf(current.path);
+
+    if (!isUnderOrAt(previous.path, parent)) return false;
+
+    if (
+      parentOf(previous.path) === parent &&
+      compareBytes(nameOf(previous.path), nameOf(current.path)) > 0
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+};
+
+const costOf = (path: string): number => encoder.encode(path).length + 2;
+
+/** The number of leading entries whose path cost fits in `maxBytes`. */
+const prefixCountAtBytes = (
+  entries: ReadonlyArray<{ readonly path: string }>,
+  maxBytes: number,
+): number => {
+  let used = 0;
+  let count = 0;
+
+  for (const entry of entries) {
+    const cost = costOf(entry.path);
+
+    if (used + cost > maxBytes) break;
+
+    used += cost;
+    count++;
+  }
+
+  return count;
+};
 
 const letters: Record<FileKind, string> = { file: "f", directory: "d", symlink: "l" };
 
@@ -417,4 +622,41 @@ describe("listFilesOf", () => {
 
     expect(entriesOf(await listingOf(source, undefined, `${ROOT}/alias`))).toEqual(["f inner.txt"]);
   });
+
+  property(
+    "lists exactly the visible tree in depth-first byte order",
+    filterCase,
+    ({ files, hidden, exclude }) =>
+      Effect.gen(function* () {
+        const tree = treeOf(files);
+        const listing = yield* Effect.promise(() => listingOf(sourceOf(tree), { hidden, exclude }));
+
+        return (
+          listsExactly(listing, visibleOf(tree, hidden, exclude)) && traversesDepthFirst(listing)
+        );
+      }),
+  );
+
+  property(
+    "lists the longest prefix that both entry and byte bounds allow",
+    boundCase,
+    ({ files, maxEntries, maxBytes }) =>
+      Effect.gen(function* () {
+        const source = sourceOf(treeOf(files));
+
+        const full = yield* Effect.promise(() =>
+          listingOf(source, { maxEntries: 1_000, maxBytes: 1_000_000 }),
+        );
+
+        const bounded = yield* Effect.promise(() => listingOf(source, { maxEntries, maxBytes }));
+
+        const expectedCount = Math.min(prefixCountAtBytes(full.entries, maxBytes), maxEntries);
+
+        return (
+          bounded.entries.length === expectedCount &&
+          bounded.entries.every((entry, index) => entry.path === full.entries[index]?.path) &&
+          bounded.truncated === expectedCount < full.entries.length
+        );
+      }),
+  );
 });

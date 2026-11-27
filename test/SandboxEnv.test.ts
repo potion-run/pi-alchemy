@@ -1,24 +1,35 @@
 // oxlint-disable effecttsgo/unstable-api-usage -- `effect/Arbitrary` is the generative engine the pinned Effect release ships; it has no stable alternative, and this suite uses only generators, `checkEffect`, and `formatCheckFailure`.
-import { ExecutionError } from "@earendil-works/pi-durable/env";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ExecutionError, ok, type FileInfo } from "@earendil-works/pi-durable/env";
 import { describe, expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as S from "effect/String";
 import {
+  binaryReaderOf,
   bytesOf,
   commandOf,
   concatBytes,
   directoryError,
   dirnameOf,
+  dirReaderOf,
   exceedsSpill,
+  isExcluded,
   joinPath,
   lineScanOf,
+  nameOf,
   normalizePath,
+  outputTapOf,
+  pathUnder,
+  readLines,
+  relativeTo,
   resolvePath,
+  textLineReaderOf,
   timeoutSecondsOf,
 } from "../src/SandboxEnv.ts";
 
@@ -26,7 +37,7 @@ import {
 const property = <A>(
   name: string,
   arbitrary: Arbitrary.Arbitrary<A>,
-  check: (value: A, path: Path.Path) => boolean,
+  check: (value: A, path: Path.Path) => boolean | Effect.Effect<boolean>,
 ): void =>
   it.effect(name, () =>
     Effect.gen(function* () {
@@ -139,6 +150,79 @@ const spillCounts = Arbitrary.schema(
 
 const countNewlines = (bytes: Uint8Array): number =>
   Arr.filter(bytesIn(bytes), (byte) => byte === 0x0a).length;
+
+const cleanSegment = Arbitrary.schema(
+  Schema.Literals(["a", "b", "note.txt", "x y", "é", "日", "🙂", "a-1", ".hidden", ".env"]),
+);
+
+const cleanSegments = Arbitrary.array(cleanSegment, { minLength: 0, maxLength: 5 });
+
+const cleanRelative = cleanSegments.pipe(Arbitrary.map((parts) => Arr.join(parts, "/")));
+
+const cleanRooted = cleanSegments.pipe(Arbitrary.map((parts) => `/${Arr.join(parts, "/")}`));
+
+const linesOfText = (value: string): ReadonlyArray<string> =>
+  value === "" ? [] : S.split("\n")(S.endsWith("\n")(value) ? S.slice(0, -1)(value) : value);
+
+const lineLimit = Arbitrary.schema(
+  Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 0, maximum: 8 }))),
+);
+
+const readCase = Arbitrary.all({
+  bytes: byteChunk,
+  offset: Arbitrary.schema(Schema.Int),
+  length: Arbitrary.schema(Schema.Int),
+});
+
+const dirEntry = Arbitrary.schema(
+  Schema.Struct({
+    name: Schema.String,
+    path: Schema.String,
+    kind: Schema.Literals(["file", "directory", "symlink"]),
+    size: Schema.Int,
+    mtimeMs: Schema.Int,
+  }),
+);
+
+const pageSize = Arbitrary.schema(
+  Schema.Int.pipe(Schema.check(Schema.isBetween({ minimum: 1, maximum: 5 }))),
+);
+
+const dirCase = Arbitrary.all({
+  entries: Arbitrary.array(dirEntry, { maxLength: 8 }),
+  pageSize,
+});
+
+const exclusionCase = Arbitrary.all({
+  hidden: Arbitrary.schema(Schema.Boolean),
+  names: Arbitrary.array(Arbitrary.schema(Schema.Literals(["a", "b", "node_modules"])), {
+    maxLength: 3,
+  }),
+  segments: cleanSegments,
+});
+
+const outputChunk = Arbitrary.schema(
+  Schema.Struct({
+    fd: Schema.Literals(["stdout", "stderr"]),
+    content: Schema.String,
+  }),
+).pipe(Arbitrary.map(({ fd, content }) => ({ fd, data: bytesOf(content) })));
+
+const outputCase = Arbitrary.all({
+  chunks: Arbitrary.array(outputChunk, { maxLength: 6 }),
+  spill: spillThresholds,
+});
+
+const fileInfoOf = (path: string, bytes: Uint8Array): FileInfo => ({
+  name: Option.match(S.lastIndexOf("/")(path), {
+    onNone: () => path,
+    onSome: (index) => S.slice(index + 1)(path),
+  }),
+  path,
+  kind: "file",
+  size: bytes.length,
+  mtimeMs: 0,
+});
 
 describe("normalizePath", () => {
   property("is idempotent in rooted mode", anyPath, (raw) => {
@@ -280,6 +364,208 @@ describe("directoryError", () => {
     expect(result.error.message).toBe("EISDIR: illegal operation on a directory, truncate");
     expect(result.error.path).toBe("/notes.txt");
   });
+});
+
+describe("relativeTo", () => {
+  property(
+    "round-trips a relative path through its root",
+    Arbitrary.all({ root: cleanRooted, relative: cleanRelative }),
+    ({ root, relative }) => {
+      const expected = relative === "" ? "" : normalizePath(relative, "relative");
+
+      return relativeTo(root, pathUnder(root, relative)) === expected;
+    },
+  );
+
+  property(
+    "names a path exactly when it is below the root",
+    Arbitrary.all({ root: cleanRooted, path: cleanRooted }),
+    ({ root, path }) => {
+      const normalizedRoot = normalizePath(root, "rooted");
+      const normalizedPath = normalizePath(path, "rooted");
+      const relative = relativeTo(normalizedRoot, normalizedPath);
+
+      const contained =
+        normalizedPath === normalizedRoot ||
+        normalizedRoot === "/" ||
+        S.startsWith(`${normalizedRoot}/`)(normalizedPath);
+
+      if (relative === undefined) return !contained;
+
+      return contained && pathUnder(normalizedRoot, relative) === normalizedPath;
+    },
+  );
+});
+
+describe("nameOf", () => {
+  property("names the last segment of a rooted path", anyPath, (raw) => {
+    const normalized = normalizePath(raw, "rooted");
+
+    const expected = Option.match(S.lastIndexOf("/")(normalized), {
+      onNone: () => normalized,
+      onSome: (index) => S.slice(index + 1)(normalized),
+    });
+
+    return nameOf(raw) === expected;
+  });
+});
+
+describe("isExcluded", () => {
+  property(
+    "excludes exactly a path with a hidden or named segment",
+    exclusionCase,
+    ({ hidden, names, segments: parts }) => {
+      const relative = Arr.join(parts, "/");
+
+      const expected =
+        (hidden && Arr.some(parts, (part) => S.startsWith(".")(part))) ||
+        Arr.some(parts, (part) => Arr.some(names, (name) => name === part));
+
+      return isExcluded(relative, { hidden, names }) === expected;
+    },
+  );
+
+  it("excludes nothing when the target names no exclusion", () => {
+    expect(isExcluded("a/.hidden/node_modules", undefined)).toBe(false);
+  });
+});
+
+describe("textLineReaderOf", () => {
+  property("reads exactly the lines a text contains", text, (value) =>
+    Effect.gen(function* () {
+      const reader = textLineReaderOf(value, "/notes.txt");
+
+      const lines = yield* Effect.promise(
+        // oxlint-disable-next-line effecttsgo/async-function -- the line reader is a Promise-based pi-durable contract; this drains it once inside `Effect.promise`.
+        async () => {
+          const read: Array<{ readonly text: string; readonly terminated: boolean }> = [];
+
+          for (;;) {
+            const next = await reader.readLine(BACKGROUND_CONTEXT);
+
+            if (!next.ok) return undefined;
+
+            if (next.value === undefined) return read;
+
+            read.push(next.value);
+          }
+        },
+      );
+
+      if (lines === undefined) return false;
+
+      const expected = linesOfText(value);
+
+      return (
+        lines.length === expected.length &&
+        Arr.every(lines, (line, index) => {
+          const terminated = index < lines.length - 1 || S.endsWith("\n")(value);
+
+          return line.text === expected[index] && line.terminated === terminated;
+        })
+      );
+    }),
+  );
+
+  property(
+    "reads no more than the requested line count",
+    Arbitrary.all({ text, maxLines: lineLimit }),
+    ({ text: value, maxLines }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.promise(() =>
+          readLines(
+            () => Promise.resolve(ok(textLineReaderOf(value, "/notes.txt"))),
+            maxLines,
+            BACKGROUND_CONTEXT,
+          ),
+        );
+
+        const expected = linesOfText(value).slice(0, maxLines);
+
+        return (
+          result.ok &&
+          result.value.length === expected.length &&
+          Arr.every(result.value, (line, index) => line === expected[index])
+        );
+      }),
+  );
+});
+
+describe("binaryReaderOf", () => {
+  property(
+    "reads exactly the valid slice it was asked for",
+    readCase,
+    ({ bytes, offset, length }) =>
+      Effect.gen(function* () {
+        const reader = binaryReaderOf(bytes, fileInfoOf("/note.bin", bytes));
+        const result = yield* Effect.promise(() => reader.read(offset, length, BACKGROUND_CONTEXT));
+
+        const valid =
+          Number.isSafeInteger(offset) &&
+          offset >= 0 &&
+          Number.isSafeInteger(length) &&
+          length >= 0;
+
+        if (!valid) return !result.ok && result.error.code === "invalid";
+
+        return result.ok && equalBytes(result.value, bytes.slice(offset, offset + length));
+      }),
+  );
+});
+
+describe("dirReaderOf", () => {
+  property("pages every entry once, in order", dirCase, ({ entries, pageSize: size }) =>
+    Effect.gen(function* () {
+      const reader = dirReaderOf(entries, "/dir", (entry) => Promise.resolve(ok(entry)));
+      const collected: FileInfo[] = [];
+      let done = false;
+      let pages = 0;
+
+      while (!done && pages <= entries.length) {
+        const page = yield* Effect.promise(() => reader.next(size, BACKGROUND_CONTEXT));
+
+        if (!page.ok) return false;
+
+        if (page.value.entries.length > size) return false;
+
+        collected.push(...page.value.entries);
+        done = page.value.done;
+        pages += 1;
+      }
+
+      return (
+        done &&
+        collected.length === entries.length &&
+        Arr.every(collected, (entry, index) => entry.path === entries[index]?.path)
+      );
+    }),
+  );
+});
+
+describe("outputTapOf", () => {
+  property(
+    "keeps the raw bytes and line count whatever the chunking",
+    outputCase,
+    ({ chunks, spill }) => {
+      const tap = outputTapOf(BACKGROUND_CONTEXT, { spill });
+
+      for (const chunk of chunks) tap.push(chunk);
+
+      const finished = tap.finish();
+      const raw = concatBytes(Arr.map(chunks, (chunk) => chunk.data));
+
+      const expectedLines =
+        countNewlines(raw) + (raw.length > 0 && raw[raw.length - 1] !== 0x0a ? 1 : 0);
+
+      return (
+        finished.bytes === raw.length &&
+        finished.lines === expectedLines &&
+        equalBytes(finished.raw, raw) &&
+        finished.spilled === exceedsSpill(finished.bytes, finished.lines, spill) &&
+        !finished.callback.failed
+      );
+    },
+  );
 });
 
 describe("concatBytes", () => {
