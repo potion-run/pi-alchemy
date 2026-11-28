@@ -1663,7 +1663,7 @@ const fingerprintOf = (value: JsonValue): Effect.Effect<string, AgentApiError> =
     const bytes = yield* Effect.sync(() => new TextEncoder().encode(canonicalJson(value)));
 
     const digest = yield* Effect.tryPromise({
-      try: () => globalThis.crypto.subtle.digest("SHA-256", bytes),
+      try: () => crypto.subtle.digest("SHA-256", bytes),
       catch: (cause) =>
         AgentApiError.make({
           reason: "AgentApiDefect",

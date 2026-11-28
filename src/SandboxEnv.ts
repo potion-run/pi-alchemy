@@ -299,7 +299,7 @@ export const lineScanOf = (
   }
 };
 
-const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 export const decodeText = (bytes: Uint8Array): string => textDecoder.decode(bytes);
 

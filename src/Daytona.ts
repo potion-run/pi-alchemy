@@ -339,7 +339,7 @@ interface OutputMarks {
 
 const marksOf = (): OutputMarks => {
   // oxlint-disable-next-line effecttsgo/crypto-random-uuid -- the mark is minted at the promise boundary, before Effect's runtime is entered; it only has to be unlikely to appear in a command's own output.
-  const nonce = globalThis.crypto.randomUUID().replaceAll("-", "");
+  const nonce = crypto.randomUUID().replaceAll("-", "");
 
   return { stdout: `__pi_out_${nonce}__`, stderr: `__pi_err_${nonce}__` };
 };

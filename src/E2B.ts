@@ -294,7 +294,7 @@ const executionErrorOf = (
 };
 
 // oxlint-disable-next-line effecttsgo/crypto-random-uuid -- a temp name inside the sandbox only needs uniqueness, and `effect/crypto` is an unstable module this Worker-safe adapter does not pull in.
-const uniqueName = (): string => globalThis.crypto.randomUUID();
+const uniqueName = (): string => crypto.randomUUID();
 
 const fileInfoOf = (entry: SandboxEntry, path: string): Result<FileInfo, FileError> => {
   const kind = entry.isSymlink ? "symlink" : fileKindOf(entry.type);
