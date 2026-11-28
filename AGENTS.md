@@ -367,6 +367,13 @@ publishes on a `v<version>` tag that matches the manifest, using npm trusted
 publishing (OIDC, no token in the repo). Publishing and version numbers need
 owner sign-off.
 
+The first release cannot publish that way: npm attaches a trusted publisher to
+an existing package, so a tag on a name the registry has never seen fails with
+`E404` at the `npm publish` step. Bootstrap once by hand — `npm login` as the
+account that owns the scope, then `npm publish --access public` — and add the
+GitHub Actions trusted publisher for `publish.yml` in the package settings.
+Every tag after that publishes from CI with provenance.
+
 ## Boundaries
 
 - Direct: source, tests, docs, this file, `.agent_sources/README.md`, the vendor
